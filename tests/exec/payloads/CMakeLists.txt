@@ -83,3 +83,8 @@ pz_add_freestanding_payload(payload_m4_integrated
     payload_m4_integrated.c
 )
 target_link_libraries(payload_m4_integrated PRIVATE pz_guest_imports)
+
+pz_add_freestanding_payload(payload_m5_graphics
+    payload_m5_graphics.c
+)
+target_link_libraries(payload_m5_graphics PRIVATE pz_guest_imports)

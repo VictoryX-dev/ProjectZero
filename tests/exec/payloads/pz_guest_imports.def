@@ -16,3 +16,5 @@ EXPORTS
     pz_k_async_read_and_wait
     pz_k_get_shared_buffer
     pz_k_report_checksum
+    pz_g_run_compute_and_render
+    pz_g_get_readback_buffer

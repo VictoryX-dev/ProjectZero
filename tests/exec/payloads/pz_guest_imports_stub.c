@@ -85,3 +85,17 @@ __declspec(dllexport) void pz_k_report_checksum(uint32_t worker_idx, uint64_t fn
     (void)fnv1a;
     (void)crc64;
 }
+
+__declspec(dllexport) uint64_t pz_g_run_compute_and_render(
+    const void* input_data,
+    uint32_t byte_count,
+    uint32_t seed) {
+    (void)input_data;
+    (void)byte_count;
+    (void)seed;
+    return 0;
+}
+
+__declspec(dllexport) void* pz_g_get_readback_buffer(void) {
+    return (void*)0;
+}

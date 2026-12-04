@@ -1,7 +1,7 @@
 # Project Zero — Subsystem Boundaries & Contracts
 
-> **Authority:** Formalizes `ADR-001` and `ADR-008`–`ADR-022` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md), and [milestone-4-kernel-spec.md](milestone-4-kernel-spec.md).
-> **Status:** Milestone 4 (*Kernel Compatibility & Asynchronous I/O*) active. Subsystems 1 (`pz_exec`), 2 (`pz::platform::vm` + `GuestVaManager`), 3 (`PhysicalMemoryManager` + `PersistentBackingArena` + `MemoryBudgetTracker`), 4 (`CoherencyTracker` — `ADR-012` gate remains **OPEN**), 5 (`RetirementManager` + `MultiDomainTimelineHost` + `CpuCompletionTimeline`), 6 (`pz_kernel`: `GuestHandleTable`, `WaitService`, `AddressWaitService`, `GuestThreadManager`, `KernelTimer`, `SandboxedFileSystem`, `AsyncIoEngine`, `KernelRuntime`), 10 (CPU timeline domain & multi-object wait/cancel semantics), and 11 (`pz::core`) have active implementation; all 11 boundaries remain binding for every subsequent milestone.
+> **Authority:** Formalizes `ADR-001` and `ADR-008`–`ADR-026` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md), [milestone-4-kernel-spec.md](milestone-4-kernel-spec.md), and [milestone-5-graphics-spec.md](milestone-5-graphics-spec.md).
+> **Status:** Milestone 5 (*Direct3D 12 Graphics Foundation*) active. All 11 core subsystems now have active implementations across `pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, `pz_kernel`, and `pz_graphics` (`D3d12DeviceContext`, `GpuMemoryManager`, `GpuCoherencyManager`, `GpuQueueContext`, `DescriptorSystem`, `CommandContextPool` + `DirectD3d12CommandRecorder` / `LinearCommandIrRecorder`, `GraphicsRuntime`), with `ADR-012` closed for 6 verified coherency classes and explicitly open/unsupported for `UnsynchronizedConcurrentCpuGpuAliased` (`ADR-024`). All 11 subsystem boundaries remain strictly binding.
 
 ---
 
@@ -116,30 +116,32 @@ flowchart TD
   - Must **not** directly allocate or mutate GPU resources or descriptor heaps.
   - Must **not** silently swallow Win32 `GetLastError()` failures; every failure must map to `pz::core::Error` with `os_code` preserved.
 
-### Subsystem 7: Graphics Command Processing (Direct D3D12 + Optional Lightweight IR)
-- **Responsibility:** Translating guest GPU command streams into D3D12 command lists. Provides a direct low-overhead lowering fast path for 1:1 state/draw mappings and an optional compact, linear, arena-allocated Command IR for barrier coalescing, state validation, indirect/predicated lowering, future DXR acceleration-structure barrier synthesis, and deterministic replay.
-- **Inputs:** Guest command buffers, resource bindings (Subsystems 4 & 8), pipeline/shader metadata, runtime config (`enable_experimental_command_ir`).
-- **Outputs:** Recorded D3D12 command lists (or linear IR packets lowered into D3D12 command lists) ready for Subsystem 9.
+### Subsystem 7: Graphics Command Processing (`pz_graphics::command_submission` — Implemented in Milestone 5)
+- **Responsibility:** Translating graphics/compute operations via replaceable `ICommandRecorder` with a default direct lowering path (`DirectD3d12CommandRecorder`) and an optional configurable compact linear Command IR (`LinearCommandIrRecorder` when `enable_experimental_command_ir == true`), explicit subresource `Transition`/`UAV`/`Aliasing` barrier batching (zero speculative barrier removal), PIX/debug command markers, and fence-gated `CommandContextPool` recycling `ID3D12CommandAllocator` strictly after GPU fence completion (`ADR-026`).
+- **Inputs:** Resource bindings, barriers, descriptor tables (Subsystems 4 & 8), pipeline/shader state, queue type, runtime config.
+- **Outputs:** Recorded `ID3D12GraphicsCommandList`s ready for Subsystem 9.
 - **Forbidden Couplings:**
   - Must **not** call `ID3D12CommandQueue::ExecuteCommandLists` directly (owned by Subsystem 9).
   - Must **not** mutate shader-visible descriptor heaps in place without going through Subsystem 8's publication protocol.
+  - Must **not** reset an `ID3D12CommandAllocator` before its associated GPU fence epoch completes.
   - Must **not** directly allocate raw OS virtual memory (owned by Subsystem 2).
 
-### Subsystem 8: Descriptor Heap & Publication Management
-- **Responsibility:** Managing CPU staging descriptor heaps and GPU shader-visible descriptor heaps (CBV/SRV/UAV and Sampler). Implements double-buffered/ring-buffered or immutable-table descriptor publication so in-flight GPU work never observes torn or overwritten descriptors.
-- **Inputs:** Descriptor creation/update requests from Subsystem 7; timeline epochs from Subsystem 10.
-- **Outputs:** Validated GPU descriptor handles/table offsets; retired descriptor ranges handed to Subsystem 5.
+### Subsystem 8: Descriptor Heap & Publication Management (`pz_graphics::descriptors` — Implemented in Milestone 5)
+- **Responsibility:** Managing 40-bit generation-validated CPU staging descriptor pools (`CBV_SRV_UAV`, `RTV`, `DSV`, `SAMPLER`) and shader-visible GPU heaps (`CBV_SRV_UAV` partitioned into Persistent Bindless Region + Submission Ring Region, plus `SAMPLER`), publishing contiguous descriptor tables via `CopyDescriptorsSimple`, retiring persistent bindless ranges via `RetirementManager`, and reclaiming transient ring slots strictly by completed multi-queue fence watermarks (`OutOfMemory` on exhaustion — never overwriting live GPU descriptors, `ADR-025`).
+- **Inputs:** Descriptor creation/publication requests from Subsystem 7; multi-queue timeline epochs from Subsystem 10.
+- **Outputs:** Generation-checked `CpuDescriptorHandle`s and shader-visible `GpuDescriptorTableHandle`s; retired ranges handed to Subsystem 5.
 - **Forbidden Couplings:**
-  - Must **not** overwrite shader-visible descriptor slots whose retirement epoch has not completed.
-  - Must **not** serialize all threads behind a single global descriptor mutex; uses per-frame/per-thread staging arenas merged or published atomically by epoch.
+  - Must **not** overwrite shader-visible descriptor slots whose retirement epoch has not completed across all referencing queues.
+  - Must **not** serialize all threads behind a single global descriptor mutex across unrelated heap kinds.
 
-### Subsystem 9: Queue Submission & Batching
-- **Responsibility:** Owning D3D12 command queues (Direct, Compute, Copy), batching recorded command lists to minimize kernel submission overhead, inserting cross-queue timeline fence signals/waits, and driving swap-chain presentation and frame pacing.
-- **Inputs:** Recorded command lists from Subsystem 7, dependency edges from Subsystem 10, presentation targets.
-- **Outputs:** Batched `ExecuteCommandLists` submissions, monotonic fence signal values returned to Subsystem 10, frame-pacing telemetry to Subsystem 11.
+### Subsystem 9: Queue Submission & Batching (`pz_graphics::gpu_queues` — Implemented in Milestone 5)
+- **Responsibility:** Owning independent vendor-neutral `Direct`, `Compute`, and `Copy` `GpuQueueContext`s, pairing `ExecuteCommandLists` + `Signal` atomically under per-queue submission locks ordered `Direct(0) < Compute(1) < Copy(2)` (`ADR-023`), inserting GPU-side cross-queue `Wait`s without CPU stalls, guarding `ID3D12Fence::GetCompletedValue() == UINT64_MAX` device-loss faults, providing pooled-event CPU waits (`SetEventOnCompletion`), and exposing `GpuTimestampProfiler` (`D3D12_QUERY_HEAP_TYPE_TIMESTAMP`).
+- **Inputs:** Recorded command lists from Subsystem 7, cross-queue fence edges from Subsystem 10, device health from `D3d12DeviceContext`.
+- **Outputs:** Batched `ExecuteCommandLists` submissions, strictly monotonic `CommandSubmissionTicket` epochs advancing `MultiDomainTimelineHost`, GPU timestamp telemetry to Subsystem 11.
 - **Forbidden Couplings:**
   - Must **not** parse guest command streams or rewrite shaders (owned by Subsystem 7).
-  - Must **not** perform synchronous CPU-GPU stalls on the hot submission path except on explicit guest fence waits or shutdown.
+  - Must **not** advance `MultiDomainTimelineHost` or `RetirementManager` to `UINT64_MAX` on device removal.
+  - Must **not** use spin-wait loops for CPU fence waits or perform synchronous hot-path stalls except on explicit fence waits / shutdown.
 
 ### Subsystem 10: Synchronization & Dependency DAG / Timeline Tracking
 - **Responsibility:** Maintaining monotonic `uint64_t` timeline counters across CPU threads and GPU queues (Direct/Compute/Copy), tracking cross-queue hazard edges, coalescing resource transition/UAV/aliasing barriers, and publishing completed epochs to Subsystems 4, 5, 8, and 9.

@@ -1,7 +1,7 @@
 # Project Zero — Phased Development Roadmap & Risk Prevention Matrix
 
-> **Current Phase:** **Milestone 4 — Kernel Compatibility & Asynchronous I/O** *(Baselines `v0.1.0-foundation-zero`, `v0.2.0-memory-core`, and `v0.3.0-native-execution` locked and verified)*
-> **Status Notice:** Project Zero is at Milestone 4 (*Kernel Compatibility & Asynchronous I/O*). It provides sharded handle management, Win32-backed synchronization, 1:1 managed guest threads, per-handle high-resolution timers, out-of-order CPU completion timelines, and sandboxed Overlapped + IOCP async storage I/O (`pz_kernel`). **Native execution is NOT a security sandbox, `ADR-012` CPU/GPU coherency remains OPEN, and Project Zero does NOT yet execute retail/commercial Xbox software.**
+> **Current Phase:** **Milestone 5 — Direct3D 12 Graphics Foundation** *(Baselines `v0.1.0-foundation-zero`, `v0.2.0-memory-core`, `v0.3.0-native-execution`, and `v0.4.0-kernel-compatibility` locked and verified)*
+> **Status Notice:** Project Zero is at Milestone 5 (*Direct3D 12 Graphics Foundation*). It delivers a vendor-neutral D3D12 multi-queue engine (`pz_graphics`) validated on real hardware with D3D12 Debug Layer + GPU-Based Validation, closing `ADR-012` for 6 verified coherency classes while keeping `UnsynchronizedConcurrentCpuGpuAliased` explicitly unsupported (`ADR-024`). **Native execution is NOT a security sandbox, synthetic compute/render workloads are NOT retail game FPS, and Project Zero does NOT yet execute retail/commercial Xbox software.**
 
 ---
 
@@ -29,19 +29,19 @@
   - Subsystem 1 (`pz_exec`): standalone bounds-checked PE32+ AMD64 parser (`PeParser`) + 10,000-seed fuzzer, deny-by-default `HostImportRegistry`, `DirectIdentity`-only W^X `ModuleLoader`, `UnwindRegistry`, FLS-backed `ExecutionContext` & `GuestTlsManager`, MASM64 Win64 ABI verifier (`win64_abi_verify.asm`), POD-only `seh_guard`, and `security_policy`.
   - Verified 53/53 CTest + 265/265 5× stress PASS across Debug/Release/RelWithDebInfo/ASan (1,272/1,272 total executions) with zero M2 benchmark regression.
 
-### Milestone 4: Kernel Synchronization, Threading, & Storage I/O *(Current)*
+### Milestone 4: Kernel Synchronization, Threading, & Storage I/O *(Completed — Tag `v0.4.0-kernel-compatibility`)*
 - **Scope:**
-  - Subsystem 6 (`pz_kernel`): intrusive ref-counted `KernelObject`/`WaitableObject` (`object_id` total ordering); 32-shard non-wrapping `GuestHandleTable` (`[shard:5 | slot:19 | generation:40]` with permanent slot retirement & ref-drop outside locks); `CancellationSource`/`CancellationToken`; `KernelEvent` (manual/auto-reset preserving signals across unsatisfied `wait_all`), recursive/abandonable `KernelMutex`, bounded `KernelSemaphore`; `WaitService` (single-object fast path, `wait_any`, atomic non-destructive two-phase `wait_all` via `WaitOnAddress`); `AddressWaitService` (`VaPinGuard`).
-  - 1:1 managed `GuestThreadManager` integrated with `pz_exec` (`ModuleExecutionLease` released in host wrapper after guest return/unwind; non-cooperative `StrandedOnShutdown` leak-over-UAF policy without `TerminateThread`; Section 7 PE static TLS `gs:[58h]` blocker verified via `payload_tls_static_rejected`).
-  - Per-handle `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` `KernelTimer` (zero global `timeBeginPeriod`) + `MultiDomainTimelineHost` & contiguous-watermark out-of-order `CpuCompletionTimeline` advancing `RetirementManager`'s `Cpu` domain without touching GPU/Compute/Copy domains.
-  - Read-only `SandboxedFileSystem` (post-open `BY_HANDLE_FILE_INFORMATION` + `GetFinalPathNameByHandleW` symlink/junction rejection) + replaceable `IAsyncIoBackend` / `Win32IocpBackend` 5-state `AsyncIoEngine` (`CancelIoEx` never reclaiming before terminal IOCP harvest, `VaPinGuard` across pending I/O, callbacks strictly outside locks) + deterministic multi-phase `KernelRuntime` shutdown.
-- **Exit Criteria:** Zero-warning Debug/Release/RelWithDebInfo/ASan builds across all M1–M4 targets (`pz_tests`, `pz_memory_tests`, `pz_exec_tests`, `pz_kernel_tests`), seeded randomized concurrency & Section 13 full-stack integrated workload pass, 1–32T kernel + OS-cached/unbuffered storage benchmarks, zero M1–M3 regressions, and independent 13-gate verification sign-off.
+  - Subsystem 6 (`pz_kernel`): intrusive ref-counted `KernelObject`/`WaitableObject`, 32-shard non-wrapping `GuestHandleTable`, `CancellationSource`/`CancellationToken`, `KernelEvent`/`KernelMutex`/`KernelSemaphore`, atomic two-phase ascending-`object_id` `WaitService`, `AddressWaitService` (`VaPinGuard`), 1:1 managed `GuestThreadManager` (`StrandedOnShutdown` without `TerminateThread`; Section 7 `gs:[58h]` static TLS blocker verified), per-handle high-res `KernelTimer`, contiguous-watermark `CpuCompletionTimeline`, post-open read-only `SandboxedFileSystem`, 5-state Overlapped + IOCP `AsyncIoEngine`, and deterministic multi-phase `KernelRuntime`.
+  - Verified 68/68 CTest + 340/340 5× stress PASS across Debug/Release/RelWithDebInfo/ASan (1,632/1,632 executions) + 1–32T & OS-cached/unbuffered NVMe benchmarks.
 
-### Milestone 5: D3D12 Command, Resource, & Descriptor Engine
+### Milestone 5: D3D12 Command, Resource, Descriptor & Coherency Engine *(Current)*
 - **Scope:**
-  - Subsystems 7, 8, 9, and 10 (GPU): Vendor-neutral D3D12 device/queue management (Direct, Compute, Copy), Direct lowering fast path + optional linear arena Command IR, barrier coalescing, CPU-to-GPU descriptor publication with epoch safety, batched `ExecuteCommandLists`, and bounded-latency swap-chain frame pacing.
-  - Residency manager enforcing discrete PC VRAM budgets (including ReBAR capability gating and graceful demotion on 8–12 GB GPUs).
-- **Exit Criteria:** Synthetic multi-threaded D3D12 rendering/compute stress workloads passing D3D12 Debug Layer + GPU-Based Validation (GBV) with zero barrier/lifetime errors and stable p99 frame times across AMD/NVIDIA/Intel hardware.
+  - `D3d12DeviceContext`: vendor-neutral DXGI adapter enumeration, feature/SM/ReBAR/SDK-10.0.22621-safe `OPTIONS16`/`GPU_UPLOAD` dynamic probing, Debug Layer + GBV + DRED (`ID3D12DeviceRemovedExtendedDataSettings1`), `ID3D12InfoQueue` error counting, and live object leak summary.
+  - `GpuMemoryManager`: live `IDXGIAdapter3::QueryVideoMemoryInfo` budgets, persistent `DEFAULT` `64 KiB` placed suballocator, fenced `UPLOAD` submission ring, `READBACK` buffers, capability-gated `GPU_UPLOAD`, placed resource aliasing, and multi-queue `RetirementManager` reclamation.
+  - `GpuCoherencyManager` (`ADR-024`): closes `ADR-012` for 6 verified production classes (`ImmutableGpu`, `ExplicitStagedUploadReadback`, `PrivateWriteWatchCoherent`, `SmallBufferShadowDiff`, `ScopedEpochPageTrap`, `DirectGpuUploadHeap`) with immutable `UPLOAD` ring snapshot isolation, and deterministically rejects Class 7 (`UnsynchronizedConcurrentCpuGpuAliased`).
+  - `GpuQueueContext` × 3 (`Direct`/`Compute`/`Copy`, `Direct < Compute < Copy` ordering, `UINT64_MAX` device-loss guard, GPU-side `Wait`, pooled-event CPU wait, `GpuTimestampProfiler`), `DescriptorSystem` (40-bit CPU staging + persistent bindless + fence-gated transient ring), `CommandContextPool` + `DirectD3d12CommandRecorder` + optional `LinearCommandIrRecorder`, and `GraphicsRuntime`.
+  - Build-time `dxc.exe` SM 6.0 HLSL shaders, synthetic Workloads A–J (including `payload_m5_graphics` full-stack guest-to-GPU workload and D3D12 Debug Layer + GBV 0-error gate), and Release hardware benchmarks vs. minimal raw D3D12 baseline.
+- **Exit Criteria:** Zero-warning Debug/Release/RelWithDebInfo/ASan builds across all M1–M5 targets (`pz_tests`, `pz_memory_tests`, `pz_exec_tests`, `pz_kernel_tests`, `pz_graphics_tests`), 0 `ID3D12InfoQueue` errors under Debug Layer + GBV, 0 leaked live D3D12 objects, authentic RX 9070 XT Release benchmarks vs. raw D3D12, zero M1–M4 regressions, and independent 13-gate verification sign-off.
 
 ### Milestone 6: Integrated DXR & End-to-End Validation
 - **Scope:**

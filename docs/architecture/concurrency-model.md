@@ -1,6 +1,6 @@
 # Project Zero — Concurrency & Synchronization Architecture
 
-> **Authority:** Formalizes `ADR-004`, `ADR-010`, `ADR-017`, `ADR-018`, `ADR-019`, `ADR-020`, `ADR-021`, and `ADR-022` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md), and [milestone-4-kernel-spec.md](milestone-4-kernel-spec.md).
+> **Authority:** Formalizes `ADR-004`, `ADR-010`, `ADR-017`, `ADR-018`–`ADR-022`, and `ADR-023` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md), [milestone-4-kernel-spec.md](milestone-4-kernel-spec.md), and [milestone-5-graphics-spec.md](milestone-5-graphics-spec.md).
 > **Goal:** Achieve predictable, deadlock-free multi-core scaling across modern x86-64 CPUs (1–32+ hardware threads) with deterministic frame pacing and zero data races.
 
 ---
@@ -17,14 +17,20 @@
 
 ---
 
-## 2. Strict Global Lock Hierarchy (`ADR-010`, Extended in `ADR-017` & `ADR-018`)
+## 2. Strict Global Lock Hierarchy (`ADR-010`, Extended in `ADR-017`, `ADR-018` & `ADR-023`)
 
-No lock may **ever** be held across a blocking OS wait (`WaitOnAddress`, `GetQueuedCompletionStatusEx`, `std::thread::join`) or across user/guest completion callbacks (`ADR-018`). To make deadlock structurally impossible across the Kernel, Native Execution, Memory Core, and all subsequent subsystems, locks **must** be acquired strictly in outer-to-inner ascending level order (and ascending shard/partition/`object_id` order within any level):
+No lock may **ever** be held across a blocking OS wait (`WaitOnAddress`, `GetQueuedCompletionStatusEx`, `WaitForSingleObject` on GPU fence events, `std::thread::join`) or across user/guest completion callbacks (`ADR-018`, `ADR-023`). To make deadlock structurally impossible across Graphics, Kernel, Native Execution, Memory Core, and all subsequent subsystems, locks **must** be acquired strictly in outer-to-inner ascending level order (and ascending shard/partition/queue/`object_id` order within any level):
 
 | Level | Owner | Lock Type | Ordering & Scope Rules |
 | :---: | :--- | :--- | :--- |
-| **Level 0.5 (Outer)** | `KernelRuntime` | `ContentionMutex` | Lifecycle state transitions (`shutting_down_`). Released before blocking thread/I/O drains. |
+| **Level 0.3 (Outer)** | `GraphicsRuntime`, `D3d12DeviceContext` | `ContentionMutex` | Device lifecycle, shutdown, and DRED/device-loss diagnostic state. Released before blocking `wait_for_gpu_idle()`. |
+| **Level 0.4** | `GpuCoherencyManager` | 32× Shard `ContentionMutex` | Strictly ascending `GpuResourceId` shard order. Serializes dirty-page harvest / shadow diff / snapshot copy per resource. |
+| **Level 0.5** | `KernelRuntime` | `ContentionMutex` | Lifecycle state transitions (`shutting_down_`). Released before blocking thread/I/O drains. |
+| **Level 0.6** | `GpuQueueContext` (`Direct`, `Compute`, `Copy`) | Per-Queue `ContentionMutex` | Strictly ordered **`Direct (0) < Compute (1) < Copy (2)`**. Pairs `ExecuteCommandLists` + `Signal(fence, next_epoch)` atomically per queue so fence epochs are strictly monotonic in submission order. Never held during CPU fence waits. |
+| **Level 0.65** | `DescriptorSystem` (`CpuDescriptorHeapPool`, `ShaderVisibleDescriptorHeap`) | Per-Heap `ContentionMutex` | Protects generation-checked CPU staging pools and shader-visible bindless/ring head/tail watermarks. |
+| **Level 0.68** | `CommandContextPool` | Per-Queue `ContentionMutex` | Protects pooled `(ID3D12CommandAllocator, ID3D12GraphicsCommandList)` recycling strictly after completed fence epoch. |
 | **Level 0.7** | `GuestThreadManager` | `ContentionMutex` | Thread registry only; **never** held during `join()`. Acquires `ModuleExecutionLease` (Level 1.5 -> Level 2) before starting OS threads or outside blocking paths. |
+| **Level 0.72** | `GpuMemoryManager` | Heap/Suballocator Shard `ContentionMutex` | Protects `DEFAULT` placed suballocator, fenced `UPLOAD` ring, and `READBACK` / `GPU_UPLOAD` registries. |
 | **Level 0.8** | `AsyncIoEngine` | `ContentionMutex` | Pre-allocated `IoRequestSlot` pool & priority dispatch state. Pins guest buffers (`VaPinGuard`, Level 2) *before* acquiring slot locks; invokes completion callbacks & `KernelEvent::set()` strictly **outside** all internal locks. |
 | **Level 0.9** | `GuestHandleTable` | 32× `alignas(64)` `ContentionSharedMutex` | Pure short metadata leaf: increments intrusive `KernelObject` atomic ref-count under shard lock and drops `KernelObjectRef`s strictly **after** releasing the shard lock. |
 | **Level 0.95** | `WaitableObject` | `alignas(64)` `ContentionMutex` | Multi-object waits (`wait_any`, two-phase non-destructive `wait_all`) lock targets in **strictly ascending immutable `object_id` order** (`obj_a->object_id() < obj_b->object_id()`). Sleeps outside all locks via `WaitOnAddress`. |

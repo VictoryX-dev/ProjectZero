@@ -76,10 +76,10 @@ Configured and compiled from scratch in all four isolated verification directori
 
 | Configuration | Build Directory | Targets Built (All 7) | Warnings / Errors | `ctest --output-on-failure` | Stress (`--repeat until-fail:5`) | Stress Time |
 | :--- | :--- | :--- | :---: | :---: | :---: | ---: |
-| **Debug** | `build/msvc-debug` | `pz_core`, `pz_platform_vm`, `pz_memory`, `pz_tests`, `pz_memory_tests`, `pz_benchmarks`, `pz_memory_benchmarks` | **0 / 0** | **38 / 38 PASS** | **190 / 190 PASS** | `1.47 s` |
-| **Release** | `build/msvc-release` | All 7 targets | **0 / 0** | **38 / 38 PASS** | **190 / 190 PASS** | `1.16 s` |
-| **RelWithDebInfo** | `build/msvc-relwithdebinfo` | All 7 targets | **0 / 0** | **38 / 38 PASS** | **190 / 190 PASS** | `1.20 s` |
-| **ASan (`PZ_ENABLE_ASAN=ON`)** | `build/msvc-asan` | All 7 targets | **0 / 0** | **38 / 38 PASS** | **190 / 190 PASS** | `4.06 s` |
+| **Debug** | `msvc-debug` | `pz_core`, `pz_platform_vm`, `pz_memory`, `pz_tests`, `pz_memory_tests`, `pz_benchmarks`, `pz_memory_benchmarks` | **0 / 0** | **38 / 38 PASS** | **190 / 190 PASS** | `1.47 s` |
+| **Release** | `msvc-release` | All 7 targets | **0 / 0** | **38 / 38 PASS** | **190 / 190 PASS** | `1.16 s` |
+| **RelWithDebInfo** | `msvc-relwithdebinfo` | All 7 targets | **0 / 0** | **38 / 38 PASS** | **190 / 190 PASS** | `1.20 s` |
+| **ASan (`PZ_ENABLE_ASAN=ON`)** | `msvc-asan` | All 7 targets | **0 / 0** | **38 / 38 PASS** | **190 / 190 PASS** | `4.06 s` |
 | **Clang-CL** | *(N/A — absent on host)* | *(Configured, unverified on host)* | — | — | — | — |
 
 - **Total Independent Test Executions:** **912 / 912 PASS** (`152` baseline + `760` stress-repeat runs across Debug, Release, RelWithDebInfo, and ASan — zero ASan violations, zero hangs, zero flakiness).
@@ -88,11 +88,11 @@ Configured and compiled from scratch in all four isolated verification directori
 
 ## 5. Independent Hardware Benchmark Cross-Check (`[VERIFIED]`)
 
-Executed `build/msvc-release/pz_memory_benchmarks.exe` independently on an uncontended host CPU (`AMD Ryzen 9 9950X3D` 16C/32T, Windows `10.0.26300`, `VBS=Enabled`, QPC `10 MHz`) and cross-checked against [docs/benchmarks/milestone-2-memory-benchmarks.md](../benchmarks/milestone-2-memory-benchmarks.md):
+Executed `msvc-release/pz_memory_benchmarks.exe` independently on an uncontended host CPU (`AMD Ryzen 9 9950X3D` 16C/32T, Windows `10.0.26300`, `VBS=Enabled`, QPC `10 MHz`) and cross-checked against [docs/benchmarks/milestone-2-memory-benchmarks.md](../benchmarks/milestone-2-memory-benchmarks.md):
 
 - **Write-Tracking Probe Match (100%):** `private_write_watch=yes`, `section_write_watch=no (os_err=87)`, `veh_section_trap=yes`.
 
-| Workload | Reported (`milestone-2-memory-benchmarks.md`) | Independent Run (`build/msvc-release`) | Assessment |
+| Workload | Reported (`milestone-2-memory-benchmarks.md`) | Independent Run (`msvc-release`) | Assessment |
 | :--- | :--- | :--- | :--- |
 | `va/lookup` 32T (`parts=1` vs `parts=32`) | `19.0M` vs `165.3M ops/s` (`8.7x`; P99.9 `31.9 µs` vs `371.9 ns`) | `19.0M` vs `189.8M ops/s` (`10.0x`; P99.9 `28.8 µs` vs `331.2 ns`) | Authentic & reproducible |
 | `va/metadata_reserve_release` (1T / 32T) | `5.30M` / `4.35M ops/s` (`0.000` OS/op) | `5.33M` / `4.15M ops/s` (`0.000` OS/op) | Exact match |

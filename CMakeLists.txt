@@ -313,3 +313,112 @@ if(TARGET pz_exec
         pz_configure_sanitizers(pz_kernel_benchmarks)
     endif()
 endif()
+
+# Milestone 5: Direct3D 12 Graphics Foundation (pz_graphics) & DXC Shaders
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/buffer_hash_cs.hlsl")
+    find_program(PZ_DXC_EXECUTABLE dxc
+        HINTS "C:/Program Files (x86)/Windows Kits/10/bin/10.0.22621.0/x64"
+        REQUIRED
+    )
+
+    set(PZ_GENERATED_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
+    file(MAKE_DIRECTORY "${PZ_GENERATED_SHADER_DIR}")
+
+    function(pz_compile_hlsl out_list src_file profile entry out_header array_name)
+        set(out_path "${PZ_GENERATED_SHADER_DIR}/${out_header}")
+        add_custom_command(
+            OUTPUT "${out_path}"
+            COMMAND "${PZ_DXC_EXECUTABLE}" -WX -Ges -O3 -Qstrip_reflect
+                -T ${profile} -E ${entry}
+                -Fh "${out_path}" -Vn ${array_name}
+                "${CMAKE_CURRENT_SOURCE_DIR}/${src_file}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${src_file}"
+            COMMENT "Compiling HLSL ${src_file} (${profile}:${entry})"
+            VERBATIM
+        )
+        list(APPEND ${out_list} "${out_path}")
+        set(${out_list} "${${out_list}}" PARENT_SCOPE)
+    endfunction()
+
+    set(PZ_SHADER_HEADERS "")
+    pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/buffer_hash_cs.hlsl" "cs_6_0" "main" "buffer_hash_cs.hpp" "kBufferHashCsDxil")
+    pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/offscreen_tri_vs_ps.hlsl" "vs_6_0" "vs_main" "offscreen_tri_vs.hpp" "kOffscreenTriVsDxil")
+    pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/offscreen_tri_vs_ps.hlsl" "ps_6_0" "ps_main" "offscreen_tri_ps.hpp" "kOffscreenTriPsDxil")
+    pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/textured_quad_vs_ps.hlsl" "vs_6_0" "vs_main" "textured_quad_vs.hpp" "kTexturedQuadVsDxil")
+    pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/textured_quad_vs_ps.hlsl" "ps_6_0" "ps_main" "textured_quad_ps.hpp" "kTexturedQuadPsDxil")
+
+    add_custom_target(pz_generated_shaders DEPENDS ${PZ_SHADER_HEADERS})
+endif()
+
+if(TARGET pz_kernel
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/d3d12_device.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/graphics_runtime.cpp")
+    add_library(pz_graphics STATIC
+        src/graphics/d3d12_device.cpp
+        src/graphics/gpu_memory.cpp
+        src/graphics/gpu_coherency.cpp
+        src/graphics/gpu_queues.cpp
+        src/graphics/descriptors.cpp
+        src/graphics/command_submission.cpp
+        src/graphics/graphics_runtime.cpp
+    )
+    add_dependencies(pz_graphics pz_generated_shaders)
+    target_include_directories(pz_graphics PUBLIC
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+    )
+    target_link_libraries(pz_graphics PUBLIC
+        pz_core
+        pz_platform_vm
+        pz_memory
+        pz_exec
+        pz_kernel
+    )
+    target_link_libraries(pz_graphics PRIVATE
+        d3d12
+        dxgi
+        dxguid
+    )
+    pz_set_compiler_warnings(pz_graphics)
+    pz_configure_sanitizers(pz_graphics)
+
+    if(PZ_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/graphics/device_memory_descriptor_tests.cpp")
+        add_executable(pz_graphics_tests
+            tests/graphics/device_memory_descriptor_tests.cpp
+            tests/graphics/compute_render_pipeline_tests.cpp
+            tests/graphics/coherency_and_integrated_tests.cpp
+        )
+        add_dependencies(pz_graphics_tests
+            pz_generated_shaders
+            payload_m5_graphics
+        )
+        target_include_directories(pz_graphics_tests PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        target_link_libraries(pz_graphics_tests PRIVATE
+            pz_graphics
+            GTest::gtest_main
+        )
+        target_compile_definitions(pz_graphics_tests PRIVATE
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+        )
+        pz_set_compiler_warnings(pz_graphics_tests)
+        pz_configure_sanitizers(pz_graphics_tests)
+
+        gtest_discover_tests(pz_graphics_tests)
+    endif()
+
+    if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/d3d12_graphics_bench.cpp")
+        add_executable(pz_graphics_benchmarks
+            benchmarks/d3d12_graphics_bench.cpp
+        )
+        add_dependencies(pz_graphics_benchmarks pz_generated_shaders)
+        target_include_directories(pz_graphics_benchmarks PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        target_link_libraries(pz_graphics_benchmarks PRIVATE
+            pz_graphics
+        )
+        pz_set_compiler_warnings(pz_graphics_benchmarks)
+        pz_configure_sanitizers(pz_graphics_benchmarks)
+    endif()
+endif()

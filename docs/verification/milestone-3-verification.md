@@ -24,7 +24,7 @@
 | **Process Mitigations** (`query_process_mitigations()`) | `ACG=Disabled`, `CFG=Disabled`, `CET=Disabled`, `MicrosoftSignedOnly=Disabled`, `VBS=Enabled` |
 | **Compiler & Assembler** | MSVC `19.42.34436.0` (`cl.exe`), MASM64 `14.42.34436.0` (`ml64.exe`), Ninja, CMake, `/Z7` (`CMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded`) |
 | **`clang-cl.exe`** | **Absent on host** (`CLANG_CL_NOT_FOUND`; configured but unverified) |
-| **Isolated Verification Build Dirs** | `build/msvc-debug`, `build/msvc-release`, `build/msvc-relwithdebinfo`, `build/msvc-asan` |
+| **Isolated Verification Build Dirs** | `msvc-debug`, `msvc-release`, `msvc-relwithdebinfo`, `msvc-asan` |
 
 ---
 
@@ -84,20 +84,20 @@ All four isolated verification directories were configured cleanly from scratch 
 
 | Build Directory | Config / Flags | Ninja Steps | Warnings / Errors | `ctest --output-on-failure` | `ctest --repeat until-fail:5` |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| `build/msvc-debug` | `Debug` | `119/119` | `0 / 0` | **53/53 PASS** (`0.68 s`) | **265/265 PASS** (`2.45 s`) |
-| `build/msvc-release` | `Release` | `119/119` | `0 / 0` | **53/53 PASS** (`0.54 s`) | **265/265 PASS** (`1.84 s`) |
-| `build/msvc-relwithdebinfo` | `RelWithDebInfo` | `119/119` | `0 / 0` | **53/53 PASS** (`0.55 s`) | **265/265 PASS** (`1.86 s`) |
-| `build/msvc-asan` | `RelWithDebInfo` + `PZ_ENABLE_ASAN=ON` | `119/119` | `0 / 0` | **53/53 PASS** (`1.47 s`) | **265/265 PASS** (`6.49 s`) |
+| `msvc-debug` | `Debug` | `119/119` | `0 / 0` | **53/53 PASS** (`0.68 s`) | **265/265 PASS** (`2.45 s`) |
+| `msvc-release` | `Release` | `119/119` | `0 / 0` | **53/53 PASS** (`0.54 s`) | **265/265 PASS** (`1.84 s`) |
+| `msvc-relwithdebinfo` | `RelWithDebInfo` | `119/119` | `0 / 0` | **53/53 PASS** (`0.55 s`) | **265/265 PASS** (`1.86 s`) |
+| `msvc-asan` | `RelWithDebInfo` + `PZ_ENABLE_ASAN=ON` | `119/119` | `0 / 0` | **53/53 PASS** (`1.47 s`) | **265/265 PASS** (`6.49 s`) |
 
 - **Total Independent Test Executions:** **1,272 / 1,272 PASS** (`0` failures, `0` timeouts, `0` ASan reports, `0` warnings).
 - **Test Suite Breakdown (53 CTest cases):** `21` `pz_tests` (Milestone 1) + `21` `pz_memory_tests` (Milestone 2 + 4 Section 10 hardening tests) + `11` `pz_exec_tests` (Milestone 3).
-- **Freestanding Payload ASan Isolation Verified:** All 9 synthetic payload DLLs + `pz_guest_imports.dll` linked cleanly with `/NODEFAULTLIB /NOENTRY` and zero `__asan_*` runtime imports in `build/msvc-asan`.
+- **Freestanding Payload ASan Isolation Verified:** All 9 synthetic payload DLLs + `pz_guest_imports.dll` linked cleanly with `/NODEFAULTLIB /NOENTRY` and zero `__asan_*` runtime imports in `msvc-asan`.
 
 ---
 
 ## 6. Independent Benchmark Cross-Check & M2 Zero-Regression Verification (`[VERIFIED]`)
 
-Independently executed `build/msvc-release/pz_exec_benchmarks.exe` and `build/msvc-release/pz_memory_benchmarks.exe` on the final post-fix codebase and cross-checked against [milestone-3-execution-benchmarks.md](../benchmarks/milestone-3-execution-benchmarks.md) and [milestone-2-memory-benchmarks.md](../benchmarks/milestone-2-memory-benchmarks.md).
+Independently executed `msvc-release/pz_exec_benchmarks.exe` and `msvc-release/pz_memory_benchmarks.exe` on the final post-fix codebase and cross-checked against [milestone-3-execution-benchmarks.md](../benchmarks/milestone-3-execution-benchmarks.md) and [milestone-2-memory-benchmarks.md](../benchmarks/milestone-2-memory-benchmarks.md).
 
 ### 6.1 `pz_exec_benchmarks.exe` Independent Reproduction (`DCE Checksum = 0x80209e0`)
 

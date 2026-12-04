@@ -27,7 +27,7 @@
 | **Storage Test Volume** | `<local-nvme-volume>` (`NTFS`), `64 MiB` synthetic binary file, `4096 B` sector alignment |
 | **Compiler & Assembler** | MSVC `19.42.34436.0` (`cl.exe`), MASM64 `14.42.34436.0` (`ml64.exe`), Ninja, CMake, `/Z7` (`CMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded`) |
 | **`clang-cl.exe`** | **Absent on host** (`CLANG_CL_NOT_FOUND`; configured but unverified) |
-| **Isolated Verification Build Dirs** | `build/msvc-debug`, `build/msvc-release`, `build/msvc-relwithdebinfo`, `build/msvc-asan` |
+| **Isolated Verification Build Dirs** | `msvc-debug`, `msvc-release`, `msvc-relwithdebinfo`, `msvc-asan` |
 
 ---
 
@@ -90,18 +90,18 @@ All four isolated verification directories were configured cleanly from scratch 
 
 | Build Directory | Config / Flags | Ninja Steps | Warnings / Errors | `ctest --output-on-failure` | `ctest --repeat until-fail:5` |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| `build/msvc-debug` | `Debug` | `155/155` | `0 / 0` | **68/68 PASS** (`0.93 s`) | **340/340 PASS** (`4.13 s`) |
-| `build/msvc-release` | `Release` | `155/155` | `0 / 0` | **68/68 PASS** (`0.92 s`) | **340/340 PASS** (`3.50 s`) |
-| `build/msvc-relwithdebinfo` | `RelWithDebInfo` | `155/155` | `0 / 0` | **68/68 PASS** (`0.91 s`) | **340/340 PASS** (`3.51 s`) |
-| `build/msvc-asan` | `RelWithDebInfo` + `PZ_ENABLE_ASAN=ON` | `155/155` | `0 / 0` | **68/68 PASS** (`2.10 s`) | **340/340 PASS** (`9.32 s`) |
+| `msvc-debug` | `Debug` | `155/155` | `0 / 0` | **68/68 PASS** (`0.93 s`) | **340/340 PASS** (`4.13 s`) |
+| `msvc-release` | `Release` | `155/155` | `0 / 0` | **68/68 PASS** (`0.92 s`) | **340/340 PASS** (`3.50 s`) |
+| `msvc-relwithdebinfo` | `RelWithDebInfo` | `155/155` | `0 / 0` | **68/68 PASS** (`0.91 s`) | **340/340 PASS** (`3.51 s`) |
+| `msvc-asan` | `RelWithDebInfo` + `PZ_ENABLE_ASAN=ON` | `155/155` | `0 / 0` | **68/68 PASS** (`2.10 s`) | **340/340 PASS** (`9.32 s`) |
 
 - **Total Independent Test Executions:** **1,632 / 1,632 PASS** (`0` failures, `0` timeouts, `0` ASan reports, `0` warnings).
 - **Test Suite Breakdown (68 CTest cases):** `21` `pz_tests` (M1) + `21` `pz_memory_tests` (M2) + `11` `pz_exec_tests` (M3) + `15` `pz_kernel_tests` (M4).
-- **Freestanding Payload ASan Isolation Verified:** All synthetic guest payload DLLs (including `payload_tls_static_rejected.dll` and `payload_m4_integrated.dll`) built cleanly without ASan instrumentation in `build/msvc-asan`.
+- **Freestanding Payload ASan Isolation Verified:** All synthetic guest payload DLLs (including `payload_tls_static_rejected.dll` and `payload_m4_integrated.dll`) built cleanly without ASan instrumentation in `msvc-asan`.
 
 ---
 
-## 6. Independent Benchmark Cross-Check (`build/msvc-release/pz_kernel_benchmarks.exe`) (`[VERIFIED]`)
+## 6. Independent Benchmark Cross-Check (`msvc-release/pz_kernel_benchmarks.exe`) (`[VERIFIED]`)
 
 Executed independently on uncontended Ryzen 9 9950X3D (`<local-nvme-volume>` NTFS, `64 MiB` file, `4096 B` sector, `4` IOCP workers; `Final Proc Mem: WorkingSet=6 MiB, PrivateCommit=1 MiB`; `DCE Checksum = 0x32e0ea14`):
 

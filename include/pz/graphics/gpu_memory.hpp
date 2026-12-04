@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string_view>
+
+#include "pz/core/error.hpp"
+#include "pz/core/types.hpp"
+#include "pz/graphics/d3d12_device.hpp"
+#include "pz/graphics/graphics_types.hpp"
+#include "pz/memory/memory_budget.hpp"
+#include "pz/memory/os_memory_interface.hpp"
+#include "pz/memory/retirement_manager.hpp"
+
+namespace pz::graphics {
+
+struct GpuMemoryConfig {
+    std::uint64_t default_placed_heap_size_bytes{64ULL * 1024ULL * 1024ULL};
+    std::uint64_t upload_ring_capacity_bytes{32ULL * 1024ULL * 1024ULL};
+    bool enable_gpu_upload_heap{true};
+};
+
+struct GpuBufferDesc {
+    core::ByteSize size{0};
+    GpuHeapDomain domain{GpuHeapDomain::DefaultDeviceLocal};
+    bool allow_uav{false};
+    bool use_placed_suballocation{true};
+    std::string_view debug_name{};
+};
+
+struct GpuTexture2DDesc {
+    std::uint32_t width{1};
+    std::uint32_t height{1};
+    // DXGI_FORMAT numeric values: R8G8B8A8_UNORM = 28, D32_FLOAT = 40
+    std::uint32_t dxgi_format{28};
+    bool allow_render_target{false};
+    bool allow_depth_stencil{false};
+    bool allow_uav{false};
+    bool use_placed_suballocation{false};
+    std::string_view debug_name{};
+};
+
+struct UploadSlice {
+    ID3D12Resource* upload_resource{nullptr};
+    std::uint64_t offset{0};
+    std::uint64_t size{0};
+    std::uint64_t gpu_va{0};
+    std::byte* mapped_cpu_ptr{nullptr};
+    std::uint64_t slice_token{0};
+};
+
+struct GpuResourceInfo {
+    GpuResourceId id{};
+    ID3D12Resource* resource{nullptr};
+    GpuHeapDomain domain{GpuHeapDomain::DefaultDeviceLocal};
+    GpuHeapId heap_id{};
+    std::uint64_t heap_offset{0};
+    std::uint64_t size_bytes{0};
+    std::uint64_t aligned_size_bytes{0};
+    std::uint64_t gpu_va{0};
+    std::byte* mapped_cpu_ptr{nullptr};
+    bool is_placed{false};
+    bool is_texture{false};
+    bool is_aliased{false};
+    GpuResourceState initial_state{GpuResourceState::Common};
+};
+
+struct GpuMemoryMetrics {
+    std::uint64_t persistent_heap_reserved_bytes{0};
+    std::uint64_t placed_in_use_bytes{0};
+    std::uint64_t peak_placed_in_use_bytes{0};
+    std::uint64_t committed_resource_bytes{0};
+    std::uint64_t peak_committed_resource_bytes{0};
+    std::uint64_t upload_ring_capacity_bytes{0};
+    std::uint64_t upload_ring_in_flight_bytes{0};
+    std::uint64_t readback_bytes{0};
+    double fragmentation_ratio{0.0};
+    DxgiMemoryBudgetInfo dxgi_budget{};
+    memory::LockContentionSnapshot contention{};
+};
+
+class GpuMemoryManager {
+public:
+    [[nodiscard]] static core::Result<std::unique_ptr<GpuMemoryManager>> create(
+        D3d12DeviceContext& device,
+        memory::MemoryBudgetTracker& budget,
+        memory::RetirementManager& retirement,
+        memory::ITimelineProvider& timelines,
+        const GpuMemoryConfig& config = {}) noexcept;
+
+    ~GpuMemoryManager() noexcept;
+
+    GpuMemoryManager(const GpuMemoryManager&) = delete;
+    GpuMemoryManager& operator=(const GpuMemoryManager&) = delete;
+
+    [[nodiscard]] core::Result<GpuResourceId> create_buffer(
+        const GpuBufferDesc& desc) noexcept;
+
+    [[nodiscard]] core::Result<GpuResourceId> create_texture_2d(
+        const GpuTexture2DDesc& desc) noexcept;
+
+    // Creates a placed buffer aliasing the exact physical [heap, offset] range of an
+    // existing placed buffer (for explicit D3D12 Aliasing barrier verification).
+    [[nodiscard]] core::Result<GpuResourceId> create_aliased_buffer_in_heap(
+        GpuResourceId existing_placed_resource,
+        core::ByteSize size,
+        bool allow_uav = false,
+        std::string_view debug_name = {}) noexcept;
+
+    [[nodiscard]] core::Result<UploadSlice> allocate_upload_slice(
+        std::uint64_t size,
+        std::uint64_t alignment = 256,
+        std::span<const memory::FenceDependency> fence_deps = {}) noexcept;
+
+    // Stamps final fence dependencies onto a previously unsealed upload slice.
+    void seal_upload_slice(
+        std::uint64_t slice_token,
+        std::span<const memory::FenceDependency> fence_deps) noexcept;
+
+    void reclaim_completed_uploads() noexcept;
+
+    [[nodiscard]] core::Result<GpuResourceInfo> query_resource(
+        GpuResourceId id) const noexcept;
+
+    [[nodiscard]] ID3D12Resource* native_resource(GpuResourceId id) const noexcept;
+
+    [[nodiscard]] core::Status retire_resource(
+        GpuResourceId id,
+        std::span<const memory::FenceDependency> deps = {}) noexcept;
+
+    [[nodiscard]] std::size_t active_resource_count() const noexcept;
+    [[nodiscard]] GpuMemoryMetrics metrics() const noexcept;
+
+    // Must be called after GPU idle + retirement poll so all D3D12 heaps/resources drop cleanly.
+    void shutdown() noexcept;
+
+private:
+    struct Impl;
+    struct ImplDeleter {
+        void operator()(Impl* p) const noexcept;
+    };
+
+    explicit GpuMemoryManager(std::unique_ptr<Impl, ImplDeleter> impl) noexcept;
+
+    std::unique_ptr<Impl, ImplDeleter> impl_{nullptr};
+};
+
+}  // namespace pz::graphics

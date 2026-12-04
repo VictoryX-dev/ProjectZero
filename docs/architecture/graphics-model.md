@@ -1,7 +1,7 @@
 # Project Zero — Graphics Architecture
 
-> **Authority:** Formalizes `ADR-005` from [foundation-zero-spec.md](foundation-zero-spec.md).
-> **Status:** Architectural blueprint for Milestones 5–6. Foundation Zero and Milestones 2–4 do **not** link D3D12 or execute GPU commands. The `ADR-012` CPU/GPU Coherency Gate remains **OPEN** for Milestone 5.
+> **Authority:** Formalizes `ADR-005` and `ADR-023`–`ADR-026` from [foundation-zero-spec.md](foundation-zero-spec.md) and [milestone-5-graphics-spec.md](milestone-5-graphics-spec.md).
+> **Status:** **Implemented in Milestone 5 (`pz_graphics`)** for vendor-neutral Direct3D 12 compute, off-screen rendering, multi-queue sync, descriptor publication, and class-specific CPU/GPU coherency (`ADR-024`). `ADR-012` is **closed** for 6 verified resource classes and remains **explicitly open/unsupported** for `UnsynchronizedConcurrentCpuGpuAliased`. DXR (Section 5) remains planned for Milestone 6.
 
 ---
 
@@ -60,9 +60,10 @@ Shader-visible descriptor heaps (`D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV` and `D
 
 ## 4. Queue Submission, Batching, & Cross-Queue Sync (Subsystems 9 & 10)
 
-- **Three Native Queues:** Direct (3D), Async Compute, and Copy (DMA), mapped to independent `CompletionDomainType::{GraphicsQueue, ComputeQueue, CopyQueue}` timelines (`RetirementManager` / `ITimelineProvider`, Milestone 2).
-- **Coherency Gate for Milestone 5 (`ADR-012`):** Because `MapViewOfFile3` section-backed CPU aliases cannot use `MEM_WRITE_WATCH` (`ERROR_INVALID_PARAMETER` `[VERIFIED]`), Milestone 5 must select per-resource coherency strategies for persistently CPU-writable + GPU-sampled aliased resources (scoped one-shot `VEH` per GPU-cached epoch, explicit command-stream invalidation, or SIMD dirty scanning for small buffers).
-- **Batching Discipline:** Command lists recorded in parallel across worker threads are collected in deterministic guest submission order and submitted via batched `ExecuteCommandLists` calls, minimizing WDDM kernel transitions.
+- **Three Native Queues (`GpuQueueContext`):** Direct (3D), Async Compute, and Copy (DMA), mapped to independent `CompletionDomainType::{GraphicsQueue, ComputeQueue, CopyQueue}` timelines in `MultiDomainTimelineHost` + `RetirementManager`, with per-queue submission locks ordered **`Direct (0) < Compute (1) < Copy (2)`** (`ADR-023`).
+- **`UINT64_MAX` Device-Loss Fence Guard (`ADR-023`):** Because `ID3D12Fence::GetCompletedValue()` returns `UINT64_MAX` on device removal, `GpuQueueContext::poll_completed_epoch()` explicitly guards `val == UINT64_MAX`, queries `GetDeviceRemovedReason()` + DRED (`ID3D12DeviceRemovedExtendedDataSettings1`), marks the device `DeviceLost`, and **never** advances `MultiDomainTimelineHost` or `RetirementManager` to `UINT64_MAX`.
+- **Coherency Closure & Open Boundary (`ADR-024` / `ADR-012`):** `GpuCoherencyManager` closes `ADR-012` for 6 verified production classes (`ImmutableGpu`, `ExplicitStagedUploadReadback`, `PrivateWriteWatchCoherent`, `SmallBufferShadowDiff`, `ScopedEpochPageTrap`, and capability-gated `DirectGpuUploadHeap` probed via `D3D12_FEATURE_D3D12_OPTIONS16 = 45`), copying dirty CPU data into immutable `UPLOAD` ring snapshot slices at submission preparation. Class 7 (`UnsynchronizedConcurrentCpuGpuAliased`) remains **explicitly unsupported** (`UnsupportedFeature`).
+- **Batching & Pooled Allocators (`ADR-026`):** `CommandContextPool` recycles `(ID3D12CommandAllocator, ID3D12GraphicsCommandList)` pairs strictly after GPU fence completion; `ICommandRecorder` supports `DirectD3d12CommandRecorder` (default) and optional `LinearCommandIrRecorder` (`enable_experimental_command_ir`), always preserving explicit `Transition`/`UAV`/`Aliasing` barriers (zero speculative barrier removal).
 - **Cross-Queue Dependencies:** Whenever a Copy upload or Async Compute dispatch produces data consumed by the Direct queue, Subsystem 10 inserts an explicit `ID3D12CommandQueue::Signal` / `Wait` pair on the producer's monotonic timeline fence.
 - **Barrier Hygiene:** Transition barriers are split (`BEGIN_ONLY` / `END_ONLY`) or expressed via D3D12 Enhanced Barriers (when supported by the host driver) to maximize GPU overlap while preventing missing-barrier corruption or TDRs.
 

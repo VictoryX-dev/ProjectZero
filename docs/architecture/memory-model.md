@@ -1,6 +1,6 @@
 # Project Zero — Memory & Coherency Architecture
 
-> **Authority:** Formalizes `ADR-002`, `ADR-003`, `ADR-008`, `ADR-009`, `ADR-011`, `ADR-012`, `ADR-013`, `ADR-014`, and `ADR-017` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), and [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md).
+> **Authority:** Formalizes `ADR-002`, `ADR-003`, `ADR-008`, `ADR-009`, `ADR-011`, `ADR-012`, `ADR-013`, `ADR-014`, `ADR-017`, and `ADR-024` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md), and [milestone-5-graphics-spec.md](milestone-5-graphics-spec.md).
 > **Evidence Discipline:** Hardware architectural facts and empirical measurements are tagged `[VERIFIED]`, design deductions and unprofiled root-cause hypotheses `[INFERRED]`, and undocumented Xbox OS internals `[UNKNOWN]`.
 
 ---
@@ -138,12 +138,14 @@ Milestone 2 empirically evaluates four documented Windows x86-64 mechanisms via 
 | **Word / AVX2 Dirty-Page Scan** | Any readable CPU-mapped buffer (private or section view) | Zero OS calls and zero faults for small hot buffers; memory-bandwidth-bound for large resources | `[VERIFIED]` |
 | **PCIe Resizable BAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`)** | Future D3D12 adapters exposing ReBAR | Eliminates upload staging copies for CPU-write-only buffers; unsuitable for CPU-readback regions due to uncached/WC PCIe read penalty | `[INFERRED]` |
 
-### Documented Milestone 5 Decision Gate / Blocker (**REMAINS EXPLICITLY OPEN**)
-> **Gate Status:** **OPEN (Unresolved through Milestone 4).** Passing CPU-side `CoherencyTracker`, native x86-64 execution, and `pz_kernel` async I/O tests does **not** resolve production GPU coherency.
-
-Because `MapViewOfFile3` section-backed CPU aliases cannot use `MEM_WRITE_WATCH` (`[VERIFIED]`), **Milestone 5 (D3D12 Engine) must explicitly select a per-resource coherency strategy** for any persistently CPU-writable + GPU-sampled aliased resource:
-1. **Scoped one-shot `VEH` + `PAGE_READONLY` write-trapping** on GPU-cached epochs (re-armed only when promoted to GPU, never per-write),
-2. **Explicit command-stream / API invalidation** where guest semantics guarantee synchronization boundaries, or
-3. **Shadow-buffer SIMD/AVX2 dirty scanning** for small high-frequency uniform/constant buffers.
-
-Milestone 2 delivers the complete 9-dimension deterministic `CoherencyTracker` and capability probe without premature D3D12 coupling.
+### Documented Milestone 5 Coherency Gate — Resource-Class-Specific Closure (`ADR-024`)
+> **Gate Status:** **PARTIALLY CLOSED in Milestone 5 (`ADR-024`).**
+> - **CLOSED (6 Verified Production Classes in `GpuCoherencyManager`):**
+>   1. `ImmutableGpu`: One-time staged upload -> read-only GPU state; CPU writes rejected (`PermissionDenied`).
+>   2. `ExplicitStagedUploadReadback`: `stage_cpu_write()` copies immediately into an **immutable submission-scoped `UPLOAD` ring slice** (so subsequent CPU writes during pending GPU transfers never corrupt in-flight snapshots); readback gates `read_cpu_data` on completed queue fence epoch.
+>   3. `PrivateWriteWatchCoherent`: Non-aliased private `MEM_WRITE_WATCH` CPU backing harvested via `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` under Level 0.4 coherency lock -> immutable `UPLOAD` ring snapshot slices.
+>   4. `SmallBufferShadowDiff` (`<= 64 KiB`): Supports both private memory and **`MapViewOfFile3` aliased section views**; AVX2 / 64-bit scalar diff against shadow buffer under Level 0.4 coherency lock -> immutable `UPLOAD` ring snapshot slices.
+>   5. `ScopedEpochPageTrap`: Supports **`MapViewOfFile3` aliased section views** (`> 64 KiB` or general GPU-cached aliases); ASan-safe scoped `VEH` traps first write per `4 KiB` page / `64 KiB` tile per epoch (`<= 1` trap per touched tile per epoch, exact `VirtualProtect` counter tracked) -> immutable `UPLOAD` ring snapshot slices at submit.
+>   6. `DirectGpuUploadHeap`: Capability-gated `D3D12_HEAP_TYPE_GPU_UPLOAD` (`= 5`, probed via `D3D12_FEATURE_D3D12_OPTIONS16 = 45`) / CPU-visible L1 custom WC heap; write-mostly non-aliased with `_mm_sfence()` / release barrier prior to submission.
+> - **EXPLICITLY OPEN / HARDWARE-BOUNDED UNSUPPORTED CLASS (Class 7):**
+>   7. **`UnsynchronizedConcurrentCpuGpuAliased`:** Fine-grained simultaneous CPU+GPU mutation without submission boundaries, or expecting GPU UAV writes to appear directly inside Win32 `MapViewOfFile3` CPU section aliases without an explicit GPU->CPU readback copy. **Deterministically rejected with `ErrorCategory::UnsupportedFeature`** because discrete PCIe VRAM (`ID3D12Heap`) cannot back Win32 `CreateFileMapping2` CPU section views (`[VERIFIED]`).

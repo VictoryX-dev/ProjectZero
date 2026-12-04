@@ -142,7 +142,7 @@
 ---
 
 ## ADR-012: CPU/GPU Coherency Correctness Gate & Host Write-Detection Evaluation
-- **Status:** Accepted — **GATE EXPLICITLY OPEN (Unresolved through Milestone 4; Milestone 5 Blocker)**
+- **Status:** **PARTIALLY CLOSED in Milestone 5 (`ADR-024`)** — Closed for 6 Verified Production Resource Classes; **EXPLICITLY OPEN / UNSUPPORTED** for Class 7 (`UnsynchronizedConcurrentCpuGpuAliased`)
 - **Context:** An ownership state machine alone **cannot** detect unannounced native x86-64 CPU stores (`mov [reg], val`) to mapped guest memory (`[VERIFIED]`). Furthermore, Foundation Zero's M1 benchmark interpretation attributed multi-threaded `VirtualAlloc` scaling degradation to VBS/VAD/TLB shootdowns without ETW/PMU proof; those explanations are formally corrected to **`[INFERRED]` hypotheses**, while the poor native OS scaling itself remains **`[VERIFIED]`**.
 - **Decision:** Implement the 9-dimension deterministic `CoherencyTracker` in Milestone 2 alongside `probe_host_write_tracking_capabilities()` and synthetic benchmarks evaluating four Windows x86-64 write-detection mechanisms:
   1. `MEM_WRITE_WATCH` (`GetWriteWatch`): `[VERIFIED]` supported on private `VirtualAlloc` memory, **`[VERIFIED]` unsupported (`ERROR_INVALID_PARAMETER`) on `CreateFileMapping2` / `MapViewOfFile3` section views**.
@@ -153,7 +153,7 @@
   - *Assuming `MEM_WRITE_WATCH` works on aliased section views:* Rejected by empirical Windows kernel behavior (`ERROR_INVALID_PARAMETER`, `[VERIFIED]`).
   - *Prematurely coupling Milestone 2 to production D3D12 heaps:* Rejected to keep `pz_memory` independently verifiable and vendor-neutral.
 - **Invariants:** Scoped `VEH` handlers must strictly filter `ExceptionInformation[1]` to the exact target probe/resource range and return `EXCEPTION_CONTINUE_SEARCH` for all other faults (guaranteeing ASan shadow-memory safety).
-- **Unresolved Questions / Milestone 5 Blocker:** Because section-backed CPU aliases (`MapViewOfFile3`) cannot use `MEM_WRITE_WATCH`, Milestone 5 must select per-resource coherency policies (scoped one-shot `VEH` per GPU-cached epoch vs. explicit command-stream invalidation vs. SIMD dirty scan for small buffers) based on real D3D12 workload profiles (`[UNKNOWN]` until Milestone 5). **This gate remains explicitly OPEN through Milestone 4; passing simulated CPU-side coherency, native execution, and async I/O tests does not resolve production GPU coherency.**
+- **Unresolved Questions / Milestone 5 Outcome (`ADR-024`):** Milestone 5 closes this gate for 6 verified production resource classes (`ImmutableGpu`, `ExplicitStagedUploadReadback`, `PrivateWriteWatchCoherent`, `SmallBufferShadowDiff`, `ScopedEpochPageTrap`, and capability-gated `DirectGpuUploadHeap`) using immutable `UPLOAD` ring snapshot slices at submission preparation. **Class 7 (`UnsynchronizedConcurrentCpuGpuAliased`) remains explicitly OPEN and deterministically rejected (`UnsupportedFeature`)** because discrete PCIe VRAM (`ID3D12Heap`) cannot back Win32 `MapViewOfFile3` CPU section views (`[VERIFIED]`).
 
 ---
 
@@ -294,3 +294,61 @@
   - *Prematurely integrating `DirectStorage` before D3D12 exists:* Rejected because `DirectStorage` GPU-upload queues belong to Milestone 5+ alongside Subsystem 9 (`ADR-005`).
 - **Invariants:** Zero `OVERLAPPED` or guest-buffer unpin before terminal IOCP completion; zero double-reclaim (`acknowledge_and_reclaim` rejects stale/reclaimed IDs with `InvalidState`); zero callbacks inside locks.
 - **Unresolved Questions:** Measured `DirectStorage` vs. Win32 IOCP + D3D12 Copy queue trade-offs on host NVMe hardware (`[UNKNOWN]` until Milestone 5+).
+
+---
+
+## ADR-023: Extended Graphics Lock Hierarchy (`Levels 0.3–6.0`) & `UINT64_MAX` Device-Loss Fence Invariant
+- **Status:** Accepted (Milestone 5 — Implemented across `pz_graphics`)
+- **Context:** Direct3D 12 introduces three concurrent GPU queues (`Direct`, `Compute`, `Copy`), descriptor heaps, command allocator pools, GPU memory suballocators, and CPU/GPU coherency tracking that must coordinate safely with `RetirementManager` (Level 5) and `MultiDomainTimelineHost` without deadlocks or corrupting lifetimes on GPU TDR / device removal.
+- **Decision:**
+  1. Extend the global lock hierarchy (`ADR-010`/`ADR-017`/`ADR-018`) strictly outer-to-inner: **Level 0.3 (`GraphicsRuntime`/`D3d12DeviceContext`) -> Level 0.4 (`GpuCoherencyManager` 32 shards ascending `GpuResourceId`) -> Level 0.5 (`KernelRuntime`) -> Level 0.6 (`GpuQueueContext` strictly ordered `Direct(0) < Compute(1) < Copy(2)`) -> Level 0.65 (`DescriptorSystem`) -> Level 0.68 (`CommandContextPool`) -> Level 0.7 (`GuestThreadManager`) -> Level 0.72 (`GpuMemoryManager`) -> Levels 0.8–6.0**. Each `GpuQueueContext` pairs `ExecuteCommandLists` + `Signal(fence, next_epoch)` atomically under its Level 0.6 lock so signaled epochs are strictly monotonic in GPU submission order.
+  2. **Mandatory `UINT64_MAX` Device-Loss Fence Guard (`[VERIFIED]` D3D12 specification):** Because `ID3D12Fence::GetCompletedValue()` returns `UINT64_MAX` when a D3D12 device is removed/TDR'd, `GpuQueueContext::poll_completed_epoch()` **must** check `val == UINT64_MAX`, invoke `D3d12DeviceContext::check_device_health()` (`GetDeviceRemovedReason()` + DRED `ID3D12DeviceRemovedExtendedDataSettings1`), transition the device to `DeviceLost`, return `ErrorCategory::InvalidState`, and **never** advance `MultiDomainTimelineHost` or `RetirementManager` to `UINT64_MAX`!
+  3. **SDK `10.0.22621.0` Dynamic Probing (`[VERIFIED]`):** Probe `D3D12_FEATURE_D3D12_OPTIONS16` (`45`) and `D3D12_HEAP_TYPE_GPU_UPLOAD` (`5`) via `#ifndef`-guarded ABI-compatible constants at runtime, handling `E_INVALIDARG` / `FALSE` gracefully across all hardware vendors (AMD, NVIDIA, Intel).
+- **Rejected Alternatives:**
+  - *Advancing `MultiDomainTimelineHost` blindly with `GetCompletedValue()`:* Rejected because device removal (`UINT64_MAX`) would immediately trigger `RetirementManager` to destroy all in-flight GPU resources while hardware/driver recovery is active (`[VERIFIED]`).
+  - *CPU spin-waiting on `GetCompletedValue()` for fence waits:* Rejected in favor of pooled Win32 events (`SetEventOnCompletion` + `WaitForSingleObject`) strictly outside queue locks.
+- **Invariants:** Zero locks held across `WaitForSingleObject`; zero `UINT64_MAX` propagation to timelines; strictly vendor-neutral D3D12 interfaces.
+- **Unresolved Questions:** Cross-process/swap-chain WDDM TDR recovery UX for future windowed presentation (`[UNKNOWN]`, Milestone 6).
+
+---
+
+## ADR-024: Resource-Class-Specific Production Closure of `ADR-012` & Remaining Open Boundary
+- **Status:** Accepted (Milestone 5 — Implemented in `GpuCoherencyManager`)
+- **Context:** Milestone 2 (`ADR-012`) established that an ownership state machine alone cannot detect raw CPU stores and that Win32 `MEM_WRITE_WATCH` fails with `ERROR_INVALID_PARAMETER` on `MapViewOfFile3` section views (`[VERIFIED]`). Production D3D12 coherency must therefore classify resources explicitly by hardware capability and synchronization contract.
+- **Decision:** Implement per-resource tracking (`cpu_version`, `gpu_version`, `pending_transfers`, per-queue `visible_version[3]`, coalesced `dirty_ranges`, permissions) and **close `ADR-012` strictly for 6 verified production resource classes**:
+  1. `ImmutableGpu`: One-time staged upload -> GPU read-only; CPU mutations rejected (`PermissionDenied`).
+  2. `ExplicitStagedUploadReadback`: `stage_cpu_write()` copies immediately into an **immutable submission-scoped `UPLOAD` ring slice** (isolating in-flight GPU transfers from concurrent/subsequent CPU mutations); `read_cpu_data` is strictly gated on completed readback queue fence epoch.
+  3. `PrivateWriteWatchCoherent`: Private `VirtualAlloc(..., MEM_WRITE_WATCH)` backing; harvests dirty `4 KiB` pages via `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` under Level 0.4 coherency lock into immutable `UPLOAD` ring slices at submission sync.
+  4. `SmallBufferShadowDiff` (`<= 64 KiB` cap): Supports private memory AND `MapViewOfFile3` CPU aliases; compares 256-bit AVX2 / 64-bit scalar blocks against shadow under Level 0.4 lock and copies dirty spans into immutable `UPLOAD` ring slices.
+  5. `ScopedEpochPageTrap`: Supports `MapViewOfFile3` CPU aliases (`> 64 KiB` / general GPU-cached aliases); ASan-safe scoped `VEH` traps first write per `4 KiB` page / `64 KiB` tile per epoch (`<= 1` trap per touched tile per epoch, exact `VirtualProtect` count tracked), snapshotting dirty tiles into immutable `UPLOAD` ring slices at submission sync.
+  6. `DirectGpuUploadHeap`: Capability-gated `D3D12_HEAP_TYPE_GPU_UPLOAD` / ReBAR custom L1 WC heap (`_mm_sfence()` / release fence prior to submit); non-aliased write-mostly only.
+  - **Explicitly Unsupported / Open Class 7 (`UnsynchronizedConcurrentCpuGpuAliased`):** Deterministically rejected with `ErrorCategory::UnsupportedFeature`. Discrete PCIe VRAM (`ID3D12Heap`) cannot back Win32 `CreateFileMapping2`/`MapViewOfFile3` CPU section views (`[VERIFIED]`), so unsynchronized concurrent CPU+GPU mutation or expecting GPU UAV writes directly inside CPU section aliases without an explicit readback copy remains hardware-bounded and **explicitly open**.
+- **Rejected Alternatives:**
+  - *Claiming blanket UMA emulation via per-write `VirtualProtect` storms or lockless shadow scanning:* Rejected due to data-race corruption on concurrent writes and unacceptable TLB shootdown cost.
+- **Invariants:** Every CPU->GPU upload in Classes 1–5 copies dirty bytes into an immutable `UPLOAD` ring slice at submission preparation; `UnsynchronizedConcurrentCpuGpuAliased` always returns `UnsupportedFeature`.
+- **Unresolved Questions:** Optimal tile size (`4 KiB` vs `64 KiB`) for `ScopedEpochPageTrap` under real title-scale streaming textures (`[INFERRED]`, Milestone 6+).
+
+---
+
+## ADR-025: 40-Bit Generation-Checked CPU Descriptors & Fence-Retired Shader-Visible Publication
+- **Status:** Accepted (Milestone 5 — Implemented in `DescriptorSystem`)
+- **Context:** Overwriting shader-visible descriptors while in-flight GPU work on Direct or Async Compute queues still references them causes silent rendering corruption or GPU page faults (TDRs) invisible to CPU ASan.
+- **Decision:** Separate CPU staging pools (`CBV_SRV_UAV`, `RTV`, `DSV`, `SAMPLER`) backed by 40-bit generation-validated `CpuDescriptorHandle`s (`[heap_type:4 | shard:4 | slot:16 | generation:40]`) from shader-visible GPU heaps (`CBV_SRV_UAV` default `65,536` + `SAMPLER`). Partition shader-visible `CBV_SRV_UAV` into:
+  - **Persistent Bindless Region:** Allocated ranges retired strictly via `RetirementManager` across all referencing queue epochs before reuse.
+  - **Submission Transient Ring Region:** Contiguous tables published via `CopyDescriptorsSimple`, reclaiming tail ranges strictly after all dependent queue fence watermarks complete; returns `ErrorCategory::OutOfMemory` on exhaustion rather than overwriting in-flight GPU descriptors.
+- **Rejected Alternatives:**
+  - *Resetting the shader-visible descriptor ring once per frame without checking multi-queue fences:* Rejected because Async Compute or Copy work spanning frames could read overwritten descriptors.
+- **Invariants:** Stale/freed `CpuDescriptorHandle`s rejected deterministically; zero overwrite of in-flight shader-visible slots; `OutOfMemory` returned cleanly on ring saturation.
+- **Unresolved Questions:** Dynamic heap growth vs. fixed bindless table sizing for future raytracing SBT/bindless scenes (`[INFERRED]`, Milestone 6).
+
+---
+
+## ADR-026: Direct D3D12 Command Lowering With Replaceable `LinearCommandIrRecorder` Seam
+- **Status:** Accepted (Milestone 5 — Implemented in `CommandContextPool`, `DirectD3d12CommandRecorder`, `LinearCommandIrRecorder`)
+- **Context:** Milestone 1 (`ADR-005`) specified a dual-path graphics command architecture balancing zero-overhead 1:1 D3D12 lowering against future barrier/DXR/replay passes.
+- **Decision:** Define `ICommandRecorder` with explicit subresource `Transition`, `UAV`, and `Aliasing` barrier batching (zero speculative barrier elision!) and fence-gated `CommandContextPool` (`ID3D12CommandAllocator::Reset` permitted strictly when `completed_epoch >= submission_epoch`). Provide `DirectD3d12CommandRecorder` as the default production path and an independently configurable `LinearCommandIrRecorder` (`enable_experimental_command_ir`) storing flat compact packets in a reusable linear buffer and lowering them into D3D12 on close/submit.
+- **Rejected Alternatives:**
+  - *Mandatory heap-allocated command IR for every draw/dispatch:* Rejected to avoid unnecessary per-command allocation/serialization overhead on simple workloads (`[INFERRED]`, measured directly in `pz_graphics_benchmarks`).
+  - *Speculative automatic barrier elision without full subresource hazard graph:* Rejected because missing UAV or aliasing barriers cause GPU TDRs and silent data corruption (`[VERIFIED]`).
+- **Invariants:** Zero `ID3D12CommandAllocator::Reset` prior to completed GPU fence; both `DirectD3d12CommandRecorder` and `LinearCommandIrRecorder` pass identical bit-exact compute/render validation under D3D12 Debug Layer + GBV.
+- **Unresolved Questions:** Crossover workload complexity where IR barrier coalescing beats direct lowering (`[UNKNOWN]` until complex multi-pass Milestone 6 scenes).
