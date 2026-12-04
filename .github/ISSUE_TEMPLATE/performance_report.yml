@@ -20,6 +20,8 @@ body:
         - pz_exec_benchmarks
         - pz_kernel_benchmarks
         - pz_graphics_benchmarks
+        - pz_m6_benchmarks
+        - pz_synthetic_scene_app
     validations:
       required: true
 
@@ -49,8 +51,8 @@ body:
         - **RAM:** (e.g., 64 GiB DDR5-6000)
         - **Windows Build:** (e.g., Windows 11 23H2 Build 22631)
         - **VBS / HVCI Status:** (Enabled / Disabled)
-        - **GPU Model & Driver (if `pz_graphics_benchmarks`):** (e.g., AMD Radeon RX 9070 XT)
-        - **Commit / Tag:** (e.g., v0.5.0-graphics-foundation)
+        - **GPU Model & Driver (if `pz_graphics_benchmarks`, `pz_m6_benchmarks`, or `pz_synthetic_scene_app`):** (e.g., AMD Radeon RX 9070 XT)
+        - **Commit / Tag:** (e.g., v0.6.0-graphics-execution)
     validations:
       required: true
 

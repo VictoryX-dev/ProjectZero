@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: Benchmark suite to execute (`all-cpu` for CPU suites on windows-latest; `graphics` requires a physical D3D12 GPU runner)
+        description: Benchmark suite to execute (`all-cpu` for CPU suites on windows-latest; `graphics` and `m6` require a physical D3D12 GPU runner)
         required: true
         default: all-cpu
         type: choice
@@ -15,6 +15,7 @@ on:
           - exec
           - kernel
           - graphics
+          - m6
 
 permissions:
   contents: read
@@ -74,7 +75,8 @@ jobs:
             @{ Key = "kernel";     Name = "pz_kernel_benchmarks"; Exe = "build/msvc-release/pz_kernel_benchmarks.exe" }
           )
           $gpuBenchmarks = @(
-            @{ Key = "graphics";   Name = "pz_graphics_benchmarks"; Exe = "build/msvc-release/pz_graphics_benchmarks.exe" }
+            @{ Key = "graphics";   Name = "pz_graphics_benchmarks"; Exe = "build/msvc-release/pz_graphics_benchmarks.exe" },
+            @{ Key = "m6";         Name = "pz_m6_benchmarks";       Exe = "build/msvc-release/pz_m6_benchmarks.exe" }
           )
           $allBenchmarks = $cpuBenchmarks + $gpuBenchmarks
 
@@ -90,7 +92,7 @@ jobs:
           > [!WARNING]
           > **Virtualization Jitter & GPU Runner Scope:**
           > - `all-cpu` executes the **4 CPU-only benchmark suites** (`pz_benchmarks`, `pz_memory_benchmarks`, `pz_exec_benchmarks`, `pz_kernel_benchmarks`) on GPU-less `windows-latest` runners. Shared VM hypervisor scheduling, CPU throttling, and noisy neighbors introduce significant latency and multi-thread scaling jitter — **do NOT compare runner numbers directly against bare-metal reference hardware reports** (such as the Ryzen 9 9950X3D reports in `docs/benchmarks/`).
-          > - `graphics` (`pz_graphics_benchmarks.exe`) **requires a physical Direct3D 12 hardware GPU runner** (`allow_software_warp_fallback` defaults to `false`). If invoked on a GPU-less `windows-latest` VM, it **fails fast** rather than falling back to WARP or fabricating results.
+          > - `graphics` (`pz_graphics_benchmarks.exe`) and `m6` (`pz_m6_benchmarks.exe`) **require a physical Direct3D 12 hardware GPU runner** (`allow_software_warp_fallback` defaults to `false`). If invoked on a GPU-less `windows-latest` VM, they **fail fast** rather than falling back to WARP or fabricating results.
 
           - **Commit:** `__SHA__`
           - **Ref:** `__REF__`
@@ -101,8 +103,8 @@ jobs:
             Replace('__REF__', '${{ github.ref }}')
           $header | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-          if ($suite -eq "graphics") {
-            Write-Host "=== GPU Adapter Inventory (pz_graphics_benchmarks requires physical D3D12 hardware GPU) ==="
+          if ($suite -eq "graphics" -or $suite -eq "m6") {
+            Write-Host "=== GPU Adapter Inventory ($suite requires physical D3D12 hardware GPU) ==="
             Get-CimInstance Win32_VideoController | Select-Object Name, AdapterCompatibility, DriverVersion | Format-Table -AutoSize
           }
 
@@ -131,8 +133,8 @@ jobs:
             ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
             if ($exitCode -ne 0) {
-              if ($bench.Key -eq "graphics") {
-                Write-Output "`n> [!CAUTION]`n> **`pz_graphics_benchmarks.exe` failed fast (exit code $exitCode):** physical Direct3D 12 hardware GPU required (GPU-less VM or missing hardware adapter; results are never fabricated)." |
+              if ($bench.Key -eq "graphics" -or $bench.Key -eq "m6") {
+                Write-Output "`n> [!CAUTION]`n> **$($bench.Name).exe failed fast (exit code $exitCode):** physical Direct3D 12 hardware GPU required (GPU-less VM or missing hardware adapter; results are never fabricated)." |
                   Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
               }
               Write-Error "$($bench.Name) exited with code $exitCode"

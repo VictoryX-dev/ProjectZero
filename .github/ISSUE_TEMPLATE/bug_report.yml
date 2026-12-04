@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Use this form for reproducible **runtime, build, or test suite bugs** in Project Zero (`v0.3.0-native-execution`, Windows x86-64).
+        Use this form for reproducible **runtime, build, or test suite bugs** in Project Zero (`v0.6.0-graphics-execution`, Windows x86-64).
         **Do NOT use this form for retail game or commercial application compatibility reports** — Project Zero has no retail application compatibility yet.
         For security vulnerabilities, see `SECURITY.md` instead of opening a public issue.
 
@@ -19,8 +19,8 @@ body:
         - Core / Foundation
         - Memory
         - Native Execution / ABI
-        - Kernel
-        - Graphics / D3D12
+        - Kernel / Async I/O
+        - Graphics / D3D12 (Foundation, Execution, Streaming & Presentation)
         - Build / CI
         - Documentation
     validations:
@@ -30,13 +30,14 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Specify your Windows build, CPU, compiler/toolchain, and CMake preset.
+      description: Specify your Windows build, CPU, GPU (if applicable), compiler/toolchain, and CMake preset.
       value: |
-        - **Windows Build:** (e.g., Windows 11 23H2 Build 22631)
-        - **CPU:** (e.g., AMD Ryzen 9 7950X / Intel Core i9-13900K)
-        - **Compiler / Toolchain:** (e.g., MSVC 2022 17.x, Ninja, CMake 3.28+)
+        - **Windows Build:** (e.g., Windows 11 24H2 Build 26100)
+        - **CPU:** (e.g., AMD Ryzen 9 9950X3D / Intel Core i9-14900K)
+        - **GPU & Driver (if Graphics / D3D12):** (e.g., AMD Radeon RX 9070 XT)
+        - **Compiler / Toolchain:** (e.g., MSVC 2022 17.x, Ninja, CMake 3.28+, dxc.exe)
         - **CMake Preset:** (e.g., msvc-debug / msvc-release / msvc-asan)
-        - **Commit / Tag:** (e.g., v0.4.0-kernel-compatibility)
+        - **Commit / Tag:** (e.g., v0.6.0-graphics-execution)
     validations:
       required: true
 

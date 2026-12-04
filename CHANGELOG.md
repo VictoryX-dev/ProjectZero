@@ -13,6 +13,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.6.0-graphics-execution] — Graphics Command Execution, Streaming, Presentation & Telemetry
+
+### Added
+- **3-Layer Synthetic Guest Command Stream (`ADR-027`):**
+  - End-to-end synthetic guest command pipeline: `GuestCommandPacket` -> `GuestCommandValidator` -> `DirectD3d12CommandRecorder` / coalesced `LinearCommandIrRecorder` lowering.
+- **Indirect Execution & Compute Culling (`IndirectExecutionManager`, `ADR-028`):**
+  - GPU-driven `ExecuteIndirect` pipeline paired with 128-crystal compute culling (`cs_6_0`).
+- **Bounded Texture & Asset Streaming (`AssetStreamer`, `ADR-029`):**
+  - 10-state bounded asset streaming state machine with explicit VRAM residency budgets and deterministic eviction.
+- **Concurrent Pipeline State Cache (`PipelineCache`, `ADR-030`):**
+  - `ID3D12PipelineLibrary1`-backed PSO cache protected by concurrent `ContentionSharedMutex` synchronization and async background compilation.
+- **Per-Subresource Hazard Tracking (`SubresourceStateTracker`):**
+  - Fine-grained per-mip, per-slice, and per-plane resource state and hazard tracking across command recording.
+- **Flip-Model Swapchain Presentation (`SwapchainPresenter`, `ADR-031`):**
+  - DXGI flip-model swapchain presentation with waitable frame-latency object support and deterministic WIC PNG frame capture.
+- **Frame Pacing & 13-Stage Telemetry (`FramePacer`, `FrameTelemetryCollector`):**
+  - Waitable `FramePacer` paired with a 13-stage `FrameTelemetryCollector` exporting ETW, PIX markers, and structured JSON telemetry.
+- **Synthetic Scene & Integrated M6 Payloads:**
+  - Added `pz_synthetic_scene_app` (standalone synthetic D3D12 scene showcase/runner) and `payload_m6_scene_app` (full-stack guest execution payload).
+- **Architecture Decisions:** Accepted `ADR-027` through `ADR-031` in `docs/architecture/decisions.md`.
+
+### Benchmarks (`pz_m6_benchmarks.exe`, `msvc-release`, AMD Radeon RX 9070 XT, 720p–4K)
+- **4K 64-Draw Command IR vs. Native D3D12 Reference:** **`12,153.5 FPS`** (`0.080 ms`) for coalesced `LinearCommandIrRecorder` vs. **`11,164.4 FPS`** (`0.088 ms`) Native D3D12 Reference.
+- **4K 512-Draw `ExecuteIndirect` vs. Native D3D12 Reference:** **`6,015.3 FPS`** vs. **`5,738.9 FPS`** Native D3D12 Reference.
+- **`PipelineCache` Multi-Thread Scaling (4T):** **`3.91x`** scaling over 1T.
+- **13-Stage `FrameTelemetryCollector` Overhead:** **`+18.8 ns`** per collection.
+
+### Verified
+- **Hardware Reference Run (`AMD Ryzen 9 9950X3D` + `AMD Radeon RX 9070 XT`, Windows 11):** **87 distinct CTest cases** (`68` CPU-only + `19` GPU-dependent: `10` `pz_graphics_tests` + `9` `pz_m6_tests`) passing across **1,740 / 1,740** repeated executions spanning 4 MSVC configurations (`0` compiler warnings, `0` ASan errors, `0` D3D12 validation errors, and `0` leaked GPU/CPU objects).
+- **Correctness Hardening:** **9 substantive correctness defects** independently identified and resolved during Milestone 6 verification.
+- **30.25-Minute Endurance Run:** **`20,328,974` frames** rendered with **`33,605` streamed / `33,603` evicted textures**, **`0` bytes VRAM growth**, and **`0` device losses**.
+
+---
+
 ## [0.5.0-graphics-foundation] — Direct3D 12 Graphics Foundation
 
 ### Added

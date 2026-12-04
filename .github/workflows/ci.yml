@@ -74,7 +74,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Write-Host "Building all targets (including pz_graphics, offline dxc.exe DXIL shaders, pz_graphics_tests.exe, and pz_graphics_benchmarks.exe) with /W4 /WX..."
+          Write-Host "Building all targets (including pz_graphics, offline dxc.exe DXIL shaders, pz_graphics_tests.exe, pz_m6_tests.exe, pz_graphics_benchmarks.exe, pz_m6_benchmarks.exe, and pz_synthetic_scene_app.exe) with /W4 /WX..."
           cmake --build --preset ${{ matrix.preset }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -82,13 +82,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Write-Host "=== Running CPU-only CTest suites (-E '^Graphics') ==="
-          ctest --preset ${{ matrix.preset }} -E "^Graphics" --output-on-failure
+          Write-Host "=== Running CPU-only CTest suites (-E '^(Graphics|M6)') ==="
+          ctest --preset ${{ matrix.preset }} -E "^(Graphics|M6)" --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Write-Host ""
-          Write-Host "=== GPU-dependent CTest cases NOT executed on GPU-less runner (-R '^Graphics' -N) ==="
-          ctest --preset ${{ matrix.preset }} -R "^Graphics" -N
+          Write-Host "=== GPU-dependent CTest cases NOT executed on GPU-less runner (-R '^(Graphics|M6)' -N) ==="
+          ctest --preset ${{ matrix.preset }} -R "^(Graphics|M6)" -N
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload CTest logs on failure
@@ -119,8 +119,8 @@ jobs:
           $manifest = Get-Content "$outDir/ctest-manifest.json" -Raw | ConvertFrom-Json
           $allTests = if ($manifest.tests) { @($manifest.tests) } else { @() }
           $totalTestCount = $allTests.Count
-          $gpuTests = @($allTests | Where-Object { $_.name -match '^Graphics' })
-          $cpuTests = @($allTests | Where-Object { $_.name -notmatch '^Graphics' })
+          $gpuTests = @($allTests | Where-Object { $_.name -match '^(Graphics|M6)' })
+          $cpuTests = @($allTests | Where-Object { $_.name -notmatch '^(Graphics|M6)' })
           $cpuTestCount = $cpuTests.Count
           $gpuTestCount = $gpuTests.Count
           $gpuTestNames = if ($gpuTestCount -gt 0) {
@@ -137,16 +137,16 @@ jobs:
           - **Commit:** `__SHA__`
           - **Workflow Run:** `__RUN_ID__` (attempt `__RUN_ATTEMPT__`)
           - **Preset:** `msvc-release` (Ninja, C++23, `PZ_WARNINGS_AS_ERRORS=ON`)
-          - **Discovered CTest Manifest:** `__TOTAL_TEST_COUNT__` total (`__CPU_TEST_COUNT__` CPU-only executed, `__GPU_TEST_COUNT__` `^Graphics` deferred)
+          - **Discovered CTest Manifest:** `__TOTAL_TEST_COUNT__` total (`__CPU_TEST_COUNT__` CPU-only executed, `__GPU_TEST_COUNT__` `^(Graphics|M6)` deferred)
 
           ## Verification Breakdown (Transparent CI vs. Hardware Scope)
 
           - **CPU-Only CI Tests Executed (GitHub-hosted `windows-latest`):** `68` (`pz_tests`, `pz_memory_tests`, `pz_exec_tests`, `pz_kernel_tests`; `__CPU_TEST_COUNT__` discovered in manifest) — **PASSED**.
-          - **GPU Build & Shader Compilation (GitHub-hosted `windows-latest`):** `pz_graphics`, offline `dxc.exe` DXIL shaders, `pz_graphics_tests.exe`, and `pz_graphics_benchmarks.exe` — **BUILT (`0` warnings)**.
-          - **GPU Runtime Tests (`^Graphics`, `10` cases; `__GPU_TEST_COUNT__` discovered) & WARP Status:** **NOT EXECUTED** on GPU-less GitHub-hosted VM runners (`allow_software_warp_fallback` defaults to `false`; `WorkloadA`–`WorkloadJ` require physical D3D12 hardware VRAM + Windows Graphics Tools Debug Layer/GBV).
-          - **Physical Reference GPU Validation:** Executed on bare-metal reference hardware (AMD Radeon RX 9070 XT, Windows 11 — all `78` CTest cases / `1,872` runs).
+          - **GPU Build & Shader Compilation (GitHub-hosted `windows-latest`):** `pz_graphics`, offline `dxc.exe` DXIL shaders, `pz_graphics_tests.exe`, `pz_m6_tests.exe`, `pz_graphics_benchmarks.exe`, `pz_m6_benchmarks.exe`, and `pz_synthetic_scene_app.exe` — **BUILT (`0` warnings)**.
+          - **GPU Runtime Tests (`^(Graphics|M6)`, `19` cases = `10` `pz_graphics_tests` + `9` `pz_m6_tests`; `__GPU_TEST_COUNT__` discovered) & WARP Status:** **NOT EXECUTED** on GPU-less GitHub-hosted VM runners (`allow_software_warp_fallback` defaults to `false`; `WorkloadA`–`WorkloadJ` and `M6*` command-execution/streaming/pipeline/presentation suites require physical D3D12 hardware VRAM + Windows Graphics Tools Debug Layer/GBV).
+          - **Physical Reference GPU Validation:** Executed on bare-metal reference hardware (AMD Radeon RX 9070 XT, Windows 11 — all `87` distinct CTest cases / `1,740` repeated runs across 4 MSVC configs + `30.25`-minute endurance run).
 
-          ### Deferred `^Graphics` Tests Logged by CI (`-R "^Graphics" -N`)
+          ### Deferred `^(Graphics|M6)` Tests Logged by CI (`-R "^(Graphics|M6)" -N`)
           __GPU_TEST_NAMES__
 
           > Note: This artifact contains verification metadata and CTest logs only (no runtime binaries).
