@@ -1,27 +1,27 @@
 # Project Zero — Phased Development Roadmap & Risk Prevention Matrix
 
-> **Current Phase:** **Milestone 1 — Foundation Zero**
-> **Status Notice:** Project Zero is at Foundation Zero and does **not** yet load or execute Xbox software. Each milestone below has explicit entry/exit criteria and prevents specific historical runtime failure modes by construction.
+> **Current Phase:** **Milestone 2 — Memory Core** *(Foundation Zero `v0.1.0-foundation-zero` locked and verified)*
+> **Status Notice:** Project Zero is at Milestone 2 (*Memory Core*) and does **not** yet load or execute Xbox software. Each milestone below has explicit entry/exit criteria and prevents specific historical runtime failure modes by construction.
 
 ---
 
 ## 1. Phased Milestone Plan
 
-### Milestone 1: Foundation Zero *(Current)*
+### Milestone 1: Foundation Zero *(Completed — Tag `v0.1.0-foundation-zero`)*
 - **Scope:**
   - Complete architectural blueprints (`docs/architecture/*.md`) and ADR log (`decisions.md`).
   - Core runtime library (`pz_core`): typed addresses/sizes/IDs, `std::expected` error handling preserving `GetLastError()`, overflow-safe math/alignment, RAII scope/resource helpers, `CPUID`+`_xgetbv(0)` feature probing, honest tri-state Windows capability probing, overflow-free QPC `MonotonicClock`, strict `ConfigStore`/`RuntimeConfig`, and lock-free-fast-path `DiagnosticsSystem`.
   - Host virtual memory primitives (`pz_platform_vm`): `VirtualReservation` (`VirtualAlloc2`/`VirtualAlloc`, `VirtualFree`, `VirtualProtect`, `VirtualQuery`) enforcing `64 KiB` vs. `4 KiB` invariants.
-  - Offline-capable CMake/Ninja build, GoogleTest unit/stress suite, and hardware-measured microbenchmarks.
-- **Exit Criteria:** Zero-warning Debug/Release/RelWithDebInfo builds, deterministic CTest pass (`--repeat until-fail:5`), authentic hardware benchmark report, and independent verification sign-off.
+  - Offline-capable CMake/Ninja build, GoogleTest unit/stress suite (21/21 passing), and hardware-measured microbenchmarks.
 
-### Milestone 2: Guest VA & Physical Aperture Manager
+### Milestone 2: Guest VA & Physical Aperture Manager *(Current)*
 - **Scope:**
-  - Build Tier 2 Guest VA reservation tree atop `pz::platform::vm` with sharded interval locking.
-  - Placeholder splitting (`MEM_RESERVE_PLACEHOLDER`), physical section aliasing (`MapViewOfFile3`), and Series S (10 GB) / Series X (16 GB) memory budget profiles.
-  - Explicit Memory Domains (Subsystem 3) and Coherency Ownership State Machine (Subsystem 4) without `VirtualProtect` page-fault storms.
-  - Timeline-epoch retirement skeleton (Subsystem 5).
-- **Exit Criteria:** Multi-threaded VA allocation/aliasing stress tests, zero global VM locks, verified budget accounting under both Series S and Series X profiles.
+  - `GuestVaManager`: immutable `DirectIdentity` vs. `ApertureRebased` addressing (`ADR-008`), cache-line-aligned partitioned sorted flat-range VMA (`ADR-009`), placeholder splitting/coalescing (`MEM_RESERVE_PLACEHOLDER`), physical aliasing (`MapViewOfFile3`), partial unmapping with transactional rollback (`FaultInjectingOsMemoryProvider`).
+  - `MemoryBudgetTracker` (`ADR-011`): 8-category accounting, `GiB` vs. `GB` distinction, configurable title-accessible budgets (console OS partition `[UNKNOWN]`), zero double-charging of aliases.
+  - `PersistentBackingArena`: segregated size classes, lazy chunk commit, bounded thread-local caches, fragmentation metrics, and `ContentionMutex` instrumentation.
+  - `RetirementManager`: multi-domain (`Cpu`, `GraphicsQueue`, `ComputeQueue`, `CopyQueue`) out-of-order retirement invoking `reclaim_fn` strictly outside locks (`ADR-010`).
+  - `CoherencyTracker` + `probe_host_write_tracking_capabilities()` (`ADR-012`): 9-dimension CPU-side coherency model and empirical write-detection evaluation (`MEM_WRITE_WATCH` vs. scoped ASan-safe `VEH` vs. Word/AVX2 dirty scan).
+- **Exit Criteria:** Zero-warning Debug/Release/RelWithDebInfo/ASan builds, deterministic `pz_tests` + `pz_memory_tests` pass (`--repeat until-fail:5`), 1–32T comparative benchmarks (`>= 10,000` samples for P99.9), and independent verification sign-off.
 
 ### Milestone 3: PE/Module Loader & Native x86-64 Execution / ABI
 - **Scope:**

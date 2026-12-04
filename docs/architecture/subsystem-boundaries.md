@@ -1,7 +1,7 @@
 # Project Zero — Subsystem Boundaries & Contracts
 
-> **Authority:** Formalizes `ADR-001` from [foundation-zero-spec.md](foundation-zero-spec.md).
-> **Status:** Foundation Zero baseline. Only Subsystems 2 (host VM primitives in `pz::platform::vm`) and 11 (core diagnostics/timing/caps in `pz::core`) have active implementation in Milestone 1; all 11 boundaries are binding for every subsequent milestone.
+> **Authority:** Formalizes `ADR-001` and `ADR-008`–`ADR-012` from [foundation-zero-spec.md](foundation-zero-spec.md) and [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md).
+> **Status:** Milestone 2 (*Memory Core*) active. Subsystems 2 (`pz::platform::vm` + `GuestVaManager`), 3 (`PhysicalMemoryManager` + `PersistentBackingArena` + `MemoryBudgetTracker`), 4 (`CoherencyTracker` + write-tracking capability probe), 5 (`RetirementManager` + `SyntheticTimelineProvider`), and 11 (`pz::core`) have active implementation; all 11 boundaries remain binding for every subsequent milestone.
 
 ---
 
@@ -29,6 +29,7 @@ flowchart TD
     S3 --> S11
     S4 --> S2
     S4 --> S3
+    S4 --> S5
     S4 --> S10
     S5 --> S10
     S5 --> S11
@@ -69,7 +70,7 @@ flowchart TD
 ### Subsystem 2: Guest Virtual Address Management (& Host VM Primitives)
 - **Responsibility:**
   - *Tier 1 (Foundation Zero — Implemented):* `pz::platform::vm` — deterministic, RAII-managed Windows host virtual memory primitives (`VirtualReservation`, `VirtualAlloc2`/`VirtualAlloc`, `VirtualFree`, `VirtualProtect`, `VirtualQuery`) enforcing `64 KiB` allocation granularity vs. `4 KiB` page granularity.
-  - *Tier 2 (Future Milestone):* Guest VA reservation trees, placeholder splitting, physical aperture tables, aliasing views (`MapViewOfFile3`), and Series S/X VA layout enforcement.
+  - *Tier 2 (Milestone 2 — Implemented):* `GuestVaManager` (`pz_memory`) — partitioned sorted flat-range VMA (`ADR-009`), immutable `DirectIdentity`/`ApertureRebased` addressing (`ADR-008`), placeholder splitting/coalescing, physical aliasing views (`MapViewOfFile3`), partial unmapping with transactional rollback, and Series S/X VA layout support.
 - **Inputs:** `ByteSize`, `HostVirtAddr`/`GuestVirtAddr`, alignment/granularity constraints, `ReserveOptions`, `PageAccess`.
 - **Outputs:** `VirtualReservation` handles, `MemoryRegionInfo`, guest-to-host VA translation records.
 - **Forbidden Couplings:**
@@ -77,7 +78,7 @@ flowchart TD
   - Must **not** embed page-fault trapping heuristics or implicit GPU upload triggers inside VM allocation primitives.
 
 ### Subsystem 3: CPU-Visible & GPU-Visible Memory Domains
-- **Responsibility:** Managing physical backing allocations across distinct host memory domains: host system RAM (DDR5), PCIe upload/readback staging pools, ReBAR device-local CPU-visible pools (when available), and pure GPU-local VRAM heaps (`D3D12_HEAP_TYPE_DEFAULT`). Enforces Series S (10 GB) / Series X (16 GB) memory budgets against actual host RAM/VRAM capacities.
+- **Responsibility:** Managing physical backing allocations across distinct host memory domains (`HostRamSection`, `HostGpuSimulated` / future `GpuLocal`, `TemporaryStaging`, and optional `GpuUploadReBar`) plus `PersistentBackingArena` sub-allocation. Enforces 8-category accounting (`ADR-011`) distinguishing total console physical capacity (`16 GiB` Series X / `10 GiB` Series S) from runtime-configurable title-accessible budgets (OS partition `[UNKNOWN]`), and never double-charges aliased views against `committed_physical_backing_bytes`.
 - **Inputs:** Backing allocation requests with domain hints, alignment, size, and budget class; host capability profile.
 - **Outputs:** Opaque physical backing handles (`StrongId`), sub-allocated arena slices, residency telemetry.
 - **Forbidden Couplings:**
@@ -86,7 +87,7 @@ flowchart TD
   - Must **not** directly modify guest page tables (owned by Subsystem 2).
 
 ### Subsystem 4: Memory Coherency & Ownership State Machine
-- **Responsibility:** Tracking explicit per-region ownership states (`CpuAuthoritative`, `GpuAuthoritative`, `SharedUploadOrReBar`, `ImmutableShared`) and orchestrating explicit promotion, upload, readback, and invalidation transitions between CPU-visible and GPU-visible domains.
+- **Responsibility:** Tracking explicit per-region ownership states (`CpuAuthoritative`/`CpuExclusive`, `GpuAuthoritative`/`GpuExclusive`, `SharedUploadOrReBar`/`SharedExplicit`, `ImmutableShared`, transitional `Invalidated`/`Unowned`) via Milestone 2's 9-dimension deterministic `CoherencyTracker` (plus `probe_host_write_tracking_capabilities()`, `ADR-012`) and orchestrating explicit promotion, upload, readback, and invalidation transitions between CPU-visible and GPU-visible domains.
 - **Inputs:** Guest address ranges, explicit read/write access declarations from Subsystems 1, 6, and 7, timeline fence completions from Subsystem 10.
 - **Outputs:** Coherency transition plans (copy/upload/readback/barrier requests), validated domain bindings.
 - **Forbidden Couplings:**
@@ -157,7 +158,7 @@ flowchart TD
 
 | Anti-Pattern | Violated Boundary | Enforcement Mechanism |
 | :--- | :--- | :--- |
-| Calling `VirtualAlloc` directly from graphics or kernel code | Subsystem 2 | Code review + CMake target isolation (`pz_platform_vm` sole Win32 VM owner) |
+| Calling `VirtualAlloc` directly from graphics or kernel code | Subsystem 2 | Code review + CMake target isolation (`pz_platform_vm` and `pz_memory` via `IOsMemoryProvider` sole Win32 VM owners) |
 | Freeing a GPU buffer immediately on guest `Release()` | Subsystem 5 | All GPU handles require epoch retirement via Subsystem 5 |
 | Using `VirtualProtect` traps to detect every CPU write to GPU buffers | Subsystem 4 | Explicit ownership states + staging/ReBAR uploads |
 | Acquiring a global lock during per-draw descriptor binding | Subsystem 8 | Thread-local staging + epoch-versioned publication |

@@ -1,7 +1,7 @@
 # Project Zero — Graphics Architecture
 
 > **Authority:** Formalizes `ADR-005` from [foundation-zero-spec.md](foundation-zero-spec.md).
-> **Status:** Architectural blueprint for Milestones 5–6. Foundation Zero does **not** link D3D12 or execute GPU commands.
+> **Status:** Architectural blueprint for Milestones 5–6. Foundation Zero and Milestone 2 do **not** link D3D12 or execute GPU commands.
 
 ---
 
@@ -60,7 +60,8 @@ Shader-visible descriptor heaps (`D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV` and `D
 
 ## 4. Queue Submission, Batching, & Cross-Queue Sync (Subsystems 9 & 10)
 
-- **Three Native Queues:** Direct (3D), Async Compute, and Copy (DMA).
+- **Three Native Queues:** Direct (3D), Async Compute, and Copy (DMA), mapped to independent `CompletionDomainType::{GraphicsQueue, ComputeQueue, CopyQueue}` timelines (`RetirementManager` / `ITimelineProvider`, Milestone 2).
+- **Coherency Gate for Milestone 5 (`ADR-012`):** Because `MapViewOfFile3` section-backed CPU aliases cannot use `MEM_WRITE_WATCH` (`ERROR_INVALID_PARAMETER` `[VERIFIED]`), Milestone 5 must select per-resource coherency strategies for persistently CPU-writable + GPU-sampled aliased resources (scoped one-shot `VEH` per GPU-cached epoch, explicit command-stream invalidation, or SIMD dirty scanning for small buffers).
 - **Batching Discipline:** Command lists recorded in parallel across worker threads are collected in deterministic guest submission order and submitted via batched `ExecuteCommandLists` calls, minimizing WDDM kernel transitions.
 - **Cross-Queue Dependencies:** Whenever a Copy upload or Async Compute dispatch produces data consumed by the Direct queue, Subsystem 10 inserts an explicit `ID3D12CommandQueue::Signal` / `Wait` pair on the producer's monotonic timeline fence.
 - **Barrier Hygiene:** Transition barriers are split (`BEGIN_ONLY` / `END_ONLY`) or expressed via D3D12 Enhanced Barriers (when supported by the host driver) to maximize GPU overlap while preventing missing-barrier corruption or TDRs.

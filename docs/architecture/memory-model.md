@@ -1,65 +1,90 @@
 # Project Zero — Memory & Coherency Architecture
 
-> **Authority:** Formalizes `ADR-002` and `ADR-003` from [foundation-zero-spec.md](foundation-zero-spec.md).
-> **Evidence Discipline:** Hardware architectural facts are tagged `[VERIFIED]`, design extrapolations `[INFERRED]`, and undocumented Xbox OS internals `[UNKNOWN]`.
+> **Authority:** Formalizes `ADR-002`, `ADR-003`, `ADR-008`, `ADR-009`, `ADR-011`, and `ADR-012` from [foundation-zero-spec.md](foundation-zero-spec.md) and [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md).
+> **Evidence Discipline:** Hardware architectural facts and empirical measurements are tagged `[VERIFIED]`, design deductions and unprofiled root-cause hypotheses `[INFERRED]`, and undocumented Xbox OS internals `[UNKNOWN]`.
 
 ---
 
 ## 1. The Core Architectural Divide: Console UMA vs. Discrete PC Hardware
 
-A fundamental mistake in console-to-PC compatibility runtimes is treating PC memory as if it were console unified memory. The two architectures differ sharply in physical topology, bandwidth, and coherency:
+A fundamental mistake in console-to-PC compatibility runtimes is treating PC memory as if it were console unified memory. Project Zero strictly distinguishes binary **GiB** (`1,073,741,824 B`) from decimal **GB** (`1,000,000,000 B`) and separates total physical capacity from title-accessible memory (`ADR-011`):
 
-| Dimension | Xbox Series X (`[VERIFIED]`) | Xbox Series S (`[VERIFIED]`) | Reference Discrete PC (`[VERIFIED]`) |
+| Dimension | Xbox Series X | Xbox Series S | Reference Discrete PC (`[VERIFIED]`) |
 | :--- | :--- | :--- | :--- |
-| **Memory Topology** | Unified GDDR6 pool shared by CPU & GPU | Unified GDDR6 pool shared by CPU & GPU | Split: System DDR5 RAM + Discrete GPU VRAM over PCIe |
-| **Total Capacity** | 16 GB unified (10 GB high-BW + 6 GB standard-BW) | 10 GB unified (8 GB high-BW + 2 GB standard-BW) | ~32 GB DDR5 RAM + 16 GB VRAM (varies by host GPU; 8–24+ GB) |
-| **CPU-to-GPU Visibility** | Direct shared physical pages with coherent/semi-coherent caches | Direct shared physical pages with coherent/semi-coherent caches | Explicit PCIe transfer (Upload/Readback heaps) or PCIe ReBAR aperture |
-| **Aliasing & Tiling** | Hardware-native physical page aliasing across CPU/GPU views (`[INFERRED]` from D3D12/console UMA model) | Same | D3D12 placed/reserved resources in VRAM; host VA aliasing via `MapViewOfFile3` in RAM |
-| **Exact OS Partitioning / Title Reserve** | Undocumented hypervisor/OS private splits (`[UNKNOWN]`) | Undocumented hypervisor/OS private splits (`[UNKNOWN]`) | Standard Windows 10/11 WDDM virtualized VRAM + host virtual memory |
+| **Memory Topology** | Unified GDDR6 pool shared by CPU & GPU (`[VERIFIED]`) | Unified GDDR6 pool shared by CPU & GPU (`[VERIFIED]`) | Split: System DDR5 RAM + Discrete GPU VRAM over PCIe |
+| **Total Physical Capacity** | **16 GiB** unified (10 GiB high-BW + 6 GiB standard-BW) (`[VERIFIED]`) | **10 GiB** unified (8 GiB high-BW + 2 GiB standard-BW) (`[VERIFIED]`) | ~32 GiB DDR5 RAM + 16 GiB VRAM (varies by host GPU; 8–24+ GiB) |
+| **Title-Accessible Partition** | Runtime-configurable; exact OS/hypervisor reserve `[UNKNOWN]` | Runtime-configurable; exact OS/hypervisor reserve `[UNKNOWN]` | Standard Windows 10/11 WDDM virtualized VRAM + host virtual memory |
+| **CPU-to-GPU Visibility** | Direct shared physical pages with coherent/semi-coherent caches (`[VERIFIED]`) | Same (`[VERIFIED]`) | Explicit PCIe transfer (Upload/Readback heaps) or PCIe ReBAR aperture |
+| **Aliasing & Tiling** | Hardware-native physical page aliasing across CPU/GPU views (`[INFERRED]`) | Same (`[INFERRED]`) | D3D12 placed/reserved resources in VRAM; host VA aliasing via `MapViewOfFile3` in RAM |
 
 ### Key Implication for Project Zero
-Even when a host PC supports **PCIe Resizable BAR (ReBAR)** (allowing the CPU to map all device-local VRAM via write-combined BAR apertures), CPU reads from VRAM over PCIe remain orders of magnitude slower than DDR5 cached reads (`[VERIFIED]` PCIe architecture property), and WDDM residency pressure can silently demote oversubscribed VRAM allocations to system RAM. Therefore, **Project Zero strictly decouples Guest Virtual Address (VA) management from host physical allocation and D3D12 heap placement.**
+Even when a host PC supports **PCIe Resizable BAR (ReBAR)**, CPU reads from VRAM over PCIe remain orders of magnitude slower than DDR5 cached reads (`[VERIFIED]` PCIe architecture property), and WDDM residency pressure can silently demote oversubscribed VRAM allocations to system RAM. Therefore, **Project Zero strictly decouples Guest Virtual Address (VA) management from host physical allocation and D3D12 heap placement.**
 
 ---
 
-## 2. Two-Tier Virtual Memory Architecture (`ADR-003`)
+## 2. Two-Tier Virtual Memory Architecture (`ADR-003`, `ADR-008`, `ADR-009`)
 
-### Tier 1: Host Virtual Memory Primitives (`pz::platform::vm` — Implemented in Foundation Zero)
+### Tier 1: Host Virtual Memory Primitives (`pz::platform::vm` — Milestone 1)
 `pz::platform::vm` provides deterministic, RAII-managed wrappers around Windows host virtual memory APIs (`VirtualAlloc2` resolved dynamically from `KernelBase.dll`, `VirtualAlloc`, `VirtualFree`, `VirtualProtect`, `VirtualQuery`):
+- Enforces Windows `64 KiB` allocation granularity (`MEM_RESERVE`) vs. `4 KiB` page granularity (`MEM_COMMIT`/`MEM_DECOMMIT`/`VirtualProtect`) (`[VERIFIED]`).
+- Supports bounded/aligned reservations via `MEM_ADDRESS_REQUIREMENTS` and idempotent `VirtualFree(base, 0, MEM_RELEASE)`.
 
-- **Strict Granularity Enforcement (`[VERIFIED]` Windows VM invariant):**
-  - Windows `MEM_RESERVE` operates on **64 KiB allocation granularity** (`system_allocation_granularity()`).
-  - Windows `MEM_COMMIT`, `MEM_DECOMMIT`, and `VirtualProtect` operate on **4 KiB page granularity** (`system_page_size()`).
-  - `VirtualReservation::reserve()` explicitly validates `preferred_base`, `alignment`, and `use_placeholder` constraints up front rather than allowing Win32 to silently round down addresses.
-- **Bounded & Aligned Reservations:** Supports `MEM_ADDRESS_REQUIREMENTS` via `VirtualAlloc2` (`min_address`, `max_address`, power-of-two `alignment >= 64 KiB`) so future guest address spaces can be carved out cleanly without colliding with host DLLs.
-- **Deterministic Release:** `VirtualReservation::release()` and `~VirtualReservation()` always call `VirtualFree(base, 0, MEM_RELEASE)` (`dwSize == 0`), resetting internal state idempotently.
+### Tier 2: Guest VA & Physical Aperture Manager (`pz::memory` — Milestone 2)
+Built atop `IOsMemoryProvider` (`Win32OsMemoryProvider` + `FaultInjectingOsMemoryProvider`) using dynamic `KernelBase.dll` resolution for `VirtualAlloc2`, `CreateFileMapping2`, `MapViewOfFile3`, and `UnmapViewOfFile2`:
 
-### Tier 2: Guest VA & Physical Aperture Manager (Milestone 2+)
-Built *strictly atop* `pz::platform::vm`:
-- Maintains a sharded guest VA reservation tree tracking guest address ranges (`GuestVirtAddr`), protection flags, and backing bindings.
-- Uses Win32 placeholders (`MEM_RESERVE_PLACEHOLDER`, `VirtualFree(MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)`) and section views (`MapViewOfFile3`) when physical aliasing or sparse guest mappings are required, rather than tearing down and recreating whole reservations.
-- Never couples a `GuestVirtAddr` directly to a `D3D12_HEAP_TYPE`. Instead, a guest range references an opaque backing descriptor managed by Subsystems 3 and 4.
+#### 2.1 Explicit Guest-to-Host Addressing Mode (`ADR-008`)
+`GuestVaManager` is configured **immutably at creation** with one of two explicit modes (silent mixing is forbidden):
+- **`AddressingMode::DirectIdentity`:** `GuestVirtAddr::value() == HostVirtAddr::value()`.
+- **`AddressingMode::ApertureRebased`:** `HostVirtAddr = host_aperture_base + (guest_va - guest_aperture_base)`.
 
----
+`GuestVirtAddr` intentionally has **no `.as_ptr()` method**. Host pointers are obtained **exclusively** via `GuestVaManager::translate(guest_addr, size, required_access) -> Result<HostVirtAddr>`, eliminating silent `reinterpret_cast` bugs.
 
-## 3. Explicit Memory Domains (Subsystem 3)
+#### 2.2 VMA Data Structure Selection (`ADR-009`)
+Milestone 2 evaluates three VMA data structures:
+1. *Single sorted flat range vector:* Simple, cache-friendly, but serializes all threads on a single `SRWLOCK`.
+2. *Multi-level radix page table:* O(1) lookup, but high memory footprint for sparse 48-bit apertures and complex transactional rollback/coalescing.
+3. **Cache-line-aligned partitioned sorted flat-range VMA (Adopted):** `K` partitions (`partition_count`, default `16`), each owning an `alignas(64)` `ContentionSharedMutex` and a sorted non-overlapping `std::vector<VaSegment>`. Avoids global `SRWLOCK` cache-line bouncing across multi-CCD CPUs (such as Ryzen 9 9950X3D), avoids premature lock-free/ABA hazards, supports exact page-granularity splitting/merging, and enables clean transactional rollback under OS fault injection.
 
-Host physical storage is partitioned into four vendor-neutral domains:
-
-1. **Host Cached RAM (`HostRam`):** Standard Windows virtual memory (DDR5). Optimal for CPU execution, guest stacks, OS structures, and CPU-authoritative data.
-2. **PCIe Upload / Readback Staging (`TransferStaging`):** Ring-buffered `D3D12_HEAP_TYPE_UPLOAD` (write-combined) and `D3D12_HEAP_TYPE_READBACK` (cached) arenas for asynchronous DMA transfers on the Copy or Direct queue.
-3. **Device-Local VRAM (`GpuLocal`):** `D3D12_HEAP_TYPE_DEFAULT` heaps for render targets, depth-stencil buffers, textures, static vertex/index buffers, UAVs, and future DXR acceleration structures.
-4. **ReBAR Direct-Write Pool (`GpuUploadReBar`, Optional Capability-Gated):** When the host D3D12 adapter exposes `D3D12_HEAP_TYPE_GPU_UPLOAD` / ReBAR support, small-to-medium dynamic write-only buffers (constant buffers, dynamic geometry, instance buffers) may be placed in CPU-writable device-local memory to avoid staging copies—subject to strict VRAM budget caps and **never** used for CPU-heavy readback.
-
-### Residency & Budget Policy
-- Project Zero tracks logical guest allocations against the configured console profile (`SeriesX` 16 GB or `SeriesS` 10 GB) AND against real host `DXGI_QUERY_VIDEO_MEMORY_INFO` budgets (`[INFERRED]` WDDM residency best practice).
-- On hosts with less VRAM than the guest profile (e.g., an 8 GB or 12 GB GPU running a Series X workload), Subsystem 3 applies explicit LRU/priority-based demotion of cold resources to `HostRam` rather than letting WDDM thrash active render targets across PCIe.
+#### 2.3 Placeholder Splitting, Physical Aliasing, & Partial Unmapping
+- The persistent host aperture is reserved via `VirtualAlloc2(..., MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS)`.
+- Before `MapViewOfFile3(..., MEM_REPLACE_PLACEHOLDER)`, enclosing free placeholders are split deterministically with `VirtualFree(..., MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)` to exact view boundaries.
+- Full unmapping uses `UnmapViewOfFile2(..., MEM_PRESERVE_PLACEHOLDER)` followed by adjacent free-placeholder coalescing (`MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS`).
+- Partial unmapping inside an active view unmaps the view, splits the restored placeholder into surviving left/right sub-ranges, remaps the survivors, and rolls back transactionally if any OS step fails.
+- Multiple guest VA ranges may alias the same `PhysicalAllocationId` simultaneously with independent view permissions (e.g., one `ReadWrite` view and one `ReadOnly` view sharing a `PAGE_READWRITE` section handle).
 
 ---
 
-## 4. Memory Coherency & Ownership State Machine (Subsystem 4)
+## 3. 8-Category Memory Budget Accounting (`ADR-011`)
 
-To eliminate both stale-data hazards and `VirtualProtect` page-fault storms, every tracked memory region participating in CPU/GPU sharing carries an explicit **Ownership State**:
+`MemoryBudgetTracker` enforces strict separation between total physical capacity, configurable title-accessible budgets, virtual reservations, physical commitments, host RAM/GPU usage, staging, and aliases across **8 explicit accounting categories**:
+
+1. `guest_physical_capacity_bytes` — Total console physical pool (e.g., `16 GiB` Series X, `10 GiB` Series S).
+2. `title_accessible_budget_bytes` — Configurable title-accessible ceiling (console OS/hypervisor reserve `[UNKNOWN]`).
+3. `guest_va_reserved_bytes` (+ peak) — Total reserved guest virtual address space (never consumes physical RAM alone).
+4. `committed_physical_backing_bytes` (+ peak) — Unique committed physical backing allocations (`PhysicalAllocationId`).
+5. `host_ram_consumption_bytes` (+ peak) — Actual host system RAM committed (`HostRamSection`, `PersistentBackingArena`).
+6. `host_gpu_consumption_bytes` (+ peak) — Simulated/future host VRAM consumption (`HostGpuSimulated` / `GpuLocal`).
+7. `temporary_staging_bytes` (+ peak) — Transient PCIe upload/readback staging arenas (`TemporaryStaging`).
+8. `aliased_mapping_bytes` (+ peak & `active_alias_view_count`) — Concurrent secondary views of existing physical backings.
+
+> **Anti-Double-Charging Invariant:** When a `PhysicalAllocationId` already has `active_mapping_count >= 1`, mapping additional alias views records `record_alias_mapping(view_size)` and **never** charges `committed_physical_backing_bytes` a second time.
+
+---
+
+## 4. Persistent Backing Arena & M1 Benchmark Correction
+
+Foundation Zero multi-threaded benchmarks (`docs/benchmarks/foundation-zero-benchmarks.md`) empirically demonstrated poor scaling of frequent native Windows `VirtualAlloc` + touch + `VirtualFree` operations (`[VERIFIED]`: `1.00x` at 1T down to `0.39x` at 16T). While **VBS overhead, kernel VAD-tree lock contention, and inter-processor TLB shootdowns remain `[INFERRED]` hypotheses** pending ETW/PMU kernel profiling, the empirical cost of frequent OS allocation calls is verified.
+
+To eliminate hot-path OS allocation churn, Milestone 2 introduces **`PersistentBackingArena`**:
+- Pre-reserves a large contiguous host VA span and lazily commits fixed-size chunks (e.g., `2 MiB`).
+- Sub-allocates via segregated size classes across `shard_count` central shards paired with **hard-capped thread-local caches** (`max_thread_cache_bytes`, deterministic `flush_current_thread_cache()` + thread-exit reclamation).
+- Tracks reserved vs. committed bytes, internal/external fragmentation, exact `OsMemoryCallCounts`, and `LockContentionSnapshot`, and supports explicit `reclaim_idle_chunks()`.
+
+---
+
+## 5. Memory Coherency & Ownership State Machine (Subsystem 4)
+
+Every tracked resource participating in CPU/GPU sharing carries a deterministic 9-dimension coherency state in `CoherencyTracker` (`backing_id`, `total_size`, `cpu_version`, `gpu_version`, `cpu_dirty_ranges`, `gpu_dirty_ranges`, `pending_transfers`, `cpu_permissions`, `gpu_writable`, `ownership`, `visibility_mask`, `active_dependencies`):
 
 ```mermaid
 stateDiagram-v2
@@ -77,25 +102,31 @@ stateDiagram-v2
 ### Ownership States
 | State | Authoritative Copy | CPU Access | GPU Access | Typical Usage |
 | :--- | :--- | :--- | :--- | :--- |
-| **`CpuAuthoritative`** | `HostRam` | Direct R/W (full cache speed) | None until promoted | Guest heap, stacks, CPU-prepared staging data |
-| **`GpuAuthoritative`** | `GpuLocal` (VRAM) | None until explicit readback | Direct R/W (full VRAM bandwidth) | Render targets, depth buffers, UAVs, compute outputs, DXR BLAS/TLAS |
-| **`SharedUploadOrReBar`** | `TransferStaging` or `GpuUploadReBar` | Write-combined (or ring-staged write) | Read-only (via DMA or direct BAR read) | Per-frame constant buffers, dynamic vertex streams, upload rings |
+| **`CpuAuthoritative`** (`CpuExclusive`) | `HostRam` | Direct R/W (full cache speed) | None until promoted | Guest heap, stacks, CPU-prepared staging data |
+| **`GpuAuthoritative`** (`GpuExclusive`) | `GpuLocal` (VRAM) | None until explicit readback | Direct R/W (full VRAM bandwidth) | Render targets, depth buffers, UAVs, compute outputs, DXR BLAS/TLAS |
+| **`SharedUploadOrReBar`** (`SharedExplicit`) | `TransferStaging` or `GpuUploadReBar` | Write-combined (or ring-staged write) | Read-only (via DMA or direct BAR read) | Per-frame constant buffers, dynamic vertex streams, upload rings |
 | **`ImmutableShared`** | Both `HostRam` (optional) and `GpuLocal` | Read-only | Read-only | Static meshes, immutable textures, compiled bytecode |
-| **`Invalidated`** *(transitional)* | None (stale/discarded) | Must write/commit to enter `CpuAuthoritative` | Must render/UAV-write to enter `GpuAuthoritative` | Post-alias overwrite or explicit discard prior to reuse |
-
-### Why Project Zero Bans `VirtualProtect` Storms & High-Frequency Remapping
-1. **TLB Shootdown Cost (`[VERIFIED]` OS/x86-64 behavior):** Calling `VirtualProtect` on a multi-threaded process triggers inter-processor interrupts (IPIs) to flush TLBs across all active cores. Doing this per-write or hundreds of times per frame destroys scaling on 16–32 thread CPUs.
-2. **Page-Fault Trap Latency (`[VERIFIED]`):** Routing normal CPU writes through Vectored Exception Handlers (VEH) adds microseconds of kernel transition overhead per page and serializes threads on the OS address-space lock.
-3. **Remapping Thrash (`[VERIFIED]`):** Calling `VirtualFree` / `MapViewOfFile3` on every frame to emulate memory aliasing forces kernel VAD-tree lock contention.
-
-**Project Zero's Strategy:**
-- Coherency transitions are driven by **explicit API/command semantics** (guest map/unmap, upload/copy commands, resource state transitions, explicit fence waits) rather than speculative page traps.
-- Sparse/aliased memory is backed by **pre-reserved placeholder ranges** and **placed D3D12 resources** inside persistent heaps, avoiding per-frame OS virtual memory churn.
-- If a narrow edge case ever requires coarse dirty-page tracking for an untagged CPU buffer, it must be strictly bounded, opt-in per region, and coalesced at coarse granularity—never a global runtime default.
+| **`Invalidated`** (`Unowned`, *transitional*) | None (stale/discarded) | Must write/commit to enter `CpuAuthoritative` | Must render/UAV-write to enter `GpuAuthoritative` | Post-alias overwrite or explicit discard prior to reuse |
 
 ---
 
-## 5. Aliasing & Lifetime Safety
+## 6. Section 7 CPU/GPU Coherency Correctness Gate (`ADR-012`)
 
-- **Aliasing Hazards:** When two guest resources alias the same physical memory range (common in console transient render-target pools), Subsystem 4 records an aliasing epoch and instructs Subsystem 10 to emit a `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` barrier and invalidate stale views before the new alias is written.
-- **Lifetime Decoupling:** Releasing a guest VA mapping does not immediately destroy its underlying `GpuLocal` allocation if an in-flight GPU command list still references it. Instead, the GPU backing is retired into Subsystem 5 keyed by the last submitted timeline fence epoch.
+> **Critical Correctness Fact (`[VERIFIED]`):** An ownership state machine alone **cannot** detect unannounced native x86-64 CPU stores (`mov [reg], val`) to mapped guest memory. Without a hardware/OS write-detection or explicit-invalidation mechanism, CPU writes to a GPU-cached aliased resource would silently produce stale GPU reads.
+
+Milestone 2 empirically evaluates four documented Windows x86-64 mechanisms via `probe_host_write_tracking_capabilities()` and `pz_memory_benchmarks`:
+
+| Mechanism | Compatibility | Empirical Characteristics | Evidence Tag |
+| :--- | :--- | :--- | :--- |
+| **`MEM_WRITE_WATCH`** (`GetWriteWatch` / `ResetWriteWatch`) | Private `VirtualAlloc` memory **only**; **fails with `ERROR_INVALID_PARAMETER` on `CreateFileMapping2` / `MapViewOfFile3` section views** | Low-fault kernel PTE dirty-bit harvest on private buffers; unusable for section-backed physical aliases | `[VERIFIED]` |
+| **One-shot `VirtualProtect(PAGE_READONLY -> PAGE_READWRITE)` + scoped `VEH`** | Works on **both** private memory and `MapViewOfFile3` aliased section views | Catches first native CPU store per epoch cleanly (ASan-safe when handler strictly filters exact target address range); incurs kernel exception + PTE/TLB cost per re-arm | `[VERIFIED]` |
+| **Word / AVX2 Dirty-Page Scan** | Any readable CPU-mapped buffer (private or section view) | Zero OS calls and zero faults for small hot buffers; memory-bandwidth-bound for large resources | `[VERIFIED]` |
+| **PCIe Resizable BAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`)** | Future D3D12 adapters exposing ReBAR | Eliminates upload staging copies for CPU-write-only buffers; unsuitable for CPU-readback regions due to uncached/WC PCIe read penalty | `[INFERRED]` |
+
+### Documented Milestone 5 Decision Gate / Blocker
+Because `MapViewOfFile3` section-backed CPU aliases cannot use `MEM_WRITE_WATCH` (`[VERIFIED]`), **Milestone 5 (D3D12 Engine) must explicitly select a per-resource coherency strategy** for any persistently CPU-writable + GPU-sampled aliased resource:
+1. **Scoped one-shot `VEH` + `PAGE_READONLY` write-trapping** on GPU-cached epochs (re-armed only when promoted to GPU, never per-write),
+2. **Explicit command-stream / API invalidation** where guest semantics guarantee synchronization boundaries, or
+3. **Shadow-buffer SIMD/AVX2 dirty scanning** for small high-frequency uniform/constant buffers.
+
+Milestone 2 delivers the complete 9-dimension deterministic `CoherencyTracker` and capability probe without premature D3D12 coupling.

@@ -107,3 +107,49 @@ if(PZ_BUILD_BENCHMARKS)
         message(STATUS "benchmarks/foundation_bench.cpp not found yet; skipping pz_benchmarks target")
     endif()
 endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/memory/os_memory_interface.cpp")
+    add_library(pz_memory STATIC
+        src/memory/os_memory_interface.cpp
+        src/memory/memory_budget.cpp
+        src/memory/physical_memory.cpp
+        src/memory/guest_va_manager.cpp
+        src/memory/persistent_arena.cpp
+        src/memory/retirement_manager.cpp
+        src/memory/coherency_model.cpp
+    )
+    target_link_libraries(pz_memory PUBLIC
+        pz_core
+        pz_platform_vm
+    )
+    pz_set_compiler_warnings(pz_memory)
+    pz_configure_sanitizers(pz_memory)
+
+    if(PZ_BUILD_TESTS)
+        add_executable(pz_memory_tests
+            tests/memory/budget_and_arena_tests.cpp
+            tests/memory/guest_va_and_alias_tests.cpp
+            tests/memory/coherency_and_retirement_tests.cpp
+            tests/memory/randomized_model_tests.cpp
+        )
+        target_link_libraries(pz_memory_tests PRIVATE
+            pz_memory
+            GTest::gtest_main
+        )
+        pz_set_compiler_warnings(pz_memory_tests)
+        pz_configure_sanitizers(pz_memory_tests)
+
+        gtest_discover_tests(pz_memory_tests)
+    endif()
+
+    if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/memory_core_bench.cpp")
+        add_executable(pz_memory_benchmarks
+            benchmarks/memory_core_bench.cpp
+        )
+        target_link_libraries(pz_memory_benchmarks PRIVATE
+            pz_memory
+        )
+        pz_set_compiler_warnings(pz_memory_benchmarks)
+        pz_configure_sanitizers(pz_memory_benchmarks)
+    endif()
+endif()

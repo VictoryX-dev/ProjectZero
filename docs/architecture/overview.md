@@ -1,7 +1,7 @@
 # Project Zero — Architectural Overview
 
-> **Milestone Status:** **Foundation Zero (Milestone 1)**
-> **Execution Capability Notice:** Project Zero is currently at **Foundation Zero**. It provides host platform/CPU capability discovery, overflow-safe arithmetic, structured error/diagnostic primitives, and deterministic Windows host virtual memory primitives (`pz::platform::vm`). **Project Zero does NOT yet load, translate, or execute Xbox software, titles, shaders, or OS binaries.**
+> **Milestone Status:** **Milestone 2 — Memory Core (building on Foundation Zero `v0.1.0-foundation-zero`)**
+> **Execution Capability Notice:** Project Zero is currently at **Milestone 2 (Memory Core)**. It provides Foundation Zero host platform/CPU/VM primitives (`pz_core`, `pz_platform_vm`) plus Milestone 2 Guest VA management, physical backing/aliasing, persistent arena allocation, multi-domain epoch retirement, and CPU-side coherency tracking (`pz_memory`). **Project Zero does NOT yet load, translate, or execute Xbox software, titles, shaders, or OS binaries.**
 
 ---
 
@@ -36,12 +36,12 @@ Project Zero takes a clean-slate approach so that Foundation Zero establishes th
 
 Project Zero targets two hardware profiles representing the Xbox Series generation:
 
-| Profile | Memory Capacity | Architecture | Evidence Classification |
-| :--- | :--- | :--- | :--- |
-| **Xbox Series X** (`TargetConsoleProfile::SeriesX`) | 16 GB unified GDDR6 (split bandwidth pool: 10 GB high-bandwidth / 6 GB standard-bandwidth) | Custom AMD Zen 2 x86-64 CPU + RDNA 2 GPU sharing unified physical memory | `[VERIFIED]` public hardware specification |
-| **Xbox Series S** (`TargetConsoleProfile::SeriesS`) | 10 GB unified GDDR6 (split bandwidth pool: 8 GB high-bandwidth / 2 GB standard-bandwidth) | Custom AMD Zen 2 x86-64 CPU + RDNA 2 GPU sharing unified physical memory | `[VERIFIED]` public hardware specification |
+| Profile | Total Physical GDDR6 | Title-Accessible Budget | Architecture | Evidence Classification |
+| :--- | :--- | :--- | :--- | :--- |
+| **Xbox Series X** (`TargetConsoleProfile::SeriesX`) | **16 GiB** (`17,179,869,184 B`; 10 GiB high-BW / 6 GiB standard-BW) | Runtime-configurable (exact OS/hypervisor reserve `[UNKNOWN]`) | Custom AMD Zen 2 x86-64 CPU + RDNA 2 GPU sharing unified physical memory | `[VERIFIED]` total physical hardware spec; OS partition `[UNKNOWN]` |
+| **Xbox Series S** (`TargetConsoleProfile::SeriesS`) | **10 GiB** (`10,737,418,240 B`; 8 GiB high-BW / 2 GiB standard-BW) | Runtime-configurable (exact OS/hypervisor reserve `[UNKNOWN]`) | Custom AMD Zen 2 x86-64 CPU + RDNA 2 GPU sharing unified physical memory | `[VERIFIED]` total physical hardware spec; OS partition `[UNKNOWN]` |
 
-> **Evidence Boundary:** While the high-level hardware specifications (Zen 2 x86-64 ISA, RDNA 2 GPU architecture, 16 GB / 10 GB unified GDDR6 pools, Direct3D 12-derived graphics model) are `[VERIFIED]` from public hardware disclosures, exact undocumented Xbox OS hypervisor internals, proprietary memory-partitioning constants, and private kernel ABI details remain `[UNKNOWN]` until legally and empirically validated in later milestones. Project Zero never fabricates undocumented platform behavior.
+> **Units & Evidence Boundary (`ADR-011`):** Project Zero strictly distinguishes binary **GiB** (`1 GiB = 1,073,741,824 B`) from decimal **GB** (`1 GB = 1,000,000,000 B`) and **never** equates total console GDDR6 capacity with title-accessible memory. Exact undocumented Xbox OS hypervisor internals, proprietary memory-partitioning constants, and private kernel ABI details remain `[UNKNOWN]` unless verified from public Microsoft GDK documentation and are therefore runtime-configurable in `MemoryBudgetConfig`. Project Zero never fabricates undocumented platform behavior.
 
 ---
 
