@@ -100,7 +100,7 @@
   - *Implicit identity-or-rebase fallback per allocation:* Rejected because mixing addressing modes within one manager makes pointer provenance ambiguous and breaks bounds reasoning.
   - *Exposing `GuestVirtAddr::as_ptr()`:* Rejected because it invites unchecked `reinterpret_cast` bypassing access and bounds validation.
 - **Invariants:** Zero silent `reinterpret_cast` of `GuestVirtAddr`; every `translate()` validates range containment, mapped state, and required `PageAccess`.
-- **Unresolved Questions:** Whether Milestone 3 native x86-64 execution will require `DirectIdentity` for specific guest image bases or support full relocation inside `ApertureRebased` (`[UNKNOWN]`).
+- **Unresolved Questions:** Resolved in Milestone 3 by `ADR-013` (`DirectIdentity` is strictly required for native x86-64 execution; `ApertureRebased` is deterministically rejected with `UnsupportedFeature`).
 
 ---
 
@@ -142,7 +142,7 @@
 ---
 
 ## ADR-012: CPU/GPU Coherency Correctness Gate & Host Write-Detection Evaluation
-- **Status:** Accepted (Milestone 2 Gate — Informs Milestone 5 Blocker)
+- **Status:** Accepted — **GATE EXPLICITLY OPEN (Unresolved through Milestone 3; Milestone 5 Blocker)**
 - **Context:** An ownership state machine alone **cannot** detect unannounced native x86-64 CPU stores (`mov [reg], val`) to mapped guest memory (`[VERIFIED]`). Furthermore, Foundation Zero's M1 benchmark interpretation attributed multi-threaded `VirtualAlloc` scaling degradation to VBS/VAD/TLB shootdowns without ETW/PMU proof; those explanations are formally corrected to **`[INFERRED]` hypotheses**, while the poor native OS scaling itself remains **`[VERIFIED]`**.
 - **Decision:** Implement the 9-dimension deterministic `CoherencyTracker` in Milestone 2 alongside `probe_host_write_tracking_capabilities()` and synthetic benchmarks evaluating four Windows x86-64 write-detection mechanisms:
   1. `MEM_WRITE_WATCH` (`GetWriteWatch`): `[VERIFIED]` supported on private `VirtualAlloc` memory, **`[VERIFIED]` unsupported (`ERROR_INVALID_PARAMETER`) on `CreateFileMapping2` / `MapViewOfFile3` section views**.
@@ -153,4 +153,73 @@
   - *Assuming `MEM_WRITE_WATCH` works on aliased section views:* Rejected by empirical Windows kernel behavior (`ERROR_INVALID_PARAMETER`, `[VERIFIED]`).
   - *Prematurely coupling Milestone 2 to production D3D12 heaps:* Rejected to keep `pz_memory` independently verifiable and vendor-neutral.
 - **Invariants:** Scoped `VEH` handlers must strictly filter `ExceptionInformation[1]` to the exact target probe/resource range and return `EXCEPTION_CONTINUE_SEARCH` for all other faults (guaranteeing ASan shadow-memory safety).
-- **Unresolved Questions / Milestone 5 Blocker:** Because section-backed CPU aliases (`MapViewOfFile3`) cannot use `MEM_WRITE_WATCH`, Milestone 5 must select per-resource coherency policies (scoped one-shot `VEH` per GPU-cached epoch vs. explicit command-stream invalidation vs. SIMD dirty scan for small buffers) based on real D3D12 workload profiles (`[UNKNOWN]` until Milestone 5).
+- **Unresolved Questions / Milestone 5 Blocker:** Because section-backed CPU aliases (`MapViewOfFile3`) cannot use `MEM_WRITE_WATCH`, Milestone 5 must select per-resource coherency policies (scoped one-shot `VEH` per GPU-cached epoch vs. explicit command-stream invalidation vs. SIMD dirty scan for small buffers) based on real D3D12 workload profiles (`[UNKNOWN]` until Milestone 5). **This gate remains explicitly OPEN in Milestone 3; passing simulated CPU-side coherency tests does not resolve production GPU coherency.**
+
+---
+
+## ADR-013: Native Execution Addressing Contract (6 Address Concepts & `DirectIdentity` Requirement)
+- **Status:** Accepted (Milestone 3 — Implemented in `ModuleLoader`)
+- **Context:** Native x86-64 machine code directly dereferences 64-bit pointers stored in globals, `.rdata` tables, vtables, and stack frames. Mixing logical guest addresses and host pointers causes silent corruption or hardware faults.
+- **Decision:** Explicitly separate **6 address concepts**: (1) Guest Logical Address (`core::GuestVirtAddr`), (2) Host-Accessible CPU Pointer (`core::HostVirtAddr`), (3) Image-Relative Virtual Address (`exec::Rva`), (4) Preferred Image Base (`uint64_t` in PE optional header), (5) Actual Mapped Image Base (`GuestVirtAddr` + `HostVirtAddr`), and (6) Physical Backing Identity (`memory::PhysicalAllocationId`). **`ModuleLoader` strictly requires `AddressingMode::DirectIdentity` (`guest_va == host_va`) and deterministically rejects `ApertureRebased` (`ErrorCategory::UnsupportedFeature`).**
+  - Within `DirectIdentity`, if `preferred_base` lies in-aperture and is free, map at `preferred_base` (`was_relocated = false`); otherwise, if `allow_relocation` and `.reloc` is present (without `IMAGE_FILE_RELOCS_STRIPPED`), map at an available `64 KiB`-aligned `DirectIdentity` address and apply `IMAGE_REL_BASED_DIR64` relocations to `actual_guest_base` (`== actual_host_base`); otherwise reject deterministically.
+- **Rejected Alternatives:**
+  - *Using PE relocations to support native execution under `ApertureRebased`:* Rejected (`[VERIFIED]` MMU semantics) — relocating `DIR64` pointers to guest logical addresses causes native x86-64 dereferences to fault on the host MMU, while relocating them to host addresses silently leaks host pointers into guest code and violates address-space separation.
+- **Invariants:** `ModuleLoader::load_module` rejects `ApertureRebased` before reserving VA; zero silent `reinterpret_cast` of `GuestVirtAddr`.
+- **Unresolved Questions:** Whether future Milestones 4+ will require host-side virtual-address reservation of specific low console address ranges (`[UNKNOWN]` until console binary layout requirements are empirically verified).
+
+---
+
+## ADR-014: Strict Write-Then-Execute (`W^X`) Without Persistent `RWX` & Non-Sandbox Disclosure
+- **Status:** Accepted (Milestone 3 — Implemented in `PhysicalMemoryManager` & `ModuleLoader`)
+- **Context:** Mapping guest code `PAGE_EXECUTE_READWRITE` (`RWX`) or holding simultaneous `ReadWrite` and `ExecuteRead` aliases to the same physical backing weakens memory integrity and conflicts with Windows security mitigations (ACG/CFG/CET/VBS).
+- **Decision:** Never map any page `RWX`. Reject PE images containing sections with both `IMAGE_SCN_MEM_WRITE` and `IMAGE_SCN_MEM_EXECUTE`. Allocate separate per-region `PhysicalAllocationId`s (headers = `ReadOnly`, `.rdata`/`.pdata`/`.reloc` = `ReadOnly`, `.data`/`.bss` = `ReadWrite`, `.text` = `enforce_wx = true`). Stage image contents, `DIR64` relocations, and IAT resolution through temporary `ReadWrite` views, unmap **all** `ReadWrite` staging views (`writable_view_count == 0`), map final `ReadOnly`/`ExecuteRead`/`ReadWrite` views into the module's reserved `VaHandle`, and call `FlushInstructionCache` prior to execution.
+  - **Explicit Security Disclosure:** **Native in-process x86-64 execution is NOT a security sandbox.** Untrusted, commercial, or proprietary binaries are strictly out of scope; Milestone 3 loads only original freestanding synthetic test payloads, and native execution / fault tests execute inside disposable child processes (`CreateProcessW`, `SEM_NOGPFAULTERRORBOX`, `5,000 ms` timeout). Process mitigations (`ACG`, `CFG`, `CET`, `MicrosoftSignedOnly`, `VBS`) are probed honestly via `query_process_mitigations()` without disabling OS protections.
+- **Rejected Alternatives:**
+  - *Map `.text` as `RWX` during load then `VirtualProtect` to `RX`:* Rejected because `RWX` exists transiently and violates zero-`RWX` invariants.
+  - *Keep a persistent `ReadWrite` alias alongside an `ExecuteRead` view:* Rejected by `PhysicalBackingDesc::enforce_wx = true` (`PermissionDenied`).
+- **Invariants:** Zero `PAGE_EXECUTE_READWRITE` views at any instant; zero simultaneous `writable_view_count > 0 && executable_view_count > 0` under `enforce_wx = true`; `FlushInstructionCache` invoked before returning `ModuleHandle`.
+- **Unresolved Questions:** Impact of host ACG (`ProhibitDynamicCode`) or CET strict mode on future JIT/dynamic-code milestones (`[UNKNOWN]`, tracked via `ProcessMitigationReport`).
+
+---
+
+## ADR-015: Win64 ABI Boundary Discipline & Auditable MASM64 Verification (`ml64.exe`)
+- **Status:** Accepted (Milestone 3 — Implemented in `win64_abi.{hpp,cpp}`, `win64_abi_verify.asm`)
+- **Context:** Subtle Microsoft x64 ABI violations (clobbered nonvolatile GPRs `RBX..R15`, clobbered 128-bit `XMM6..XMM15`, misaligned `RSP`, missing 32-byte shadow space) cause latent stack corruption that standard C++ callers often mask.
+- **Decision:** Standard host-to-guest and guest-to-host calls use compiler-generated Microsoft x64 ABI (`RCX/XMM0..R9/XMM3`, 32-byte shadow space, 16-byte stack alignment prior to `CALL`, stack args at `[RSP+0x20]..`, 1/2/4/8-byte aggregates by value, larger by pointer). Provide an auditable MASM64 (`ml64.exe`) boundary `pz_abi_checked_call` with complete x64 unwind directives (`.PROC FRAME`, `.pushreg`, `.allocstack`, `.savexmm128`, `.endprolog`) that seeds distinct non-zero canary patterns into `RBX, RBP, RDI, RSI, R12–R15` and full 128-bit `XMM6–XMM15`, verifies every bit plus `RSP` on return, and passes positive and negative (`payload_bad_abi`) tests.
+- **Rejected Alternatives:**
+  - *Inline assembly or compiler-generated C++ wrapper:* Rejected because MSVC x64 does not support inline `__asm` and C++ compilers freely optimize around register preservation checks.
+- **Invariants:** `pz_abi_checked_call` preserves caller registers, maintains 16-byte stack alignment prior to `CALL`, and emits valid `.pdata`/`UNWIND_INFO` so Windows SEH unwinds cleanly through the verifier frame.
+- **Unresolved Questions:** Any undocumented Xbox-specific ABI extensions remain `[UNKNOWN]`.
+
+---
+
+## ADR-016: Dedicated `ExecutionContext` (`FlsAlloc`) & Isolated Guest Dynamic TLS (Zero TEB Tampering)
+- **Status:** Accepted (Milestone 3 — Implemented in `execution_context.{hpp,cpp}`)
+- **Context:** Multi-threaded and reentrant (`Host -> Guest -> Host -> Guest`) execution needs deterministic per-thread frame tracking and thread-local storage without corrupting host Windows loader internals.
+- **Decision:** Back `ExecutionContext` (`ScopedExecutionFrame` stack + `GetCurrentThreadStackLimits`) and `GuestTlsManager` with documented Win32 `FlsAlloc` (automatic thread-exit teardown via FLS callback). Strictly distinguish (1) Host TLS (`thread_local` / `Fls*`), (2) explicit Guest Dynamic TLS (`GuestTlsManager` via registered synthetic host imports, generation-tagged slots), and (3) PE Static TLS (`.tls` directory / `_tls_index` / `GS:[0x58]`). `PeParser` parses `IMAGE_DIRECTORY_ENTRY_TLS`, while **`ModuleLoader` deterministically rejects any module with non-empty static TLS or TLS callbacks (`UnsupportedFeature`)**.
+- **Rejected Alternatives:**
+  - *Patching `TEB.ThreadLocalStoragePointer` (`GS:[0x58]`) to emulate `_tls_index`:* Rejected because mutating undocumented OS loader-owned TEB arrays is fragile across Windows builds and risks corrupting host CRT/DLL TLS (`[VERIFIED]`).
+- **Invariants:** Zero undocumented TEB field writes; deterministic FLS cleanup on thread exit; stale freed `GuestTlsSlot` handles rejected via generation bits.
+- **Unresolved Questions:** Whether future Milestone 4/kernel-surface work will need an isolated OS-sanctioned static TLS mechanism for real binaries (`[UNKNOWN]`).
+
+---
+
+## ADR-017: Unwind Lifecycle (`RtlAddFunctionTable`), Execution Pinning & Section 10 `pz_memory` Hardening
+- **Status:** Accepted (Milestone 3 — Implemented in `unwind_registry`, `seh_guard`, `module_loader`, `pz_memory`)
+- **Context:** Manually mapped x64 images have no OS-registered `.pdata` until registered via `RtlAddFunctionTable`, causing Windows stack walks and SEH unwinding to fail or terminate the process. Concurrently unloading a module or unmapping its VA while a thread is executing or unwinding inside it causes use-after-free crashes.
+- **Decision:**
+  1. Validate all `.pdata` / `UNWIND_INFO` structures (`version`, `SizeOfProlog`, `UNWIND_CODE` multi-slot bounds, sorted non-overlapping ranges, bounded chain depth) before registering via `RtlAddFunctionTable` at load and deregistering via `RtlDeleteFunctionTable` BEFORE unmapping at unload.
+  2. Protect guest invocations with a RAII `ModuleExecutionLease` (`active_execution_count > 0` + `VaPinGuard` on the module's `VaHandle`), causing concurrent or reentrant `unload_module()` and unmap/protect calls to fail deterministically with `ErrorCategory::InvalidState`.
+  3. Isolate Windows `__try / __except` inside a pure-POD helper (`seh_guard.cpp`) walking faulting `CONTEXT` via `RtlLookupFunctionEntry` + `RtlVirtualUnwind` (plus `RtlCaptureStackBackTrace`) so C++ exceptions never cross the guest ABI boundary.
+  4. Extend the global lock hierarchy (`ADR-010`): `ModuleLoader` sits at **Level 1.5** (above Levels 2–3); `UnwindRegistry` sits at **Level 5.5** leaf (never calling back into `ModuleLoader` or `GuestVaManager`).
+  5. **Justified Surgical Section 10 `pz_memory` Enhancements:**
+     - *(a) `VaSegmentState::Poisoned`:* Fail closed if an OS rollback call itself fails under double fault injection, preventing silent metadata divergence.
+     - *(b) `VaPinGuard`:* Enforces memory-layer pinning so no caller can unmap, release, split, merge, or reprotect live executable code while `pin_count > 0`.
+     - *(c) `PhysicalBackingDesc::enforce_wx`:* Enforces `ADR-014` cross-alias `W^X` invariants at the physical backing layer.
+     - *(d) `4 KiB` placeholder view granularity:* Allows PE sections (`.text`, `.rdata`, `.data`) to map at standard `4 KiB` PE section alignment inside a single `64 KiB`-aligned image reservation (`backing_offset == 0` per section).
+     - *(e) `SECTION_MAP_EXECUTE` (`0x08`) Win32 section-ACL fix (`src/memory/os_memory_interface.cpp`):* `CreateFileMapping2` requires `SECTION_MAP_EXECUTE` (`0x08`) rather than only `FILE_MAP_EXECUTE` (`0x20` = `SECTION_MAP_EXECUTE_EXPLICIT`) on Windows 10.0.26300 so subsequent `MapViewOfFile3(..., PAGE_EXECUTE_READ)` mappings succeed without `ERROR_ACCESS_DENIED (5)` (`[VERIFIED]` empirically on host; approved surgical 1-line bugfix).
+- **Rejected Alternatives:**
+  - *Allowing `unload_module` to defer unmap silently while keeping `.pdata` stale:* Rejected in favor of explicit fail-fast `InvalidState` while active execution leases exist.
+  - *Silently ignoring rollback OS failures in `GuestVaManager`:* Rejected because leaving half-rolled-back VA metadata open risks executing or accessing corrupted mappings.
+- **Invariants:** `RtlDeleteFunctionTable` always runs before unmapping module VA; zero C++ destructors inside `__try` (`seh_guard.cpp`); zero M2 performance regression (verified via before/after `pz_memory_benchmarks`).
+- **Unresolved Questions:** Support for dynamic JIT unwind tables (`RtlInstallFunctionTableCallback`) if future milestones require runtime code generation (`[UNKNOWN]`).

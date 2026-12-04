@@ -15,6 +15,16 @@ namespace pz::memory {
 
 namespace {
 
+constexpr bool is_writable_access(platform::vm::PageAccess access) noexcept {
+    return access == platform::vm::PageAccess::ReadWrite ||
+           access == platform::vm::PageAccess::ExecuteReadWrite;
+}
+
+constexpr bool is_executable_access(platform::vm::PageAccess access) noexcept {
+    return access == platform::vm::PageAccess::ExecuteRead ||
+           access == platform::vm::PageAccess::ExecuteReadWrite;
+}
+
 constexpr bool access_allowed_by_max(
     platform::vm::PageAccess requested,
     platform::vm::PageAccess max_access) noexcept {
@@ -128,6 +138,7 @@ core::Result<PhysicalAllocationId> PhysicalMemoryManager::allocate(
     entry.max_access = desc.max_access;
     entry.domain = desc.domain;
     entry.charge_title_budget = desc.charge_title_budget;
+    entry.enforce_wx = desc.enforce_wx;
     entry.section_handle = sec.value();
     entry.owner_released = false;
 
@@ -249,6 +260,19 @@ core::Result<PhysicalMemoryManager::MappingLease> PhysicalMemoryManager::acquire
             core::ErrorCategory::PermissionDenied,
             "requested view access exceeds backing max_access"));
     }
+    if (entry.enforce_wx) {
+        if (requested_access == platform::vm::PageAccess::ExecuteReadWrite) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::PermissionDenied,
+                "W^X violation: ExecuteReadWrite views are forbidden"));
+        }
+        if ((is_writable_access(requested_access) && entry.executable_view_count > 0) ||
+            (is_executable_access(requested_access) && entry.writable_view_count > 0)) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::PermissionDenied,
+                "W^X violation across section views"));
+        }
+    }
     if (const auto sub = core::validate_subrange(
             entry.size.value(), backing_offset.value(), view_size.value());
         !sub.has_value()) {
@@ -257,11 +281,25 @@ core::Result<PhysicalMemoryManager::MappingLease> PhysicalMemoryManager::acquire
 
     const std::uint64_t token = next_view_token_.fetch_add(1, std::memory_order_relaxed);
     const bool is_alias = !entry.active_views.empty();
+    const std::uint64_t w_bytes = is_writable_access(requested_access) ? view_size.value() : 0ULL;
+    const std::uint64_t x_bytes = is_executable_access(requested_access) ? view_size.value() : 0ULL;
     try {
-        entry.active_views.push_back(ActiveView{.token = token, .size = view_size});
+        entry.active_views.push_back(ActiveView{
+            .token = token,
+            .size = view_size,
+            .writable_bytes = w_bytes,
+            .executable_bytes = x_bytes,
+        });
     } catch (const std::bad_alloc&) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::OutOfMemory, "failed to track active physical mapping"));
+    }
+
+    if (w_bytes > 0) {
+        ++entry.writable_view_count;
+    }
+    if (x_bytes > 0) {
+        ++entry.executable_view_count;
     }
 
     if (is_alias) {
@@ -292,7 +330,15 @@ void PhysicalMemoryManager::release_mapping(
         for (std::size_t i = 0; i < entry.active_views.size(); ++i) {
             if (entry.active_views[i].token == view_token) {
                 const core::ByteSize removed_sz = entry.active_views[i].size;
+                const bool was_writable = entry.active_views[i].writable_bytes > 0;
+                const bool was_executable = entry.active_views[i].executable_bytes > 0;
                 entry.active_views.erase(entry.active_views.begin() + static_cast<std::ptrdiff_t>(i));
+                if (was_writable && entry.writable_view_count > 0) {
+                    --entry.writable_view_count;
+                }
+                if (was_executable && entry.executable_view_count > 0) {
+                    --entry.executable_view_count;
+                }
                 if (i > 0) {
                     // Removed an alias view directly.
                     budget_.release_alias_mapping(removed_sz);
@@ -333,32 +379,152 @@ core::Result<void*> PhysicalMemoryManager::get_section_handle(
     return it->second.section_handle;
 }
 
-core::Status PhysicalMemoryManager::validate_protect_access(
+core::Status PhysicalMemoryManager::apply_protect_transition(
     PhysicalAllocationId id,
-    platform::vm::PageAccess new_access) const noexcept {
+    std::uint64_t view_token,
+    std::uint64_t subrange_bytes,
+    platform::vm::PageAccess prev_access,
+    platform::vm::PageAccess new_access) noexcept {
     if (!id.is_valid()) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::InvalidArgument, "invalid PhysicalAllocationId"));
     }
-    const auto& shard = shard_for(id);
+    auto& shard = shard_for(id);
     std::scoped_lock lock(shard.mutex);
     const auto it = shard.entries.find(id.value());
     if (it == shard.entries.end()) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::InvalidArgument, "unknown PhysicalAllocationId"));
     }
-    if (!access_allowed_by_max(new_access, it->second.max_access)) {
+
+    BackingEntry& entry = it->second;
+    if (!access_allowed_by_max(new_access, entry.max_access)) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::PermissionDenied,
             "requested protection exceeds backing max_access"));
     }
+    if (entry.enforce_wx && new_access == platform::vm::PageAccess::ExecuteReadWrite) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::PermissionDenied,
+            "W^X violation: ExecuteReadWrite protection is forbidden"));
+    }
+
+    ActiveView* view = nullptr;
+    for (auto& v : entry.active_views) {
+        if (v.token == view_token) {
+            view = &v;
+            break;
+        }
+    }
+    if (view == nullptr) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "active mapping view token not found"));
+    }
+
+    const bool old_view_w = view->writable_bytes > 0;
+    const bool old_view_x = view->executable_bytes > 0;
+
+    std::uint64_t next_w_bytes = view->writable_bytes;
+    if (is_writable_access(prev_access)) {
+        next_w_bytes = (next_w_bytes >= subrange_bytes) ? (next_w_bytes - subrange_bytes) : 0ULL;
+    }
+    if (is_writable_access(new_access)) {
+        next_w_bytes += subrange_bytes;
+    }
+
+    std::uint64_t next_x_bytes = view->executable_bytes;
+    if (is_executable_access(prev_access)) {
+        next_x_bytes = (next_x_bytes >= subrange_bytes) ? (next_x_bytes - subrange_bytes) : 0ULL;
+    }
+    if (is_executable_access(new_access)) {
+        next_x_bytes += subrange_bytes;
+    }
+
+    const bool next_view_w = next_w_bytes > 0;
+    const bool next_view_x = next_x_bytes > 0;
+
+    std::uint32_t next_total_w = entry.writable_view_count;
+    if (old_view_w && !next_view_w && next_total_w > 0) {
+        --next_total_w;
+    } else if (!old_view_w && next_view_w) {
+        ++next_total_w;
+    }
+
+    std::uint32_t next_total_x = entry.executable_view_count;
+    if (old_view_x && !next_view_x && next_total_x > 0) {
+        --next_total_x;
+    } else if (!old_view_x && next_view_x) {
+        ++next_total_x;
+    }
+
+    if (entry.enforce_wx && next_total_w > 0 && next_total_x > 0) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::PermissionDenied,
+            "W^X violation across section views"));
+    }
+
+    view->writable_bytes = next_w_bytes;
+    view->executable_bytes = next_x_bytes;
+    entry.writable_view_count = next_total_w;
+    entry.executable_view_count = next_total_x;
     return core::Status{};
+}
+
+void PhysicalMemoryManager::revert_protect_transition(
+    PhysicalAllocationId id,
+    std::uint64_t view_token,
+    std::uint64_t subrange_bytes,
+    platform::vm::PageAccess applied_access,
+    platform::vm::PageAccess prev_access) noexcept {
+    if (!id.is_valid()) {
+        return;
+    }
+    auto& shard = shard_for(id);
+    std::scoped_lock lock(shard.mutex);
+    const auto it = shard.entries.find(id.value());
+    if (it == shard.entries.end()) {
+        return;
+    }
+    BackingEntry& entry = it->second;
+    for (auto& v : entry.active_views) {
+        if (v.token == view_token) {
+            const bool cur_w = v.writable_bytes > 0;
+            const bool cur_x = v.executable_bytes > 0;
+            if (is_writable_access(applied_access)) {
+                v.writable_bytes =
+                    (v.writable_bytes >= subrange_bytes) ? (v.writable_bytes - subrange_bytes) : 0ULL;
+            }
+            if (is_writable_access(prev_access)) {
+                v.writable_bytes += subrange_bytes;
+            }
+            if (is_executable_access(applied_access)) {
+                v.executable_bytes =
+                    (v.executable_bytes >= subrange_bytes) ? (v.executable_bytes - subrange_bytes) : 0ULL;
+            }
+            if (is_executable_access(prev_access)) {
+                v.executable_bytes += subrange_bytes;
+            }
+            const bool next_w = v.writable_bytes > 0;
+            const bool next_x = v.executable_bytes > 0;
+            if (cur_w && !next_w && entry.writable_view_count > 0) {
+                --entry.writable_view_count;
+            } else if (!cur_w && next_w) {
+                ++entry.writable_view_count;
+            }
+            if (cur_x && !next_x && entry.executable_view_count > 0) {
+                --entry.executable_view_count;
+            } else if (!cur_x && next_x) {
+                ++entry.executable_view_count;
+            }
+            break;
+        }
+    }
 }
 
 std::vector<std::uint64_t> PhysicalMemoryManager::replace_mapping_with_survivors(
     PhysicalAllocationId id,
     std::uint64_t old_token,
-    std::span<const core::ByteSize> survivor_sizes) noexcept {
+    std::span<const SurvivorSpec> survivors) noexcept {
     std::vector<std::uint64_t> new_tokens;
     if (!id.is_valid()) {
         return new_tokens;
@@ -387,15 +553,38 @@ std::vector<std::uint64_t> PhysicalMemoryManager::replace_mapping_with_survivors
         }
 
         try {
-            new_tokens.reserve(survivor_sizes.size());
-            for (std::size_t s = 0; s < survivor_sizes.size(); ++s) {
+            new_tokens.reserve(survivors.size());
+            for (std::size_t s = 0; s < survivors.size(); ++s) {
                 new_tokens.push_back(next_view_token_.fetch_add(1, std::memory_order_relaxed));
             }
         } catch (const std::bad_alloc&) {
             return {};
         }
 
-        if (survivor_sizes.empty()) {
+        if (entry.active_views[old_idx].writable_bytes > 0 && entry.writable_view_count > 0) {
+            --entry.writable_view_count;
+        }
+        if (entry.active_views[old_idx].executable_bytes > 0 && entry.executable_view_count > 0) {
+            --entry.executable_view_count;
+        }
+
+        auto make_active = [&](std::size_t s) noexcept {
+            const auto& sp = survivors[s];
+            if (sp.writable_bytes > 0) {
+                ++entry.writable_view_count;
+            }
+            if (sp.executable_bytes > 0) {
+                ++entry.executable_view_count;
+            }
+            return ActiveView{
+                .token = new_tokens[s],
+                .size = sp.size,
+                .writable_bytes = sp.writable_bytes,
+                .executable_bytes = sp.executable_bytes,
+            };
+        };
+
+        if (survivors.empty()) {
             const core::ByteSize removed_sz = entry.active_views[old_idx].size;
             entry.active_views.erase(
                 entry.active_views.begin() + static_cast<std::ptrdiff_t>(old_idx));
@@ -405,29 +594,24 @@ std::vector<std::uint64_t> PhysicalMemoryManager::replace_mapping_with_survivors
                 budget_.release_alias_mapping(entry.active_views[0].size);
             }
         } else if (old_idx == 0) {
-            // Replace primary view in-place with survivor 0 (still primary, no alias change).
-            entry.active_views[0] = ActiveView{.token = new_tokens[0], .size = survivor_sizes[0]};
-            for (std::size_t s = 1; s < survivor_sizes.size(); ++s) {
+            entry.active_views[0] = make_active(0);
+            for (std::size_t s = 1; s < survivors.size(); ++s) {
                 try {
-                    entry.active_views.push_back(
-                        ActiveView{.token = new_tokens[s], .size = survivor_sizes[s]});
-                    budget_.record_alias_mapping(survivor_sizes[s]);
+                    entry.active_views.push_back(make_active(s));
+                    budget_.record_alias_mapping(survivors[s].size);
                 } catch (const std::bad_alloc&) {
                     break;
                 }
             }
         } else {
-            // Old view was an alias: swap its size/token for survivor 0, add remaining as aliases.
             const core::ByteSize old_sz = entry.active_views[old_idx].size;
             budget_.release_alias_mapping(old_sz);
-            entry.active_views[old_idx] =
-                ActiveView{.token = new_tokens[0], .size = survivor_sizes[0]};
-            budget_.record_alias_mapping(survivor_sizes[0]);
-            for (std::size_t s = 1; s < survivor_sizes.size(); ++s) {
+            entry.active_views[old_idx] = make_active(0);
+            budget_.record_alias_mapping(survivors[0].size);
+            for (std::size_t s = 1; s < survivors.size(); ++s) {
                 try {
-                    entry.active_views.push_back(
-                        ActiveView{.token = new_tokens[s], .size = survivor_sizes[s]});
-                    budget_.record_alias_mapping(survivor_sizes[s]);
+                    entry.active_views.push_back(make_active(s));
+                    budget_.record_alias_mapping(survivors[s].size);
                 } catch (const std::bad_alloc&) {
                     break;
                 }

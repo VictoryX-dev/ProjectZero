@@ -1,7 +1,7 @@
 # Project Zero — Graphics Architecture
 
 > **Authority:** Formalizes `ADR-005` from [foundation-zero-spec.md](foundation-zero-spec.md).
-> **Status:** Architectural blueprint for Milestones 5–6. Foundation Zero and Milestone 2 do **not** link D3D12 or execute GPU commands.
+> **Status:** Architectural blueprint for Milestones 5–6. Foundation Zero, Milestone 2, and Milestone 3 do **not** link D3D12 or execute GPU commands. The `ADR-012` CPU/GPU Coherency Gate remains **OPEN** for Milestone 5.
 
 ---
 

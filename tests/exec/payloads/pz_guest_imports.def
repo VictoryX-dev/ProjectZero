@@ -1,0 +1,8 @@
+LIBRARY pz_guest_imports
+EXPORTS
+    pz_host_add_i64
+    pz_host_mix_f64
+    pz_host_reenter_guest
+    pz_host_tls_get
+    pz_host_tls_set
+    pz_host_record_step

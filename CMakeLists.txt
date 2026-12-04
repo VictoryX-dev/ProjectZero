@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 
-project(ProjectZero VERSION 0.1.0 LANGUAGES CXX)
+project(ProjectZero VERSION 0.1.0 LANGUAGES C CXX)
+enable_language(ASM_MASM)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -151,5 +152,98 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/memory/os_memory_interface.cpp")
         )
         pz_set_compiler_warnings(pz_memory_benchmarks)
         pz_configure_sanitizers(pz_memory_benchmarks)
+    endif()
+endif()
+
+# Milestone 3: Freestanding synthetic guest payloads & reference library
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/exec/payloads/CMakeLists.txt")
+    add_subdirectory(tests/exec/payloads)
+
+    add_library(pz_payload_reference STATIC
+        tests/exec/payloads/payload_reference.c
+    )
+    pz_set_compiler_warnings(pz_payload_reference)
+    pz_configure_sanitizers(pz_payload_reference)
+endif()
+
+if(TARGET pz_memory
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/pe_parser.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/win64_abi_verify.asm")
+    add_library(pz_exec STATIC
+        src/exec/pe_parser.cpp
+        src/exec/host_imports.cpp
+        src/exec/module_loader.cpp
+        src/exec/security_policy.cpp
+        src/exec/unwind_registry.cpp
+        src/exec/execution_context.cpp
+        src/exec/win64_abi.cpp
+        src/exec/win64_abi_verify.asm
+        src/exec/execution_engine.cpp
+        src/exec/seh_guard.cpp
+    )
+    target_link_libraries(pz_exec PUBLIC
+        pz_core
+        pz_platform_vm
+        pz_memory
+    )
+    pz_set_compiler_warnings(pz_exec)
+    pz_configure_sanitizers(pz_exec)
+
+    if(PZ_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/exec/pe_parser_and_fuzzer_tests.cpp")
+        add_executable(pz_exec_tests
+            tests/exec/child_process_harness.cpp
+            tests/exec/pe_parser_and_fuzzer_tests.cpp
+            tests/exec/module_loader_and_memory_tests.cpp
+            tests/exec/abi_tls_unwind_exec_tests.cpp
+        )
+        target_link_libraries(pz_exec_tests PRIVATE
+            pz_exec
+            pz_payload_reference
+            GTest::gtest
+        )
+        target_compile_definitions(pz_exec_tests PRIVATE
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+        )
+        add_dependencies(pz_exec_tests
+            payload_a_minimal
+            payload_b_args_simd
+            payload_c_globals_bss
+            payload_d_reloc
+            payload_e_nested
+            payload_f_imports
+            payload_g_multithread_tls
+            payload_h_unwind_seh
+            payload_bad_abi
+        )
+        pz_set_compiler_warnings(pz_exec_tests)
+        pz_configure_sanitizers(pz_exec_tests)
+
+        gtest_discover_tests(pz_exec_tests)
+    endif()
+
+    if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/native_exec_bench.cpp")
+        add_executable(pz_exec_benchmarks
+            benchmarks/native_exec_bench.cpp
+        )
+        target_link_libraries(pz_exec_benchmarks PRIVATE
+            pz_exec
+            pz_payload_reference
+        )
+        target_compile_definitions(pz_exec_benchmarks PRIVATE
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+        )
+        add_dependencies(pz_exec_benchmarks
+            payload_a_minimal
+            payload_b_args_simd
+            payload_c_globals_bss
+            payload_d_reloc
+            payload_e_nested
+            payload_f_imports
+            payload_g_multithread_tls
+            payload_h_unwind_seh
+            payload_bad_abi
+        )
+        pz_set_compiler_warnings(pz_exec_benchmarks)
+        pz_configure_sanitizers(pz_exec_benchmarks)
     endif()
 endif()

@@ -1,6 +1,6 @@
 # Project Zero — Memory & Coherency Architecture
 
-> **Authority:** Formalizes `ADR-002`, `ADR-003`, `ADR-008`, `ADR-009`, `ADR-011`, and `ADR-012` from [foundation-zero-spec.md](foundation-zero-spec.md) and [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md).
+> **Authority:** Formalizes `ADR-002`, `ADR-003`, `ADR-008`, `ADR-009`, `ADR-011`, `ADR-012`, `ADR-013`, `ADR-014`, and `ADR-017` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), and [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md).
 > **Evidence Discipline:** Hardware architectural facts and empirical measurements are tagged `[VERIFIED]`, design deductions and unprofiled root-cause hypotheses `[INFERRED]`, and undocumented Xbox OS internals `[UNKNOWN]`.
 
 ---
@@ -32,12 +32,27 @@ Even when a host PC supports **PCIe Resizable BAR (ReBAR)**, CPU reads from VRAM
 ### Tier 2: Guest VA & Physical Aperture Manager (`pz::memory` — Milestone 2)
 Built atop `IOsMemoryProvider` (`Win32OsMemoryProvider` + `FaultInjectingOsMemoryProvider`) using dynamic `KernelBase.dll` resolution for `VirtualAlloc2`, `CreateFileMapping2`, `MapViewOfFile3`, and `UnmapViewOfFile2`:
 
-#### 2.1 Explicit Guest-to-Host Addressing Mode (`ADR-008`)
+#### 2.1 Explicit Guest-to-Host Addressing Mode (`ADR-008`, `ADR-013`)
+Project Zero distinguishes **6 explicit address concepts** (`ADR-013`):
+1. **Guest Logical Address (`core::GuestVirtAddr`)**
+2. **Host-Accessible CPU Pointer (`core::HostVirtAddr`)**
+3. **Image-Relative Virtual Address (`exec::Rva`)**
+4. **Preferred Image Base (`uint64_t` in PE Optional Header)**
+5. **Actual Mapped Image Base (`GuestVirtAddr` + `HostVirtAddr`)**
+6. **Physical Backing Identity (`memory::PhysicalAllocationId`)**
+
 `GuestVaManager` is configured **immutably at creation** with one of two explicit modes (silent mixing is forbidden):
-- **`AddressingMode::DirectIdentity`:** `GuestVirtAddr::value() == HostVirtAddr::value()`.
-- **`AddressingMode::ApertureRebased`:** `HostVirtAddr = host_aperture_base + (guest_va - guest_aperture_base)`.
+- **`AddressingMode::DirectIdentity`:** `GuestVirtAddr::value() == HostVirtAddr::value()`. **Required for native x86-64 execution (`ModuleLoader`, `ADR-013`)**: if `preferred_base` is in-aperture and free, map there; otherwise relocate `IMAGE_REL_BASED_DIR64` entries to an available `64 KiB`-aligned `DirectIdentity` base.
+- **`AddressingMode::ApertureRebased`:** `HostVirtAddr = host_aperture_base + (guest_va - guest_aperture_base)`. **Deterministically rejected for native x86-64 execution** (`UnsupportedFeature`): PE relocations do not solve `ApertureRebased` native pointers because relocating to guest logical addresses faults on the host MMU, whereas relocating to host addresses silently leaks host pointers into guest space.
 
 `GuestVirtAddr` intentionally has **no `.as_ptr()` method**. Host pointers are obtained **exclusively** via `GuestVaManager::translate(guest_addr, size, required_access) -> Result<HostVirtAddr>`, eliminating silent `reinterpret_cast` bugs.
+
+#### 2.1.1 Milestone 3 Section 10 Memory Hardening (`pz_memory`)
+Four surgical, correctness-driven enhancements harden `pz_memory` for native execution:
+- **Fail-Closed `VaSegmentState::Poisoned`:** Every rollback OS call in `map_physical`, `unmap_slices_transactional_unlocked`, and `protect_range` is checked; if a rollback OS call fails (e.g., double fault injection), affected segments and the allocation transition to `Poisoned`, failing closed on all future operations with `ErrorCategory::InvalidState`.
+- **Allocation Pinning Lease (`VaPinGuard`):** RAII `pin_allocation()` increments `pin_count`; while `pin_count > 0`, `release()`, `unmap_range()`, `protect_range()`, `split_allocation()`, and `merge_allocations()` deterministically fail with `ErrorCategory::InvalidState`.
+- **Cross-Alias `W^X` Enforcement (`PhysicalBackingDesc::enforce_wx`):** Rejects `ExecuteReadWrite` views outright and forbids simultaneous active writable (`ReadWrite`) and executable (`ExecuteRead`) views across all aliases of a physical backing (`PermissionDenied`).
+- **`4 KiB` Placeholder View Granularity:** Supports `4 KiB` (`system_page_size()`) placeholder view `BaseAddress` and `ViewSize` (with `backing_offset == 0` for per-section backings) so PE sections (`.text`, `.rdata`, `.data`) map at `4 KiB` boundaries inside a single `64 KiB`-aligned image reservation.
 
 #### 2.2 VMA Data Structure Selection (`ADR-009`)
 Milestone 2 evaluates three VMA data structures:
@@ -123,7 +138,9 @@ Milestone 2 empirically evaluates four documented Windows x86-64 mechanisms via 
 | **Word / AVX2 Dirty-Page Scan** | Any readable CPU-mapped buffer (private or section view) | Zero OS calls and zero faults for small hot buffers; memory-bandwidth-bound for large resources | `[VERIFIED]` |
 | **PCIe Resizable BAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`)** | Future D3D12 adapters exposing ReBAR | Eliminates upload staging copies for CPU-write-only buffers; unsuitable for CPU-readback regions due to uncached/WC PCIe read penalty | `[INFERRED]` |
 
-### Documented Milestone 5 Decision Gate / Blocker
+### Documented Milestone 5 Decision Gate / Blocker (**REMAINS EXPLICITLY OPEN**)
+> **Gate Status:** **OPEN (Unresolved through Milestone 3).** Passing CPU-side `CoherencyTracker` and native x86-64 execution tests does **not** resolve production GPU coherency.
+
 Because `MapViewOfFile3` section-backed CPU aliases cannot use `MEM_WRITE_WATCH` (`[VERIFIED]`), **Milestone 5 (D3D12 Engine) must explicitly select a per-resource coherency strategy** for any persistently CPU-writable + GPU-sampled aliased resource:
 1. **Scoped one-shot `VEH` + `PAGE_READONLY` write-trapping** on GPU-cached epochs (re-armed only when promoted to GPU, never per-write),
 2. **Explicit command-stream / API invalidation** where guest semantics guarantee synchronization boundaries, or

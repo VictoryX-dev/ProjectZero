@@ -1,7 +1,7 @@
 # Project Zero — Subsystem Boundaries & Contracts
 
-> **Authority:** Formalizes `ADR-001` and `ADR-008`–`ADR-012` from [foundation-zero-spec.md](foundation-zero-spec.md) and [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md).
-> **Status:** Milestone 2 (*Memory Core*) active. Subsystems 2 (`pz::platform::vm` + `GuestVaManager`), 3 (`PhysicalMemoryManager` + `PersistentBackingArena` + `MemoryBudgetTracker`), 4 (`CoherencyTracker` + write-tracking capability probe), 5 (`RetirementManager` + `SyntheticTimelineProvider`), and 11 (`pz::core`) have active implementation; all 11 boundaries remain binding for every subsequent milestone.
+> **Authority:** Formalizes `ADR-001` and `ADR-008`–`ADR-017` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), and [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md).
+> **Status:** Milestone 3 (*Native Execution & ABI Foundation*) active. Subsystems 1 (`pz_exec`: `PeParser`, `HostImportRegistry`, `ModuleLoader`, `UnwindRegistry`, `ExecutionContext`, `win64_abi`, `ExecutionEngine`, `security_policy`), 2 (`pz::platform::vm` + `GuestVaManager` with `VaPinGuard` & fail-closed `Poisoned`), 3 (`PhysicalMemoryManager` with `enforce_wx` + `PersistentBackingArena` + `MemoryBudgetTracker`), 4 (`CoherencyTracker` + write-tracking capability probe — `ADR-012` gate remains **OPEN**), 5 (`RetirementManager` + `SyntheticTimelineProvider`), and 11 (`pz::core`) have active implementation; all 11 boundaries remain binding for every subsequent milestone.
 
 ---
 
@@ -38,6 +38,7 @@ flowchart TD
     S6 --> S10
     S6 --> S11
     S1 --> S2
+    S1 --> S3
     S1 --> S4
     S1 --> S6
     S1 --> S11
@@ -58,13 +59,14 @@ flowchart TD
 
 ## 2. Subsystem Contracts (1–11)
 
-### Subsystem 1: Native Execution & ABI Compatibility
-- **Responsibility:** Loading guest x86-64 modules (PE/COFF), resolving imports/relocations, managing guest thread entry/exit, ABI/calling-convention shims, TEB/TLS isolation, and SEH unwind registration.
-- **Inputs:** Guest executable images, guest virtual address reservations (from Subsystem 2), translated kernel primitives (from Subsystem 6).
-- **Outputs:** Executable guest code mappings, guest thread execution contexts, structured fault/exception reports to Subsystem 11.
+### Subsystem 1: Native Execution & ABI Compatibility (`pz_exec` — Implemented in Milestone 3)
+- **Responsibility:** Bounds-checked standalone PE32+ AMD64 parsing (`PeParser`), deny-by-default synthetic host import binding (`HostImportRegistry`), W^X `DirectIdentity`-only module loading (`ModuleLoader` with `ModuleExecutionLease` + `VaPinGuard`), `.pdata`/`UNWIND_INFO` validation & `RtlAddFunctionTable` lifecycle (`UnwindRegistry`), `FlsAlloc`-backed reentrant `ExecutionContext` & isolated `GuestTlsManager` (rejecting PE static TLS with zero TEB tampering), MASM64 Win64 ABI canary boundary (`win64_abi_verify.asm`), POD-only SEH guard (`seh_guard.cpp`), and process mitigation probing (`security_policy`).
+- **Inputs:** Synthetic PE32+ image bytes, registered `HostImportRegistry` symbols, `DirectIdentity` `GuestVaManager` & `PhysicalMemoryManager` (Subsystems 2 & 3), future translated kernel primitives (Subsystem 6).
+- **Outputs:** Pinned W^X executable guest mappings (`ModuleHandle`), verified Win64 ABI / SEH-guarded invocation results, structured diagnostics to Subsystem 11.
 - **Forbidden Couplings:**
   - Must **not** directly call D3D12 APIs or inspect GPU resource states (Subsystems 7–9).
-  - Must **not** directly invoke raw Win32 `VirtualAlloc`/`VirtualFree` bypassing Subsystem 2.
+  - Must **not** directly invoke raw Win32 `VirtualAlloc`/`VirtualFree` bypassing Subsystem 2 (`GuestVaManager` / `PhysicalMemoryManager`).
+  - Must **not** map any page `RWX`, allow simultaneous `RW + RX` aliases, accept `ApertureRebased` for native execution (`ADR-013`), or mutate undocumented TEB fields (`ADR-016`).
   - Must **not** mutate memory coherency states directly without going through Subsystem 4.
 
 ### Subsystem 2: Guest Virtual Address Management (& Host VM Primitives)

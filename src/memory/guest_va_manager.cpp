@@ -4,10 +4,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <shared_mutex>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -39,7 +41,35 @@ constexpr bool access_satisfies(
     return false;
 }
 
+constexpr std::string_view kPoisonedErrorMsg =
+    "VA range is fail-closed poisoned after irrecoverable OS rollback failure";
+
 }  // namespace
+
+VaPinGuard::~VaPinGuard() noexcept {
+    release();
+}
+
+VaPinGuard::VaPinGuard(VaPinGuard&& other) noexcept
+    : mgr_(std::exchange(other.mgr_, nullptr)),
+      handle_(std::exchange(other.handle_, VaHandle{})) {}
+
+VaPinGuard& VaPinGuard::operator=(VaPinGuard&& other) noexcept {
+    if (this != &other) {
+        release();
+        mgr_ = std::exchange(other.mgr_, nullptr);
+        handle_ = std::exchange(other.handle_, VaHandle{});
+    }
+    return *this;
+}
+
+void VaPinGuard::release() noexcept {
+    if (mgr_ != nullptr && handle_.is_valid()) {
+        mgr_->unpin_allocation(handle_);
+    }
+    mgr_ = nullptr;
+    handle_ = VaHandle{};
+}
 
 GuestVaManager::GuestVaManager(
     AddressingMode mode,
@@ -249,7 +279,9 @@ core::Result<VaHandle> GuestVaManager::allocate_handle_slot(
             rec.guest_base = guest_base;
             rec.size = size;
             rec.end_partition = end_partition;
+            rec.pin_count = 0;
             rec.alive = true;
+            rec.poisoned = false;
             return make_handle(home_idx, slot, rec.generation);
         }
 
@@ -259,7 +291,9 @@ core::Result<VaHandle> GuestVaManager::allocate_handle_slot(
             .guest_base = guest_base,
             .size = size,
             .end_partition = end_partition,
+            .pin_count = 0,
             .alive = true,
+            .poisoned = false,
         });
         return make_handle(home_idx, slot, 1ULL);
     } catch (const std::bad_alloc&) {
@@ -700,9 +734,11 @@ core::Status GuestVaManager::isolate_free_placeholder(
         core::ErrorCategory::InvalidState, "no enclosing free placeholder found"));
 }
 
-void GuestVaManager::coalesce_free_placeholders_around(Partition& part, std::size_t idx) noexcept {
+core::Status GuestVaManager::coalesce_free_placeholders_around(
+    Partition& part,
+    std::size_t idx) noexcept {
     if (idx >= part.placeholders.size() || part.placeholders[idx].mapped) {
-        return;
+        return core::Status{};
     }
 
     std::size_t lo = idx;
@@ -715,24 +751,62 @@ void GuestVaManager::coalesce_free_placeholders_around(Partition& part, std::siz
     }
 
     if (hi == lo) {
-        return;
+        return core::Status{};
     }
 
     const std::uint64_t merged_base = part.placeholders[lo].host_base;
     const std::uint64_t merged_end = part.placeholders[hi].host_base + part.placeholders[hi].size;
     const std::uint64_t merged_size = merged_end - merged_base;
 
-    if (const auto res = os_provider_->coalesce_placeholders(
-            core::HostVirtAddr{merged_base}, core::ByteSize{merged_size});
-        res.has_value()) {
-        part.placeholders[lo] = PlaceholderSpan{
-            .host_base = merged_base,
-            .size = merged_size,
-            .mapped = false,
-        };
-        part.placeholders.erase(
-            part.placeholders.begin() + static_cast<std::ptrdiff_t>(lo + 1),
-            part.placeholders.begin() + static_cast<std::ptrdiff_t>(hi + 1));
+    const auto res = os_provider_->coalesce_placeholders(
+        core::HostVirtAddr{merged_base}, core::ByteSize{merged_size});
+    if (!res.has_value()) {
+        return res;
+    }
+
+    part.placeholders[lo] = PlaceholderSpan{
+        .host_base = merged_base,
+        .size = merged_size,
+        .mapped = false,
+    };
+    part.placeholders.erase(
+        part.placeholders.begin() + static_cast<std::ptrdiff_t>(lo + 1),
+        part.placeholders.begin() + static_cast<std::ptrdiff_t>(hi + 1));
+    return core::Status{};
+}
+
+void GuestVaManager::poison_allocation_unlocked(
+    std::uint32_t p_home,
+    std::uint32_t slot,
+    VaHandle handle) noexcept {
+    auto& alloc = partitions_[p_home]->allocs[slot];
+    alloc.poisoned = true;
+    const std::uint64_t alloc_start = alloc.guest_base;
+    const std::uint64_t alloc_end = alloc_start + alloc.size;
+    for (std::uint32_t p = p_home; p <= alloc.end_partition; ++p) {
+        auto& part = *partitions_[p];
+        const std::uint64_t ps = std::max(alloc_start, part.guest_base);
+        const std::uint64_t pe = std::min(alloc_end, part.guest_base + part.size);
+        try {
+            replace_segments_in_range(
+                part.segments,
+                ps,
+                pe,
+                VaSegment{
+                    .guest_base = ps,
+                    .size = pe - ps,
+                    .state = VaSegmentState::Poisoned,
+                    .access = platform::vm::PageAccess::NoAccess,
+                    .owning_allocation = handle,
+                });
+        } catch (const std::bad_alloc&) {
+            for (auto& seg : part.segments) {
+                if (seg.owning_allocation == handle) {
+                    seg.state = VaSegmentState::Poisoned;
+                    seg.access = platform::vm::PageAccess::NoAccess;
+                }
+            }
+        }
     }
 }
 
@@ -752,12 +826,17 @@ core::Status GuestVaManager::map_physical(
             core::Error::make(core::ErrorCategory::InvalidArgument, "map size must be non-zero"));
     }
 
+    const std::uint64_t page_sz = platform::vm::system_page_size();
     const std::uint64_t alloc_gran = platform::vm::system_allocation_granularity();
-    if (!core::is_aligned(size.value(), alloc_gran) ||
-        !core::is_aligned(backing_offset.value(), alloc_gran)) {
+    if (!core::is_aligned(size.value(), page_sz)) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::AlignmentViolation,
-            "map size and backing_offset must be aligned to 64 KiB allocation granularity"));
+            "map size must be aligned to system page size"));
+    }
+    if (!core::is_aligned(backing_offset.value(), alloc_gran)) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::AlignmentViolation,
+            "backing_offset must be aligned to 64 KiB allocation granularity"));
     }
 
     const std::uint32_t p_home = handle_home_partition(handle);
@@ -779,6 +858,10 @@ core::Status GuestVaManager::map_physical(
         return std::unexpected(
             core::Error::make(core::ErrorCategory::InvalidState, "stale or released VaHandle"));
     }
+    if (alloc.poisoned) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidState, kPoisonedErrorMsg));
+    }
 
     if (const auto sub = core::validate_subrange(
             alloc.size, allocation_offset.value(), size.value());
@@ -788,10 +871,10 @@ core::Status GuestVaManager::map_physical(
 
     const std::uint64_t map_guest_start = alloc.guest_base + allocation_offset.value();
     const std::uint64_t map_guest_end = map_guest_start + size.value();
-    if (!core::is_aligned(guest_to_host_u64(map_guest_start), alloc_gran)) {
+    if (!core::is_aligned(guest_to_host_u64(map_guest_start), page_sz)) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::AlignmentViolation,
-            "mapped target address must be aligned to 64 KiB allocation granularity"));
+            "mapped target address must be aligned to system page size"));
     }
 
     for (std::uint32_t p = p_home + 1u; p <= alloc.end_partition; ++p) {
@@ -826,11 +909,16 @@ core::Status GuestVaManager::map_physical(
     std::vector<MappedSliceRecord> mapped_slices;
     mapped_slices.reserve(static_cast<std::size_t>(p_last - p_first + 1u));
 
-    auto rollback_slices = [&]() noexcept {
+    auto rollback_slices = [&](bool already_failed) noexcept {
+        bool rollback_failed = already_failed;
         for (auto it = mapped_slices.rbegin(); it != mapped_slices.rend(); ++it) {
             auto& part = *partitions_[it->partition];
-            (void)os_provider_->unmap_section_view_preserve_placeholder(
+            const auto unmap_st = os_provider_->unmap_section_view_preserve_placeholder(
                 core::HostVirtAddr{it->host_start});
+            if (!unmap_st.has_value()) {
+                rollback_failed = true;
+                continue;
+            }
             physical_mgr_.release_mapping(backing_id, it->view_token);
             for (std::size_t i = 0; i < part.placeholders.size(); ++i) {
                 if (part.placeholders[i].host_base == it->host_start) {
@@ -838,10 +926,15 @@ core::Status GuestVaManager::map_physical(
                     part.placeholders[i].backing_id = PhysicalAllocationId{};
                     part.placeholders[i].backing_offset = 0;
                     part.placeholders[i].view_token = 0;
-                    coalesce_free_placeholders_around(part, i);
+                    if (!coalesce_free_placeholders_around(part, i).has_value()) {
+                        rollback_failed = true;
+                    }
                     break;
                 }
             }
+        }
+        if (rollback_failed) {
+            poison_allocation_unlocked(p_home, slot, handle);
         }
     };
 
@@ -853,13 +946,20 @@ core::Status GuestVaManager::map_physical(
         const std::uint64_t slice_host = guest_to_host_u64(s);
         const std::uint64_t slice_backing_offset = backing_offset.value() + (s - map_guest_start);
 
+        if (!core::is_aligned(slice_backing_offset, alloc_gran)) {
+            rollback_slices(false);
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::AlignmentViolation,
+                "cross-partition backing slice offset must be 64 KiB aligned"));
+        }
+
         const auto lease = physical_mgr_.acquire_mapping(
             backing_id,
             core::ByteSize{slice_backing_offset},
             core::ByteSize{slice_size},
             access);
         if (!lease.has_value()) {
-            rollback_slices();
+            rollback_slices(false);
             return std::unexpected(lease.error());
         }
 
@@ -871,7 +971,7 @@ core::Status GuestVaManager::map_physical(
                 part, slice_host, slice_size, ph_idx, did_split, orig_base, orig_size);
             !iso.has_value()) {
             physical_mgr_.release_mapping(backing_id, lease.value().view_token);
-            rollback_slices();
+            rollback_slices(false);
             return iso;
         }
 
@@ -882,11 +982,14 @@ core::Status GuestVaManager::map_physical(
             core::ByteSize{slice_size},
             access);
         if (!mapped_addr.has_value()) {
+            bool split_rb_failed = false;
             if (did_split) {
-                coalesce_free_placeholders_around(part, ph_idx);
+                if (!coalesce_free_placeholders_around(part, ph_idx).has_value()) {
+                    split_rb_failed = true;
+                }
             }
             physical_mgr_.release_mapping(backing_id, lease.value().view_token);
-            rollback_slices();
+            rollback_slices(split_rb_failed);
             return std::unexpected(mapped_addr.error());
         }
 
@@ -927,7 +1030,7 @@ core::Status GuestVaManager::map_physical(
                 });
         }
     } catch (const std::bad_alloc&) {
-        rollback_slices();
+        rollback_slices(false);
         return std::unexpected(core::Error::make(
             core::ErrorCategory::OutOfMemory, "failed to commit mapped segment metadata"));
     }
@@ -937,10 +1040,14 @@ core::Status GuestVaManager::map_physical(
 
 core::Status GuestVaManager::unmap_slices_transactional_unlocked(
     const std::vector<UnmapSlice>& slices,
+    std::uint32_t p_home,
+    std::uint32_t slot,
     VaHandle owner_handle) noexcept {
     if (slices.empty()) {
         return core::Status{};
     }
+
+    const std::uint64_t alloc_gran = platform::vm::system_allocation_granularity();
 
     struct ViewOp {
         std::uint32_t partition{0};
@@ -984,49 +1091,228 @@ core::Status GuestVaManager::unmap_slices_transactional_unlocked(
     auto restore_sub_protections = [&](const ViewOp& op,
                                        std::uint64_t r_host_start,
                                        std::uint64_t r_host_end,
-                                       platform::vm::PageAccess mapped_base_access) noexcept {
+                                       platform::vm::PageAccess mapped_base_access) noexcept -> bool {
+        bool all_ok = true;
         for (const auto& seg : op.orig_sub_segments) {
             const std::uint64_t sh_start = guest_to_host_u64(seg.guest_base);
             const std::uint64_t sh_end = sh_start + seg.size;
             const std::uint64_t cs = std::max(sh_start, r_host_start);
             const std::uint64_t ce = std::min(sh_end, r_host_end);
             if (cs < ce && seg.access != mapped_base_access) {
-                (void)os_provider_->protect_virtual(
-                    core::HostVirtAddr{cs}, core::ByteSize{ce - cs}, seg.access);
+                if (!os_provider_
+                         ->protect_virtual(
+                             core::HostVirtAddr{cs}, core::ByteSize{ce - cs}, seg.access)
+                         .has_value()) {
+                    all_ok = false;
+                }
+            }
+        }
+        return all_ok;
+    };
+
+    auto replace_placeholder_range = [](Partition& part,
+                                        std::uint64_t r_base,
+                                        std::uint64_t r_end,
+                                        const std::vector<PlaceholderSpan>& pieces) noexcept {
+        try {
+            std::vector<PlaceholderSpan> out;
+            out.reserve(part.placeholders.size() + pieces.size());
+            bool inserted = false;
+            for (const auto& ph : part.placeholders) {
+                const std::uint64_t ph_end = ph.host_base + ph.size;
+                if (ph_end <= r_base || ph.host_base >= r_end) {
+                    if (!inserted && ph.host_base >= r_end) {
+                        out.insert(out.end(), pieces.begin(), pieces.end());
+                        inserted = true;
+                    }
+                    out.push_back(ph);
+                } else if (!inserted) {
+                    out.insert(out.end(), pieces.begin(), pieces.end());
+                    inserted = true;
+                }
+            }
+            if (!inserted) {
+                out.insert(out.end(), pieces.begin(), pieces.end());
+            }
+            part.placeholders = std::move(out);
+        } catch (const std::bad_alloc&) {
+            for (auto& ph : part.placeholders) {
+                if (ph.host_base >= r_base && ph.host_base < r_end) {
+                    ph.mapped = false;
+                }
             }
         }
     };
 
+    auto make_unmapped_split_pieces = [](const ViewOp& op, bool split_active) {
+        std::vector<PlaceholderSpan> pieces;
+        const std::uint64_t v_base = op.orig.host_base;
+        const std::uint64_t v_end = v_base + op.orig.size;
+        if (!split_active) {
+            pieces.push_back(
+                PlaceholderSpan{.host_base = v_base, .size = op.orig.size, .mapped = false});
+            return pieces;
+        }
+        if (op.cut_start > v_base) {
+            pieces.push_back(
+                PlaceholderSpan{.host_base = v_base, .size = op.cut_start - v_base, .mapped = false});
+        }
+        pieces.push_back(PlaceholderSpan{
+            .host_base = op.cut_start, .size = op.cut_end - op.cut_start, .mapped = false});
+        if (op.cut_end < v_end) {
+            pieces.push_back(
+                PlaceholderSpan{.host_base = op.cut_end, .size = v_end - op.cut_end, .mapped = false});
+        }
+        return pieces;
+    };
+
     std::vector<CompletedViewRollback> completed;
 
-    auto rollback_completed = [&]() noexcept {
+    auto rollback_completed = [&](bool already_failed) noexcept {
+        bool rollback_failed = already_failed;
         for (auto it = completed.rbegin(); it != completed.rend(); ++it) {
             const auto& rec = *it;
+            auto& part = *partitions_[rec.op.partition];
+            const std::uint64_t v_base = rec.op.orig.host_base;
+            const std::uint64_t v_size = rec.op.orig.size;
+            const std::uint64_t v_end = v_base + v_size;
+
+            bool unmap_all_ok = true;
             for (const std::uint64_t sb : rec.survivor_host_bases) {
-                (void)os_provider_->unmap_section_view_preserve_placeholder(
-                    core::HostVirtAddr{sb});
+                if (!os_provider_
+                         ->unmap_section_view_preserve_placeholder(core::HostVirtAddr{sb})
+                         .has_value()) {
+                    unmap_all_ok = false;
+                    rollback_failed = true;
+                }
             }
+
+            bool coalesced_ok = true;
             if (!rec.survivor_host_bases.empty()) {
-                (void)os_provider_->coalesce_placeholders(
-                    core::HostVirtAddr{rec.op.orig.host_base},
-                    core::ByteSize{rec.op.orig.size});
+                if (!unmap_all_ok ||
+                    !os_provider_
+                         ->coalesce_placeholders(
+                             core::HostVirtAddr{v_base}, core::ByteSize{v_size})
+                         .has_value()) {
+                    coalesced_ok = false;
+                    rollback_failed = true;
+                }
             }
-            const auto sec = physical_mgr_.get_section_handle(rec.op.orig.backing_id);
-            if (sec.has_value()) {
-                (void)os_provider_->map_section_view(
-                    sec.value(),
-                    core::HostVirtAddr{rec.op.orig.host_base},
-                    core::ByteSize{rec.op.orig.backing_offset},
-                    core::ByteSize{rec.op.orig.size},
-                    rec.op.orig.initial_access);
-                restore_sub_protections(
-                    rec.op,
-                    rec.op.orig.host_base,
-                    rec.op.orig.host_base + rec.op.orig.size,
-                    rec.op.orig.initial_access);
+
+            bool remapped_ok = false;
+            if (coalesced_ok) {
+                const auto sec = physical_mgr_.get_section_handle(rec.op.orig.backing_id);
+                if (sec.has_value() &&
+                    os_provider_
+                        ->map_section_view(
+                            sec.value(),
+                            core::HostVirtAddr{v_base},
+                            core::ByteSize{rec.op.orig.backing_offset},
+                            core::ByteSize{v_size},
+                            rec.op.orig.initial_access)
+                        .has_value()) {
+                    remapped_ok = true;
+                    if (!restore_sub_protections(
+                            rec.op, v_base, v_end, rec.op.orig.initial_access)) {
+                        rollback_failed = true;
+                    }
+                } else {
+                    rollback_failed = true;
+                }
+            }
+
+            if (remapped_ok) {
+                // Original OS view is mapped again under rec.op.orig.view_token.
+                replace_placeholder_range(part, v_base, v_end, {rec.op.orig});
+            } else {
+                // Original view is NOT mapped; release its PhysicalMemoryManager lease so it
+                // never leaks, and keep exact placeholder pieces for ~GuestVaManager cleanup.
+                physical_mgr_.release_mapping(rec.op.orig.backing_id, rec.op.orig.view_token);
+                if (unmap_all_ok) {
+                    replace_placeholder_range(
+                        part,
+                        v_base,
+                        v_end,
+                        make_unmapped_split_pieces(
+                            rec.op, !rec.survivor_host_bases.empty() && !coalesced_ok));
+                }
             }
         }
-        restore_all_placeholders();
+        if (rollback_failed) {
+            poison_allocation_unlocked(p_home, slot, owner_handle);
+        } else {
+            restore_all_placeholders();
+        }
+    };
+
+    auto rollback_current_partial_op = [&](Partition& part,
+                                           const ViewOp& op,
+                                           void* section_handle,
+                                           bool split_done,
+                                           bool left_mapped,
+                                           bool right_mapped) noexcept {
+        const std::uint64_t v_base = op.orig.host_base;
+        const std::uint64_t v_size = op.orig.size;
+        const std::uint64_t v_end = v_base + v_size;
+        bool rb_fail = false;
+        bool unmap_ok = true;
+
+        if (right_mapped) {
+            if (!os_provider_
+                     ->unmap_section_view_preserve_placeholder(core::HostVirtAddr{op.cut_end})
+                     .has_value()) {
+                unmap_ok = false;
+                rb_fail = true;
+            }
+        }
+        if (left_mapped) {
+            if (!os_provider_
+                     ->unmap_section_view_preserve_placeholder(core::HostVirtAddr{v_base})
+                     .has_value()) {
+                unmap_ok = false;
+                rb_fail = true;
+            }
+        }
+
+        bool coalesced_ok = true;
+        if (split_done) {
+            if (!unmap_ok ||
+                !os_provider_
+                     ->coalesce_placeholders(core::HostVirtAddr{v_base}, core::ByteSize{v_size})
+                     .has_value()) {
+                coalesced_ok = false;
+                rb_fail = true;
+            }
+        }
+
+        bool remapped_ok = false;
+        if (coalesced_ok) {
+            if (os_provider_
+                    ->map_section_view(
+                        section_handle,
+                        core::HostVirtAddr{v_base},
+                        core::ByteSize{op.orig.backing_offset},
+                        core::ByteSize{v_size},
+                        op.orig.initial_access)
+                    .has_value()) {
+                remapped_ok = true;
+                if (!restore_sub_protections(op, v_base, v_end, op.orig.initial_access)) {
+                    rb_fail = true;
+                }
+            } else {
+                rb_fail = true;
+            }
+        }
+
+        if (remapped_ok) {
+            replace_placeholder_range(part, v_base, v_end, {op.orig});
+        } else {
+            physical_mgr_.release_mapping(op.orig.backing_id, op.orig.view_token);
+            replace_placeholder_range(
+                part, v_base, v_end, make_unmapped_split_pieces(op, split_done && !coalesced_ok));
+        }
+
+        rollback_completed(rb_fail);
     };
 
     // Phase 1: execute all OS unmap / split / survivor-remap operations across all slices.
@@ -1081,7 +1367,7 @@ core::Status GuestVaManager::unmap_slices_transactional_unlocked(
                 if (const auto st = os_provider_->unmap_section_view_preserve_placeholder(
                         core::HostVirtAddr{v_base});
                     !st.has_value()) {
-                    rollback_completed();
+                    rollback_completed(false);
                     return st;
                 }
                 completed.push_back(CompletedViewRollback{.op = op});
@@ -1090,9 +1376,23 @@ core::Status GuestVaManager::unmap_slices_transactional_unlocked(
                 part.placeholders[op.placeholder_idx].backing_offset = 0;
                 part.placeholders[op.placeholder_idx].view_token = 0;
             } else {
+                const bool has_left = op.cut_start > v_base;
+                const bool has_right = op.cut_end < v_end;
+                const std::uint64_t left_size = has_left ? (op.cut_start - v_base) : 0;
+                const std::uint64_t right_size = has_right ? (v_end - op.cut_end) : 0;
+                const std::uint64_t right_backing_off =
+                    op.orig.backing_offset + (op.cut_end - v_base);
+
+                if (has_right && !core::is_aligned(right_backing_off, alloc_gran)) {
+                    rollback_completed(false);
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::AlignmentViolation,
+                        "partial unmap right survivor section offset must be 64 KiB aligned"));
+                }
+
                 const auto sec_res = physical_mgr_.get_section_handle(op.orig.backing_id);
                 if (!sec_res.has_value()) {
-                    rollback_completed();
+                    rollback_completed(false);
                     return std::unexpected(sec_res.error());
                 }
                 void* const section_handle = sec_res.value();
@@ -1100,30 +1400,16 @@ core::Status GuestVaManager::unmap_slices_transactional_unlocked(
                 if (const auto unmap_st = os_provider_->unmap_section_view_preserve_placeholder(
                         core::HostVirtAddr{v_base});
                     !unmap_st.has_value()) {
-                    rollback_completed();
+                    rollback_completed(false);
                     return unmap_st;
                 }
 
                 if (const auto split_st = os_provider_->split_placeholder(
                         core::HostVirtAddr{op.cut_start}, core::ByteSize{op.cut_end - op.cut_start});
                     !split_st.has_value()) {
-                    (void)os_provider_->map_section_view(
-                        section_handle,
-                        core::HostVirtAddr{v_base},
-                        core::ByteSize{op.orig.backing_offset},
-                        core::ByteSize{v_size},
-                        op.orig.initial_access);
-                    restore_sub_protections(op, v_base, v_end, op.orig.initial_access);
-                    rollback_completed();
+                    rollback_current_partial_op(part, op, section_handle, false, false, false);
                     return split_st;
                 }
-
-                const bool has_left = op.cut_start > v_base;
-                const bool has_right = op.cut_end < v_end;
-                const std::uint64_t left_size = has_left ? (op.cut_start - v_base) : 0;
-                const std::uint64_t right_size = has_right ? (v_end - op.cut_end) : 0;
-                const std::uint64_t right_backing_off =
-                    op.orig.backing_offset + (op.cut_end - v_base);
 
                 bool left_mapped = false;
                 if (has_left) {
@@ -1134,20 +1420,17 @@ core::Status GuestVaManager::unmap_slices_transactional_unlocked(
                         core::ByteSize{left_size},
                         op.orig.initial_access);
                     if (!lm.has_value()) {
-                        (void)os_provider_->coalesce_placeholders(
-                            core::HostVirtAddr{v_base}, core::ByteSize{v_size});
-                        (void)os_provider_->map_section_view(
-                            section_handle,
-                            core::HostVirtAddr{v_base},
-                            core::ByteSize{op.orig.backing_offset},
-                            core::ByteSize{v_size},
-                            op.orig.initial_access);
-                        restore_sub_protections(op, v_base, v_end, op.orig.initial_access);
-                        rollback_completed();
+                        rollback_current_partial_op(part, op, section_handle, true, false, false);
                         return std::unexpected(lm.error());
                     }
                     left_mapped = true;
-                    restore_sub_protections(op, v_base, op.cut_start, op.orig.initial_access);
+                    if (!restore_sub_protections(
+                            op, v_base, op.cut_start, op.orig.initial_access)) {
+                        rollback_current_partial_op(part, op, section_handle, true, true, false);
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::PlatformWin32,
+                            "failed to restore left survivor sub-page protections"));
+                    }
                 }
 
                 if (has_right) {
@@ -1158,23 +1441,18 @@ core::Status GuestVaManager::unmap_slices_transactional_unlocked(
                         core::ByteSize{right_size},
                         op.orig.initial_access);
                     if (!rm.has_value()) {
-                        if (left_mapped) {
-                            (void)os_provider_->unmap_section_view_preserve_placeholder(
-                                core::HostVirtAddr{v_base});
-                        }
-                        (void)os_provider_->coalesce_placeholders(
-                            core::HostVirtAddr{v_base}, core::ByteSize{v_size});
-                        (void)os_provider_->map_section_view(
-                            section_handle,
-                            core::HostVirtAddr{v_base},
-                            core::ByteSize{op.orig.backing_offset},
-                            core::ByteSize{v_size},
-                            op.orig.initial_access);
-                        restore_sub_protections(op, v_base, v_end, op.orig.initial_access);
-                        rollback_completed();
+                        rollback_current_partial_op(
+                            part, op, section_handle, true, left_mapped, false);
                         return std::unexpected(rm.error());
                     }
-                    restore_sub_protections(op, op.cut_end, v_end, op.orig.initial_access);
+                    if (!restore_sub_protections(
+                            op, op.cut_end, v_end, op.orig.initial_access)) {
+                        rollback_current_partial_op(
+                            part, op, section_handle, true, left_mapped, true);
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::PlatformWin32,
+                            "failed to restore right survivor sub-page protections"));
+                    }
                 }
 
                 std::vector<PlaceholderSpan> new_pieces;
@@ -1227,22 +1505,52 @@ core::Status GuestVaManager::unmap_slices_transactional_unlocked(
 
     // Phase 2: all OS operations across all partitions succeeded! Commit lease updates,
     // coalesce free placeholders, and update segment tables.
+    auto is_writable = [](platform::vm::PageAccess a) noexcept {
+        return a == platform::vm::PageAccess::ReadWrite ||
+               a == platform::vm::PageAccess::ExecuteReadWrite;
+    };
+    auto is_executable = [](platform::vm::PageAccess a) noexcept {
+        return a == platform::vm::PageAccess::ExecuteRead ||
+               a == platform::vm::PageAccess::ExecuteReadWrite;
+    };
+
     for (const auto& rec : completed) {
         auto& part = *partitions_[rec.op.partition];
         if (rec.survivor_host_bases.empty()) {
             physical_mgr_.release_mapping(rec.op.orig.backing_id, rec.op.orig.view_token);
         } else {
-            std::vector<core::ByteSize> surv_sizes;
+            std::vector<PhysicalMemoryManager::SurvivorSpec> surv_specs;
             for (const std::uint64_t sb : rec.survivor_host_bases) {
                 for (const auto& ph : part.placeholders) {
                     if (ph.host_base == sb && ph.mapped) {
-                        surv_sizes.push_back(core::ByteSize{ph.size});
+                        std::uint64_t w_bytes = 0;
+                        std::uint64_t x_bytes = 0;
+                        const std::uint64_t ph_end = ph.host_base + ph.size;
+                        for (const auto& seg : rec.op.orig_sub_segments) {
+                            const std::uint64_t sh_start = guest_to_host_u64(seg.guest_base);
+                            const std::uint64_t sh_end = sh_start + seg.size;
+                            const std::uint64_t cs = std::max(sh_start, ph.host_base);
+                            const std::uint64_t ce = std::min(sh_end, ph_end);
+                            if (cs < ce) {
+                                if (is_writable(seg.access)) {
+                                    w_bytes += (ce - cs);
+                                }
+                                if (is_executable(seg.access)) {
+                                    x_bytes += (ce - cs);
+                                }
+                            }
+                        }
+                        surv_specs.push_back(PhysicalMemoryManager::SurvivorSpec{
+                            .size = core::ByteSize{ph.size},
+                            .writable_bytes = w_bytes,
+                            .executable_bytes = x_bytes,
+                        });
                         break;
                     }
                 }
             }
             const auto new_tokens = physical_mgr_.replace_mapping_with_survivors(
-                rec.op.orig.backing_id, rec.op.orig.view_token, surv_sizes);
+                rec.op.orig.backing_id, rec.op.orig.view_token, surv_specs);
             for (std::size_t s = 0; s < rec.survivor_host_bases.size() && s < new_tokens.size();
                  ++s) {
                 for (auto& ph : part.placeholders) {
@@ -1260,7 +1568,9 @@ core::Status GuestVaManager::unmap_slices_transactional_unlocked(
         for (std::size_t i = 0; i < part.placeholders.size();) {
             if (!part.placeholders[i].mapped && i + 1 < part.placeholders.size() &&
                 !part.placeholders[i + 1].mapped) {
-                coalesce_free_placeholders_around(part, i);
+                if (!coalesce_free_placeholders_around(part, i).has_value()) {
+                    ++i;
+                }
             } else {
                 ++i;
             }
@@ -1300,11 +1610,11 @@ core::Status GuestVaManager::unmap_range(
         return std::unexpected(
             core::Error::make(core::ErrorCategory::InvalidArgument, "unmap size must be non-zero"));
     }
-    const std::uint64_t alloc_gran = platform::vm::system_allocation_granularity();
-    if (!core::is_aligned(size.value(), alloc_gran)) {
+    const std::uint64_t page_sz = platform::vm::system_page_size();
+    if (!core::is_aligned(size.value(), page_sz)) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::AlignmentViolation,
-            "unmap size must be aligned to 64 KiB allocation granularity"));
+            "unmap size must be aligned to system page size"));
     }
 
     const std::uint32_t p_home = handle_home_partition(handle);
@@ -1326,6 +1636,14 @@ core::Status GuestVaManager::unmap_range(
         return std::unexpected(
             core::Error::make(core::ErrorCategory::InvalidState, "stale or released VaHandle"));
     }
+    if (alloc.poisoned) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidState, kPoisonedErrorMsg));
+    }
+    if (alloc.pin_count > 0) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "cannot unmap pinned VA allocation"));
+    }
 
     if (const auto sub = core::validate_subrange(
             alloc.size, allocation_offset.value(), size.value());
@@ -1335,10 +1653,10 @@ core::Status GuestVaManager::unmap_range(
 
     const std::uint64_t unmap_guest_start = alloc.guest_base + allocation_offset.value();
     const std::uint64_t unmap_guest_end = unmap_guest_start + size.value();
-    if (!core::is_aligned(guest_to_host_u64(unmap_guest_start), alloc_gran)) {
+    if (!core::is_aligned(guest_to_host_u64(unmap_guest_start), page_sz)) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::AlignmentViolation,
-            "unmap target address must be aligned to 64 KiB allocation granularity"));
+            "unmap target address must be aligned to system page size"));
     }
 
     for (std::uint32_t p = p_home + 1u; p <= alloc.end_partition; ++p) {
@@ -1366,7 +1684,7 @@ core::Status GuestVaManager::unmap_range(
         const std::uint64_t e = std::min(unmap_guest_end, part.guest_base + part.size);
         slices.push_back(UnmapSlice{.partition = p, .guest_start = s, .guest_end = e});
     }
-    return unmap_slices_transactional_unlocked(slices, handle);
+    return unmap_slices_transactional_unlocked(slices, p_home, slot, handle);
 }
 
 core::Status GuestVaManager::release(VaHandle handle) noexcept {
@@ -1392,6 +1710,14 @@ core::Status GuestVaManager::release(VaHandle handle) noexcept {
     if (!alloc.alive || alloc.generation != handle.generation) {
         return std::unexpected(
             core::Error::make(core::ErrorCategory::InvalidState, "stale or released VaHandle"));
+    }
+    if (alloc.poisoned) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidState, kPoisonedErrorMsg));
+    }
+    if (alloc.pin_count > 0) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "cannot release pinned VA allocation"));
     }
 
     for (std::uint32_t p = p_home + 1u; p <= alloc.end_partition; ++p) {
@@ -1426,7 +1752,7 @@ core::Status GuestVaManager::release(VaHandle handle) noexcept {
         }
     }
     if (!mapped_slices.empty()) {
-        if (const auto st = unmap_slices_transactional_unlocked(mapped_slices, handle);
+        if (const auto st = unmap_slices_transactional_unlocked(mapped_slices, p_home, slot, handle);
             !st.has_value()) {
             return st;
         }
@@ -1498,6 +1824,14 @@ core::Status GuestVaManager::protect_range(
         return std::unexpected(
             core::Error::make(core::ErrorCategory::InvalidState, "stale or released VaHandle"));
     }
+    if (alloc.poisoned) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidState, kPoisonedErrorMsg));
+    }
+    if (alloc.pin_count > 0) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "cannot protect pinned VA allocation"));
+    }
 
     if (const auto sub = core::validate_subrange(
             alloc.size, allocation_offset.value(), size.value());
@@ -1520,6 +1854,7 @@ core::Status GuestVaManager::protect_range(
         std::uint64_t size{0};
         PhysicalAllocationId backing_id{};
         std::uint64_t backing_offset{0};
+        std::uint64_t view_token{0};
         platform::vm::PageAccess prev_access{platform::vm::PageAccess::NoAccess};
     };
 
@@ -1537,19 +1872,50 @@ core::Status GuestVaManager::protect_range(
             const std::uint64_t cs = std::max(seg.guest_base, ps);
             const std::uint64_t ce = std::min(seg.guest_base + seg.size, pe);
             if (cs < ce) {
-                if (const auto ok = physical_mgr_.validate_protect_access(seg.backing_id, new_access);
-                    !ok.has_value()) {
-                    return ok;
+                const std::uint64_t cs_host = guest_to_host_u64(cs);
+                const std::uint64_t ce_host = guest_to_host_u64(ce);
+                for (const auto& ph : part.placeholders) {
+                    if (!ph.mapped) {
+                        continue;
+                    }
+                    const std::uint64_t ph_end = ph.host_base + ph.size;
+                    const std::uint64_t hs = std::max(cs_host, ph.host_base);
+                    const std::uint64_t he = std::min(ce_host, ph_end);
+                    if (hs < he) {
+                        const std::uint64_t gs = cs + (hs - cs_host);
+                        targets.push_back(ProtTarget{
+                            .partition = p,
+                            .guest_start = gs,
+                            .size = he - hs,
+                            .backing_id = seg.backing_id,
+                            .backing_offset = seg.backing_offset + (gs - seg.guest_base),
+                            .view_token = ph.view_token,
+                            .prev_access = seg.access,
+                        });
+                    }
                 }
-                targets.push_back(ProtTarget{
-                    .partition = p,
-                    .guest_start = cs,
-                    .size = ce - cs,
-                    .backing_id = seg.backing_id,
-                    .backing_offset = seg.backing_offset + (cs - seg.guest_base),
-                    .prev_access = seg.access,
-                });
             }
+        }
+    }
+
+    // Reserve W^X & max_access accounting transitions in PhysicalMemoryManager BEFORE OS
+    // VirtualProtect so concurrent cross-partition map_physical cannot race past W^X!
+    std::size_t accounted = 0;
+    auto revert_accounting = [&](std::size_t count) noexcept {
+        for (std::size_t r = count; r > 0; --r) {
+            const auto& t = targets[r - 1];
+            physical_mgr_.revert_protect_transition(
+                t.backing_id, t.view_token, t.size, new_access, t.prev_access);
+        }
+    };
+
+    for (; accounted < targets.size(); ++accounted) {
+        const auto& t = targets[accounted];
+        if (const auto st = physical_mgr_.apply_protect_transition(
+                t.backing_id, t.view_token, t.size, t.prev_access, new_access);
+            !st.has_value()) {
+            revert_accounting(accounted);
+            return st;
         }
     }
 
@@ -1561,13 +1927,22 @@ core::Status GuestVaManager::protect_range(
             core::ByteSize{t.size},
             new_access);
         if (!res.has_value()) {
-            // Rollback previously protected subranges.
+            // Rollback previously protected subranges; poison allocation if rollback fails.
+            bool rb_failed = false;
             for (std::size_t r = applied; r > 0; --r) {
                 const auto& prev = targets[r - 1];
-                (void)os_provider_->protect_virtual(
-                    core::HostVirtAddr{guest_to_host_u64(prev.guest_start)},
-                    core::ByteSize{prev.size},
-                    prev.prev_access);
+                if (!os_provider_
+                         ->protect_virtual(
+                             core::HostVirtAddr{guest_to_host_u64(prev.guest_start)},
+                             core::ByteSize{prev.size},
+                             prev.prev_access)
+                         .has_value()) {
+                    rb_failed = true;
+                }
+            }
+            revert_accounting(accounted);
+            if (rb_failed) {
+                poison_allocation_unlocked(p_home, slot, handle);
             }
             return std::unexpected(res.error());
         }
@@ -1590,12 +1965,21 @@ core::Status GuestVaManager::protect_range(
                 });
         }
     } catch (const std::bad_alloc&) {
+        bool rb_failed = false;
         for (std::size_t r = targets.size(); r > 0; --r) {
             const auto& prev = targets[r - 1];
-            (void)os_provider_->protect_virtual(
-                core::HostVirtAddr{guest_to_host_u64(prev.guest_start)},
-                core::ByteSize{prev.size},
-                prev.prev_access);
+            if (!os_provider_
+                     ->protect_virtual(
+                         core::HostVirtAddr{guest_to_host_u64(prev.guest_start)},
+                         core::ByteSize{prev.size},
+                         prev.prev_access)
+                     .has_value()) {
+                rb_failed = true;
+            }
+        }
+        revert_accounting(accounted);
+        if (rb_failed) {
+            poison_allocation_unlocked(p_home, slot, handle);
         }
         return std::unexpected(core::Error::make(
             core::ErrorCategory::OutOfMemory, "failed to update VA protection metadata"));
@@ -1637,6 +2021,14 @@ core::Result<VaHandle> GuestVaManager::split_allocation(
     if (!orig.alive || orig.generation != handle.generation) {
         return std::unexpected(
             core::Error::make(core::ErrorCategory::InvalidState, "stale or released VaHandle"));
+    }
+    if (orig.poisoned) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidState, kPoisonedErrorMsg));
+    }
+    if (orig.pin_count > 0) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "cannot split pinned VA allocation"));
     }
     if (split_offset.value() >= orig.size) {
         return std::unexpected(core::Error::make(
@@ -1757,6 +2149,14 @@ core::Result<VaHandle> GuestVaManager::merge_allocations(
         return std::unexpected(
             core::Error::make(core::ErrorCategory::InvalidState, "stale left VaHandle"));
     }
+    if (left_rec.poisoned) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidState, kPoisonedErrorMsg));
+    }
+    if (left_rec.pin_count > 0) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "cannot merge pinned VA allocation"));
+    }
 
     const std::uint32_t target_after_left = std::max(left_rec.end_partition, p_right);
     for (std::uint32_t p = highest_locked + 1u; p <= target_after_left; ++p) {
@@ -1773,6 +2173,14 @@ core::Result<VaHandle> GuestVaManager::merge_allocations(
     if (!right_rec.alive || right_rec.generation != right_handle.generation) {
         return std::unexpected(
             core::Error::make(core::ErrorCategory::InvalidState, "stale right VaHandle"));
+    }
+    if (right_rec.poisoned) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidState, kPoisonedErrorMsg));
+    }
+    if (right_rec.pin_count > 0) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "cannot merge pinned VA allocation"));
     }
 
     for (std::uint32_t p = highest_locked + 1u; p <= right_rec.end_partition; ++p) {
@@ -1892,16 +2300,18 @@ core::Result<VaSegmentInfo> GuestVaManager::query_allocation(VaHandle handle) co
     info.guest_base = core::GuestVirtAddr{rec.guest_base};
     info.host_base = core::HostVirtAddr{guest_to_host_u64(rec.guest_base)};
     info.size = core::ByteSize{rec.size};
-    info.state = VaSegmentState::ReservedUnmapped;
+    info.state = rec.poisoned ? VaSegmentState::Poisoned : VaSegmentState::ReservedUnmapped;
     info.owning_allocation = handle;
 
-    for (const auto& seg : part.segments) {
-        if (seg.guest_base <= rec.guest_base && rec.guest_base < seg.guest_base + seg.size) {
-            info.state = seg.state;
-            info.access = seg.access;
-            info.backing_id = seg.backing_id;
-            info.backing_offset = core::ByteSize{seg.backing_offset};
-            break;
+    if (!rec.poisoned) {
+        for (const auto& seg : part.segments) {
+            if (seg.guest_base <= rec.guest_base && rec.guest_base < seg.guest_base + seg.size) {
+                info.state = seg.state;
+                info.access = seg.access;
+                info.backing_id = seg.backing_id;
+                info.backing_offset = core::ByteSize{seg.backing_offset};
+                break;
+            }
         }
     }
 
@@ -1964,6 +2374,10 @@ core::Result<core::HostVirtAddr> GuestVaManager::translate(
                 return std::unexpected(core::Error::make(
                     core::ErrorCategory::InvalidState, "gap in guest VA table"));
             }
+            if (seg.state == VaSegmentState::Poisoned) {
+                return std::unexpected(
+                    core::Error::make(core::ErrorCategory::InvalidState, kPoisonedErrorMsg));
+            }
             if (seg.state != VaSegmentState::Mapped) {
                 return std::unexpected(core::Error::make(
                     core::ErrorCategory::InvalidState, "guest address range is not mapped"));
@@ -1984,6 +2398,89 @@ core::Result<core::HostVirtAddr> GuestVaManager::translate(
     }
 
     return core::HostVirtAddr{guest_to_host_u64(start)};
+}
+
+core::Result<VaPinGuard> GuestVaManager::pin_allocation(VaHandle handle) noexcept {
+    if (!handle.is_valid()) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidArgument, "invalid VaHandle"));
+    }
+    const std::uint32_t p_home = handle_home_partition(handle);
+    if (p_home >= partitions_.size()) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidArgument, "invalid VaHandle partition"));
+    }
+
+    auto& part = *partitions_[p_home];
+    std::unique_lock lock(part.mutex);
+
+    const std::uint32_t slot = handle_slot(handle);
+    if (slot >= part.allocs.size()) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidArgument, "unknown VaHandle"));
+    }
+    auto& rec = part.allocs[slot];
+    if (!rec.alive || rec.generation != handle.generation) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidState, "stale or released VaHandle"));
+    }
+    if (rec.poisoned) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidState, kPoisonedErrorMsg));
+    }
+    if (rec.pin_count == std::numeric_limits<std::uint32_t>::max()) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::ArithmeticOverflow, "VA pin_count overflow"));
+    }
+    ++rec.pin_count;
+    return VaPinGuard{this, handle};
+}
+
+void GuestVaManager::unpin_allocation(VaHandle handle) noexcept {
+    if (!handle.is_valid()) {
+        return;
+    }
+    const std::uint32_t p_home = handle_home_partition(handle);
+    if (p_home >= partitions_.size()) {
+        return;
+    }
+
+    auto& part = *partitions_[p_home];
+    std::unique_lock lock(part.mutex);
+    const std::uint32_t slot = handle_slot(handle);
+    if (slot >= part.allocs.size()) {
+        return;
+    }
+    auto& rec = part.allocs[slot];
+    if (rec.alive && rec.generation == handle.generation && rec.pin_count > 0) {
+        --rec.pin_count;
+    }
+}
+
+core::Result<std::uint32_t> GuestVaManager::pin_count(VaHandle handle) const noexcept {
+    if (!handle.is_valid()) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidArgument, "invalid VaHandle"));
+    }
+    const std::uint32_t p_home = handle_home_partition(handle);
+    if (p_home >= partitions_.size()) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidArgument, "invalid VaHandle partition"));
+    }
+
+    const auto& part = *partitions_[p_home];
+    std::shared_lock lock(part.mutex);
+    const std::uint32_t slot = handle_slot(handle);
+    if (slot >= part.allocs.size()) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidArgument, "unknown VaHandle"));
+    }
+    const auto& rec = part.allocs[slot];
+    if (!rec.alive || rec.generation != handle.generation) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidState, "stale or released VaHandle"));
+    }
+    return rec.pin_count;
 }
 
 LockContentionSnapshot GuestVaManager::contention_stats() const noexcept {

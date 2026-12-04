@@ -415,4 +415,172 @@ TEST(GuestVaTest, DirectIdentityAddressingMode) {
     ASSERT_TRUE(phys.release(backing).has_value());
 }
 
+TEST(GuestVaSection10Test, PinGuardBlocksMutationsUntilReleased) {
+    MemoryBudgetTracker budget{MemoryBudgetConfig::series_x_configurable()};
+    PhysicalMemoryManager phys{budget};
+    GuestVaConfig cfg;
+    cfg.aperture_size = binary_mib(16);
+    cfg.mode = AddressingMode::DirectIdentity;
+    cfg.partition_count = 4;
+
+    auto va = *GuestVaManager::create(cfg, budget, phys);
+    PhysicalBackingDesc bdesc;
+    bdesc.size = binary_kib(128);
+    bdesc.max_access = PageAccess::ReadWrite;
+    auto backing = *phys.allocate(bdesc);
+
+    auto h = *va->reserve(VaReserveParams{binary_kib(128), GuestVirtAddr{0}, 0});
+    ASSERT_TRUE(va->map_physical(h, ByteSize{0}, binary_kib(128), backing, ByteSize{0}, PageAccess::ReadWrite).has_value());
+
+    {
+        auto pin = va->pin_allocation(h);
+        ASSERT_TRUE(pin.has_value());
+        EXPECT_EQ(*va->pin_count(h), 1U);
+
+        EXPECT_EQ(va->unmap_range(h, ByteSize{0}, binary_kib(64)).error().category, ErrorCategory::InvalidState);
+        EXPECT_EQ(va->protect_range(h, ByteSize{0}, binary_kib(64), PageAccess::ReadOnly).error().category, ErrorCategory::InvalidState);
+        EXPECT_EQ(va->split_allocation(h, binary_kib(64)).error().category, ErrorCategory::InvalidState);
+        EXPECT_EQ(va->release(h).error().category, ErrorCategory::InvalidState);
+    }
+
+    EXPECT_EQ(*va->pin_count(h), 0U);
+    ASSERT_TRUE(va->release(h).has_value());
+    ASSERT_TRUE(phys.release(backing).has_value());
+}
+
+TEST(GuestVaSection10Test, EnforceWxForbidsRwxAndSimultaneousRwRxAliases) {
+    MemoryBudgetTracker budget{MemoryBudgetConfig::series_x_configurable()};
+    PhysicalMemoryManager phys{budget};
+    GuestVaConfig cfg;
+    cfg.aperture_size = binary_mib(16);
+    cfg.mode = AddressingMode::DirectIdentity;
+    cfg.partition_count = 4;
+
+    auto va = *GuestVaManager::create(cfg, budget, phys);
+    PhysicalBackingDesc bdesc;
+    bdesc.size = binary_kib(64);
+    bdesc.max_access = PageAccess::ExecuteReadWrite;
+    bdesc.enforce_wx = true;
+    auto backing = *phys.allocate(bdesc);
+
+    auto h1 = *va->reserve(VaReserveParams{binary_kib(64), GuestVirtAddr{0}, 0});
+    auto h2 = *va->reserve(VaReserveParams{binary_kib(64), GuestVirtAddr{0}, 0});
+
+    // Direct RWX view must be rejected
+    auto rwx_res = va->map_physical(h1, ByteSize{0}, binary_kib(64), backing, ByteSize{0}, PageAccess::ExecuteReadWrite);
+    ASSERT_FALSE(rwx_res.has_value());
+    EXPECT_EQ(rwx_res.error().category, ErrorCategory::PermissionDenied);
+
+    // Map h1 as ReadWrite, then try to alias h2 as ExecuteRead -> must be rejected
+    ASSERT_TRUE(va->map_physical(h1, ByteSize{0}, binary_kib(64), backing, ByteSize{0}, PageAccess::ReadWrite).has_value());
+    auto rx_alias = va->map_physical(h2, ByteSize{0}, binary_kib(64), backing, ByteSize{0}, PageAccess::ExecuteRead);
+    ASSERT_FALSE(rx_alias.has_value());
+    EXPECT_EQ(rx_alias.error().category, ErrorCategory::PermissionDenied);
+
+    // Unmap h1 (writable_views == 0), then h2 ExecuteRead succeeds (verifies SECTION_MAP_EXECUTE fix!)
+    ASSERT_TRUE(va->unmap_range(h1, ByteSize{0}, binary_kib(64)).has_value());
+    ASSERT_TRUE(va->map_physical(h2, ByteSize{0}, binary_kib(64), backing, ByteSize{0}, PageAccess::ExecuteRead).has_value());
+
+    // Simultaneous ReadWrite alias on h1 while ExecuteRead is active on h2 must be rejected
+    auto rw_alias = va->map_physical(h1, ByteSize{0}, binary_kib(64), backing, ByteSize{0}, PageAccess::ReadWrite);
+    ASSERT_FALSE(rw_alias.has_value());
+    EXPECT_EQ(rw_alias.error().category, ErrorCategory::PermissionDenied);
+
+    // Map h1 as ReadOnly while h2 is ExecuteRead (allowed), then protect_range h1 -> ReadWrite must be rejected!
+    ASSERT_TRUE(va->map_physical(h1, ByteSize{0}, binary_kib(64), backing, ByteSize{0}, PageAccess::ReadOnly).has_value());
+    auto prot_rw = va->protect_range(h1, ByteSize{0}, binary_kib(64), PageAccess::ReadWrite);
+    ASSERT_FALSE(prot_rw.has_value());
+    EXPECT_EQ(prot_rw.error().category, ErrorCategory::PermissionDenied);
+
+    ASSERT_TRUE(va->release(h1).has_value());
+    ASSERT_TRUE(va->release(h2).has_value());
+    ASSERT_TRUE(phys.release(backing).has_value());
+}
+
+TEST(GuestVaSection10Test, FourKibPlaceholderViewGranularity) {
+    MemoryBudgetTracker budget{MemoryBudgetConfig::series_x_configurable()};
+    PhysicalMemoryManager phys{budget};
+    GuestVaConfig cfg;
+    cfg.aperture_size = binary_mib(16);
+    cfg.mode = AddressingMode::DirectIdentity;
+    cfg.partition_count = 4;
+
+    auto va = *GuestVaManager::create(cfg, budget, phys);
+
+    PhysicalBackingDesc rx_desc;
+    rx_desc.size = ByteSize::kib(4);
+    rx_desc.max_access = PageAccess::ExecuteReadWrite;
+    rx_desc.enforce_wx = true;
+    auto rx_backing = *phys.allocate(rx_desc);
+
+    PhysicalBackingDesc rw_desc;
+    rw_desc.size = ByteSize::kib(4);
+    rw_desc.max_access = PageAccess::ReadWrite;
+    auto rw_backing = *phys.allocate(rw_desc);
+
+    auto h = *va->reserve(VaReserveParams{binary_kib(64), GuestVirtAddr{0}, 0});
+    ASSERT_TRUE(va->map_physical(h, ByteSize::kib(4), ByteSize::kib(4), rx_backing, ByteSize{0}, PageAccess::ExecuteRead).has_value());
+    ASSERT_TRUE(va->map_physical(h, ByteSize::kib(8), ByteSize::kib(4), rw_backing, ByteSize{0}, PageAccess::ReadWrite).has_value());
+
+    const GuestVirtAddr base = va->query_allocation(h)->guest_base;
+    EXPECT_TRUE(va->translate(GuestVirtAddr{base.value() + 4096ULL}, ByteSize::kib(4), PageAccess::ExecuteRead).has_value());
+    auto rw_tx = va->translate(GuestVirtAddr{base.value() + 8192ULL}, ByteSize::kib(4), PageAccess::ReadWrite);
+    ASSERT_TRUE(rw_tx.has_value());
+    rw_tx->as_byte_ptr()[0] = std::byte{0xC3};
+    EXPECT_EQ(rw_tx->as_byte_ptr()[0], std::byte{0xC3});
+
+    ASSERT_TRUE(va->release(h).has_value());
+    ASSERT_TRUE(phys.release(rx_backing).has_value());
+    ASSERT_TRUE(phys.release(rw_backing).has_value());
+}
+
+TEST(GuestVaSection10Test, DoubleFaultRollbackTransitionsToFailClosedPoisoned) {
+    MemoryBudgetTracker budget{MemoryBudgetConfig::series_x_configurable()};
+    auto fault_os = std::make_shared<FaultInjectingOsMemoryProvider>(
+        std::make_shared<Win32OsMemoryProvider>());
+    PhysicalMemoryManager phys{budget, fault_os};
+
+    GuestVaConfig cfg;
+    cfg.aperture_size = binary_mib(16);
+    cfg.mode = AddressingMode::DirectIdentity;
+    cfg.partition_count = 4;
+    auto va = *GuestVaManager::create(cfg, budget, phys, fault_os);
+
+    PhysicalBackingDesc bdesc;
+    bdesc.size = binary_kib(192);
+    bdesc.max_access = PageAccess::ReadWrite;
+    auto backing = *phys.allocate(bdesc);
+
+    auto h = *va->reserve(VaReserveParams{binary_kib(192), GuestVirtAddr{0}, 0});
+    ASSERT_TRUE(va->map_physical(h, ByteSize{0}, binary_kib(192), backing, ByteSize{0}, PageAccess::ReadWrite).has_value());
+
+    // Double-fault on MapSectionView: 1st fails survivor remap, 2nd fails rollback remap -> Poisoned!
+    fault_os->clear_faults();
+    fault_os->fail_on_nth_call(
+        OsMemoryOp::MapSectionView,
+        1,
+        Error::make(ErrorCategory::OutOfMemory, "primary remap fault"));
+    fault_os->fail_on_nth_call(
+        OsMemoryOp::MapSectionView,
+        2,
+        Error::make(ErrorCategory::OutOfMemory, "rollback remap fault"));
+
+    auto double_fault = va->unmap_range(h, binary_kib(64), binary_kib(64));
+    ASSERT_FALSE(double_fault.has_value());
+    fault_os->clear_faults();
+
+    const GuestVirtAddr base = va->query_allocation(h)->guest_base;
+    auto seg = va->lookup(base);
+    ASSERT_TRUE(seg.has_value());
+    EXPECT_EQ(seg->state, VaSegmentState::Poisoned);
+
+    // Fail-closed: all future operations on poisoned handle/range must fail with InvalidState
+    EXPECT_EQ(va->translate(base, binary_kib(64), PageAccess::ReadOnly).error().category, ErrorCategory::InvalidState);
+    EXPECT_EQ(va->protect_range(h, ByteSize{0}, binary_kib(64), PageAccess::ReadOnly).error().category, ErrorCategory::InvalidState);
+    EXPECT_EQ(va->unmap_range(h, ByteSize{0}, binary_kib(64)).error().category, ErrorCategory::InvalidState);
+    EXPECT_EQ(va->split_allocation(h, binary_kib(64)).error().category, ErrorCategory::InvalidState);
+
+    ASSERT_TRUE(phys.release(backing).has_value());
+}
+
 }  // namespace

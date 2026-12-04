@@ -1,0 +1,75 @@
+# Freestanding synthetic guest payloads (never instrumented with ASan or /RTC1)
+if(MSVC)
+    foreach(cfg_var
+        CMAKE_C_FLAGS_DEBUG
+        CMAKE_C_FLAGS_RELEASE
+        CMAKE_C_FLAGS_RELWITHDEBINFO
+        CMAKE_C_FLAGS_MINSIZEREL
+    )
+        string(REPLACE "/RTC1" "" ${cfg_var} "${${cfg_var}}")
+        string(REPLACE "/RTCs" "" ${cfg_var} "${${cfg_var}}")
+        string(REPLACE "/RTCu" "" ${cfg_var} "${${cfg_var}}")
+        string(REPLACE "/Od" "" ${cfg_var} "${${cfg_var}}")
+        string(REPLACE "/Ob0" "" ${cfg_var} "${${cfg_var}}")
+    endforeach()
+endif()
+
+function(pz_add_freestanding_payload target_name)
+    add_library(${target_name} SHARED ${ARGN})
+    set_target_properties(${target_name} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/payloads"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/payloads"
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/payloads"
+        PREFIX ""
+    )
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE
+            $<$<COMPILE_LANGUAGE:C,CXX>:/W4 /WX /GS- /Zl /Gy /Oi /O2 /Gd>
+        )
+        target_link_options(${target_name} PRIVATE
+            /DLL /NODEFAULTLIB /NOENTRY /INCREMENTAL:NO /DYNAMICBASE /HIGHENTROPYVA /GUARD:NO /MANIFEST:NO
+        )
+    endif()
+endfunction()
+
+pz_add_freestanding_payload(pz_guest_imports
+    pz_guest_imports_stub.c
+    pz_guest_imports.def
+)
+
+pz_add_freestanding_payload(payload_a_minimal
+    payload_a_minimal.c
+)
+pz_add_freestanding_payload(payload_b_args_simd
+    payload_b_args_simd.c
+)
+pz_add_freestanding_payload(payload_c_globals_bss
+    payload_c_globals_bss.c
+)
+pz_add_freestanding_payload(payload_d_reloc
+    payload_d_reloc.c
+)
+target_link_options(payload_d_reloc PRIVATE /BASE:0x180000000)
+
+pz_add_freestanding_payload(payload_e_nested
+    payload_e_nested.c
+)
+pz_add_freestanding_payload(payload_f_imports
+    payload_f_imports.c
+)
+target_link_libraries(payload_f_imports PRIVATE pz_guest_imports)
+
+pz_add_freestanding_payload(payload_g_multithread_tls
+    payload_g_multithread_tls.c
+)
+target_link_libraries(payload_g_multithread_tls PRIVATE pz_guest_imports)
+
+pz_add_freestanding_payload(payload_h_unwind_seh
+    payload_h_unwind_seh.c
+)
+
+pz_add_freestanding_payload(payload_bad_abi
+    payload_bad_abi.asm
+)
+set_target_properties(payload_bad_abi PROPERTIES LINKER_LANGUAGE C)
+target_link_options(payload_bad_abi PRIVATE /EXPORT:pz_bad_abi_clobber)

@@ -34,6 +34,7 @@ enum class VaSegmentState : std::uint8_t {
     Free = 0,
     ReservedUnmapped = 1,
     Mapped = 2,
+    Poisoned = 3,
 };
 
 struct VaSegmentInfo {
@@ -58,6 +59,31 @@ struct VaReserveParams {
     core::ByteSize size{0};
     core::GuestVirtAddr fixed_guest_address{0};
     std::uint64_t alignment{0};
+};
+
+class GuestVaManager;
+
+class VaPinGuard {
+public:
+    VaPinGuard() noexcept = default;
+    ~VaPinGuard() noexcept;
+
+    VaPinGuard(VaPinGuard&& other) noexcept;
+    VaPinGuard& operator=(VaPinGuard&& other) noexcept;
+
+    VaPinGuard(const VaPinGuard&) = delete;
+    VaPinGuard& operator=(const VaPinGuard&) = delete;
+
+    [[nodiscard]] bool valid() const noexcept { return mgr_ != nullptr && handle_.is_valid(); }
+    [[nodiscard]] VaHandle handle() const noexcept { return handle_; }
+    void release() noexcept;
+
+private:
+    friend class GuestVaManager;
+    VaPinGuard(GuestVaManager* mgr, VaHandle handle) noexcept : mgr_(mgr), handle_(handle) {}
+
+    GuestVaManager* mgr_{nullptr};
+    VaHandle handle_{};
 };
 
 class GuestVaManager {
@@ -121,9 +147,15 @@ public:
         core::ByteSize size,
         platform::vm::PageAccess required_access) const noexcept;
 
+    [[nodiscard]] core::Result<VaPinGuard> pin_allocation(VaHandle handle) noexcept;
+    [[nodiscard]] core::Result<std::uint32_t> pin_count(VaHandle handle) const noexcept;
+
     [[nodiscard]] LockContentionSnapshot contention_stats() const noexcept;
 
 private:
+    friend class VaPinGuard;
+
+    void unpin_allocation(VaHandle handle) noexcept;
     struct VaSegment {
         std::uint64_t guest_base{0};
         std::uint64_t size{0};
@@ -149,7 +181,9 @@ private:
         std::uint64_t guest_base{0};
         std::uint64_t size{0};
         std::uint32_t end_partition{0};
+        std::uint32_t pin_count{0};
         bool alive{false};
+        bool poisoned{false};
     };
 
 #if defined(_MSC_VER)
@@ -225,7 +259,14 @@ private:
         std::uint64_t& out_orig_base,
         std::uint64_t& out_orig_size) noexcept;
 
-    void coalesce_free_placeholders_around(Partition& part, std::size_t idx) noexcept;
+    [[nodiscard]] core::Status coalesce_free_placeholders_around(
+        Partition& part,
+        std::size_t idx) noexcept;
+
+    void poison_allocation_unlocked(
+        std::uint32_t p_home,
+        std::uint32_t slot,
+        VaHandle handle) noexcept;
 
     struct UnmapSlice {
         std::uint32_t partition{0};
@@ -235,6 +276,8 @@ private:
 
     [[nodiscard]] core::Status unmap_slices_transactional_unlocked(
         const std::vector<UnmapSlice>& slices,
+        std::uint32_t p_home,
+        std::uint32_t slot,
         VaHandle owner_handle) noexcept;
 
     static void replace_segments_in_range(

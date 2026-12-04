@@ -1,7 +1,7 @@
 # Project Zero — Phased Development Roadmap & Risk Prevention Matrix
 
-> **Current Phase:** **Milestone 2 — Memory Core** *(Foundation Zero `v0.1.0-foundation-zero` locked and verified)*
-> **Status Notice:** Project Zero is at Milestone 2 (*Memory Core*) and does **not** yet load or execute Xbox software. Each milestone below has explicit entry/exit criteria and prevents specific historical runtime failure modes by construction.
+> **Current Phase:** **Milestone 3 — Native Execution & ABI Foundation** *(Baselines `v0.1.0-foundation-zero` and `v0.2.0-memory-core` locked and verified)*
+> **Status Notice:** Project Zero is at Milestone 3 (*Native Execution & ABI Foundation*). It executes original freestanding synthetic AMD64 PE32+ payloads under strict W^X, `DirectIdentity`, and disposable child-process test harnesses. **Native execution is NOT a security sandbox, `ADR-012` CPU/GPU coherency remains OPEN, and Project Zero does NOT yet execute retail/commercial Xbox software.**
 
 ---
 
@@ -14,20 +14,21 @@
   - Host virtual memory primitives (`pz_platform_vm`): `VirtualReservation` (`VirtualAlloc2`/`VirtualAlloc`, `VirtualFree`, `VirtualProtect`, `VirtualQuery`) enforcing `64 KiB` vs. `4 KiB` invariants.
   - Offline-capable CMake/Ninja build, GoogleTest unit/stress suite (21/21 passing), and hardware-measured microbenchmarks.
 
-### Milestone 2: Guest VA & Physical Aperture Manager *(Current)*
+### Milestone 2: Guest VA & Physical Aperture Manager *(Completed — Tag `v0.2.0-memory-core`)*
 - **Scope:**
   - `GuestVaManager`: immutable `DirectIdentity` vs. `ApertureRebased` addressing (`ADR-008`), cache-line-aligned partitioned sorted flat-range VMA (`ADR-009`), placeholder splitting/coalescing (`MEM_RESERVE_PLACEHOLDER`), physical aliasing (`MapViewOfFile3`), partial unmapping with transactional rollback (`FaultInjectingOsMemoryProvider`).
   - `MemoryBudgetTracker` (`ADR-011`): 8-category accounting, `GiB` vs. `GB` distinction, configurable title-accessible budgets (console OS partition `[UNKNOWN]`), zero double-charging of aliases.
   - `PersistentBackingArena`: segregated size classes, lazy chunk commit, bounded thread-local caches, fragmentation metrics, and `ContentionMutex` instrumentation.
   - `RetirementManager`: multi-domain (`Cpu`, `GraphicsQueue`, `ComputeQueue`, `CopyQueue`) out-of-order retirement invoking `reclaim_fn` strictly outside locks (`ADR-010`).
-  - `CoherencyTracker` + `probe_host_write_tracking_capabilities()` (`ADR-012`): 9-dimension CPU-side coherency model and empirical write-detection evaluation (`MEM_WRITE_WATCH` vs. scoped ASan-safe `VEH` vs. Word/AVX2 dirty scan).
-- **Exit Criteria:** Zero-warning Debug/Release/RelWithDebInfo/ASan builds, deterministic `pz_tests` + `pz_memory_tests` pass (`--repeat until-fail:5`), 1–32T comparative benchmarks (`>= 10,000` samples for P99.9), and independent verification sign-off.
+  - `CoherencyTracker` + `probe_host_write_tracking_capabilities()` (`ADR-012`, gate **OPEN**): 9-dimension CPU-side coherency model and empirical write-detection evaluation (`MEM_WRITE_WATCH` vs. scoped ASan-safe `VEH` vs. Word/AVX2 dirty scan).
+  - Verified 38/38 CTest + 190/190 stress-repeat PASS across Debug/Release/RelWithDebInfo/ASan and 1–32T hardware benchmarks.
 
-### Milestone 3: PE/Module Loader & Native x86-64 Execution / ABI
+### Milestone 3: PE/Module Loader & Native x86-64 Execution / ABI *(Current)*
 - **Scope:**
-  - Subsystem 1: Guest PE/COFF image parser, section mapping into Guest VA, import/thunk resolution, relocation, TEB/TLS isolation, Win64 ABI compliance, and SEH unwind table registration (`RtlAddFunctionTable`).
-  - Controlled synthetic x86-64 test binaries validating calling conventions, exception unwinding, and thread lifecycle without requiring retail console software.
-- **Exit Criteria:** Deterministic execution of synthetic multi-threaded x86-64 guest test payloads with verified ABI, TLS, and SEH unwind behavior.
+  - Surgical Section 10 `pz_memory` hardening: fail-closed `VaSegmentState::Poisoned`, `VaPinGuard` pinning, `PhysicalBackingDesc::enforce_wx` cross-alias W^X enforcement, and `4 KiB` placeholder view granularity.
+  - Subsystem 1 (`pz_exec`): standalone bounds-checked PE32+ AMD64 parser (`PeParser`) with 10,000-seed non-executing mutation fuzzer; deny-by-default `HostImportRegistry`; `DirectIdentity`-only W^X `ModuleLoader` (`FlushInstructionCache`, zero `RWX`, zero simultaneous `RW + RX` aliases, `ModuleExecutionLease` + `VaPinGuard`); `.pdata`/`UNWIND_INFO` validation & `RtlAddFunctionTable` lifecycle (`UnwindRegistry`); `FlsAlloc`-backed reentrant `ExecutionContext` & isolated `GuestTlsManager` (rejecting PE static TLS with zero TEB tampering); auditable MASM64 Win64 ABI canary verifier (`win64_abi_verify.asm`); POD-only SEH guard (`seh_guard.cpp`); and process mitigation probing (`security_policy`).
+  - Original freestanding synthetic payload DLLs (A–I + negative `payload_bad_abi`) tested differentially against `pz_payload_reference` inside disposable child processes (`CreateProcessW`, `SEM_NOGPFAULTERRORBOX`, 5s timeout).
+- **Exit Criteria:** Zero-warning Debug/Release/RelWithDebInfo/ASan builds across all targets (`pz_tests`, `pz_memory_tests`, `pz_exec_tests`, `pz_benchmarks`, `pz_memory_benchmarks`, `pz_exec_benchmarks`), 10,000-seed fuzzer pass, disposable child-process differential/ABI/SEH/lease stress pass, authentic M3 execution benchmarks + M2 before/after zero-regression benchmark check, and independent 13-gate verification sign-off.
 
 ### Milestone 4: Kernel Synchronization, Threading, & Storage I/O
 - **Scope:**
@@ -64,7 +65,7 @@ Every major failure mode observed in historical console-to-PC compatibility runt
 | **7** | **Descriptor Heap Exhaustion & Bindless Publication Races** | Overwriting shader-visible descriptors in place or stalling on descriptor heap resets. | Subsystems 5, 8 | **M5** | Separated CPU staging heaps and epoch-versioned shader-visible ring/table publication; slots recycled only after fence completion. |
 | **8** | **Redundant / Missing Resource Barriers & Subresource State Drift** | Emitting unbatched per-draw barriers or missing UAV/aliasing transitions causing GPU TDRs. | Subsystems 7, 10 | **M5** | Optional linear arena Command IR with barrier coalescing + hazard validation pass + D3D12 Debug Layer/GBV CI gate. |
 | **9** | **Command Queue Submission Overhead & Micro-Batch Starvation** | Submitting tiny `ExecuteCommandLists` batches or synchronous CPU-GPU stalls on hot paths. | Subsystem 9 | **M5** | Dedicated queue batching layer collecting parallel worker command lists into coalesced submissions; no hot-path `WaitForGpuIdle`. |
-| **10** | **ABI, Calling Convention, TEB/GS-Segment, & SEH Unwind Divergence** | Subtle Win64 ABI, TLS, or unwind-table mismatches causing silent stack corruption or crashes. | Subsystem 1 | **M3** | Explicit PE/COFF loader, isolated guest TLS/TEB shims, `RtlAddFunctionTable` registration, and synthetic x86-64 ABI compliance tests. |
+| **10** | **ABI, Calling Convention, TEB/GS-Segment, & SEH Unwind Divergence** | Subtle Win64 ABI, TLS, or unwind-table mismatches causing silent stack corruption or crashes. | Subsystem 1 | **M3** | Explicit PE/COFF loader, isolated FLS-backed `GuestTlsManager` (zero TEB tampering; PE static TLS rejected per `ADR-016`), `RtlAddFunctionTable` registration, MASM64 Win64 ABI canary verifier, and synthetic x86-64 ABI compliance tests. |
 | **11** | **Kernel Synchronization & Wait Semantics Drift** | Incorrect event/semaphore/mutex wake semantics or timer drift causing deadlocks or spin burn. | Subsystems 6, 10, 11 | **M1** (`MonotonicClock`) & **M4** | Overflow-free QPC `MonotonicClock`, faithful Win32 sync translation preserving `GetLastError()`, and repeated multi-threaded stress tests. |
 | **12** | **Frame-Pacing Jitter & Presentation Queue Desynchronization** | Unbounded CPU-ahead-of-GPU queueing or non-deterministic present timing causing p99 stutter. | Subsystems 9, 11 | **M5** | Bounded frame-latency waitable swap-chain depth, isolated background shader/PSO threads, and QPC frame-time telemetry. |
 | **13** | **VRAM Oversubscription & PCIe/ReBAR Residency Thrashing** | Treating discrete PC VRAM + DDR5 RAM like unified GDDR6, causing silent WDDM PCIe paging. | Subsystems 3, 4 | **M2** & **M5** | Explicit memory domains, live `DXGI_QUERY_VIDEO_MEMORY_INFO` budget tracking, ReBAR capability gating, and LRU demotion of cold resources. |

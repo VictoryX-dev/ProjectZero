@@ -1,7 +1,7 @@
 # Project Zero — Architectural Overview
 
-> **Milestone Status:** **Milestone 2 — Memory Core (building on Foundation Zero `v0.1.0-foundation-zero`)**
-> **Execution Capability Notice:** Project Zero is currently at **Milestone 2 (Memory Core)**. It provides Foundation Zero host platform/CPU/VM primitives (`pz_core`, `pz_platform_vm`) plus Milestone 2 Guest VA management, physical backing/aliasing, persistent arena allocation, multi-domain epoch retirement, and CPU-side coherency tracking (`pz_memory`). **Project Zero does NOT yet load, translate, or execute Xbox software, titles, shaders, or OS binaries.**
+> **Milestone Status:** **Milestone 3 — Native Execution & ABI Foundation (building on `v0.1.0-foundation-zero` and `v0.2.0-memory-core`)**
+> **Execution Capability Notice:** Project Zero is currently at **Milestone 3 (Native Execution & ABI Foundation)**. It loads and natively executes **original, freestanding synthetic AMD64 PE32+ test payloads** under strict W^X, `DirectIdentity` addressing, deny-by-default imports, `RtlAddFunctionTable` unwind registration, and disposable child-process test harnesses (`pz_exec`). **Native in-process execution is NOT a security sandbox, and Project Zero does NOT yet load, translate, or execute retail/commercial Xbox software, titles, shaders, or OS binaries.**
 
 ---
 

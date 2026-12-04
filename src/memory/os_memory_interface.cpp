@@ -381,9 +381,11 @@ core::Result<void*> Win32OsMemoryProvider::create_section(
 
     const bool wants_exec = (max_access == platform::vm::PageAccess::ExecuteRead) ||
                             (max_access == platform::vm::PageAccess::ExecuteReadWrite);
-    const ULONG desired_access = wants_exec
-                                     ? (FILE_MAP_READ | FILE_MAP_WRITE | FILE_MAP_EXECUTE)
-                                     : (FILE_MAP_READ | FILE_MAP_WRITE);
+    // CreateFileMapping2 requires SECTION_MAP_EXECUTE (0x08), not only FILE_MAP_EXECUTE (0x20),
+    // so subsequent MapViewOfFile3(..., PAGE_EXECUTE_READ) views succeed.
+    const ULONG desired_access =
+        wants_exec ? (SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE | FILE_MAP_EXECUTE)
+                   : (SECTION_MAP_READ | SECTION_MAP_WRITE);
     const ULONG section_protect = wants_exec ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
 
     HANDLE handle = procs.create_file_mapping2(

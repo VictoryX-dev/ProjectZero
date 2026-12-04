@@ -31,6 +31,7 @@ struct PhysicalBackingDesc {
     platform::vm::PageAccess max_access{platform::vm::PageAccess::ReadWrite};
     BackingDomain domain{BackingDomain::HostRamSection};
     bool charge_title_budget{true};
+    bool enforce_wx{false};
 };
 
 struct PhysicalBackingInfo {
@@ -77,6 +78,14 @@ private:
     struct ActiveView {
         std::uint64_t token{0};
         core::ByteSize size{0};
+        std::uint64_t writable_bytes{0};
+        std::uint64_t executable_bytes{0};
+    };
+
+    struct SurvivorSpec {
+        core::ByteSize size{0};
+        std::uint64_t writable_bytes{0};
+        std::uint64_t executable_bytes{0};
     };
 
     struct BackingEntry {
@@ -85,8 +94,11 @@ private:
         platform::vm::PageAccess max_access{platform::vm::PageAccess::NoAccess};
         BackingDomain domain{BackingDomain::HostRamSection};
         bool charge_title_budget{true};
+        bool enforce_wx{false};
         void* section_handle{nullptr};
         bool owner_released{false};
+        std::uint32_t writable_view_count{0};
+        std::uint32_t executable_view_count{0};
         std::vector<ActiveView> active_views{};
     };
 
@@ -124,14 +136,24 @@ private:
 
     [[nodiscard]] core::Result<void*> get_section_handle(PhysicalAllocationId id) const noexcept;
 
-    [[nodiscard]] core::Status validate_protect_access(
+    [[nodiscard]] core::Status apply_protect_transition(
         PhysicalAllocationId id,
-        platform::vm::PageAccess new_access) const noexcept;
+        std::uint64_t view_token,
+        std::uint64_t subrange_bytes,
+        platform::vm::PageAccess prev_access,
+        platform::vm::PageAccess new_access) noexcept;
+
+    void revert_protect_transition(
+        PhysicalAllocationId id,
+        std::uint64_t view_token,
+        std::uint64_t subrange_bytes,
+        platform::vm::PageAccess applied_access,
+        platform::vm::PageAccess prev_access) noexcept;
 
     [[nodiscard]] std::vector<std::uint64_t> replace_mapping_with_survivors(
         PhysicalAllocationId id,
         std::uint64_t old_token,
-        std::span<const core::ByteSize> survivor_sizes) noexcept;
+        std::span<const SurvivorSpec> survivors) noexcept;
 
     void destroy_entry_unlocked(const BackingEntry& entry) noexcept;
 

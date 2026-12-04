@@ -1,6 +1,6 @@
 # Project Zero — Concurrency & Synchronization Architecture
 
-> **Authority:** Formalizes `ADR-004` and `ADR-010` from [foundation-zero-spec.md](foundation-zero-spec.md) and [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md).
+> **Authority:** Formalizes `ADR-004`, `ADR-010`, and `ADR-017` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), and [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md).
 > **Goal:** Achieve predictable, deadlock-free multi-core scaling across modern x86-64 CPUs (1–32+ hardware threads) with deterministic frame pacing and zero data races.
 
 ---
@@ -17,18 +17,20 @@
 
 ---
 
-## 2. Strict 6-Level Global Lock Hierarchy (`ADR-010`)
+## 2. Strict Global Lock Hierarchy (`ADR-010`, Extended in `ADR-017`)
 
-To make deadlock structurally impossible across the Memory Core and all subsequent subsystems, locks **must** be acquired strictly in outer-to-inner ascending level order (and ascending shard/partition index within any level):
+To make deadlock structurally impossible across the Memory Core, Native Execution, and all subsequent subsystems, locks **must** be acquired strictly in outer-to-inner ascending level order (and ascending shard/partition index within any level):
 
 | Level | Owner | Lock Type | Ordering & Scope Rules |
 | :---: | :--- | :--- | :--- |
 | **Level 1 (Outer)** | `CoherencyTracker` | Shard `ContentionMutex` | Ascending shard index. **Never** held across OS virtual memory syscalls. |
+| **Level 1.5** | `ModuleLoader` | `ContentionMutex` | Above Levels 2–3 (`GuestVaManager` / `PhysicalMemoryManager`) and Level 5.5 (`UnwindRegistry`). Never held across guest code execution; `acquire_execution_lease()` increments `active_execution_count` and acquires a `VaPinGuard` before releasing the lock. |
 | **Level 2** | `GuestVaManager` | Partition `ContentionSharedMutex` | Strictly ascending `partition_index` when an operation spans multiple partitions. |
 | **Level 3** | `PhysicalMemoryManager` | Shard `ContentionMutex` | Ascending shard index. |
 | **Level 4** | `PersistentBackingArena` | Central Shard `ContentionMutex` | Ascending shard index. Thread-local cache (`TLC`) fast path requires **zero locks**. |
 | **Level 5** | `RetirementManager` | `ContentionMutex` | **Mandatory Invariant:** Ready reclamation callbacks (`reclaim_fn`) are moved into a local stack vector and invoked **after releasing** `RetirementManager`'s lock so callbacks freeing VA/physical/arena resources (Levels 2–4) can **never** cause lock-order inversion! |
-| **Level 6 (Leaf)** | `MemoryBudgetTracker`, `OsMemoryCallCounts`, `DiagnosticsSystem` | Atomic counters / relaxed fast path | Acquires **zero locks**. |
+| **Level 5.5 (Leaf)** | `UnwindRegistry` | `ContentionMutex` | Leaf lock around registered `RtlAddFunctionTable` handles; **never** calls back into `ModuleLoader` or `GuestVaManager`. |
+| **Level 6 (Leaf)** | `MemoryBudgetTracker`, `OsMemoryCallCounts`, `DiagnosticsSystem`, `GuestTlsManager` | Atomic counters / leaf slot lock | Acquires zero lower locks (`GuestTlsManager` holds only its internal slot-table leaf mutex and never calls into Levels 1–5). |
 
 ---
 

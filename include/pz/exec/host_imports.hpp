@@ -1,0 +1,86 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
+#include <string_view>
+#include <type_traits>
+
+#include "pz/core/error.hpp"
+#include "pz/core/types.hpp"
+#include "pz/memory/os_memory_interface.hpp"
+
+namespace pz::exec {
+
+namespace detail {
+
+struct AsciiICaseLess {
+    using is_transparent = void;
+
+    static constexpr char to_lower(char ch) noexcept {
+        return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+    }
+
+    [[nodiscard]] constexpr bool operator()(std::string_view a, std::string_view b) const noexcept {
+        const std::size_t n = (a.size() < b.size()) ? a.size() : b.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            const char ca = to_lower(a[i]);
+            const char cb = to_lower(b[i]);
+            if (ca != cb) {
+                return ca < cb;
+            }
+        }
+        return a.size() < b.size();
+    }
+};
+
+}  // namespace detail
+
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+
+class HostImportRegistry {
+public:
+    HostImportRegistry() = default;
+
+    [[nodiscard]] core::Status register_symbol(
+        std::string_view module_name,
+        std::string_view symbol_name,
+        core::HostVirtAddr function_address);
+
+    template <typename FnPtr>
+        requires std::is_pointer_v<FnPtr>
+    [[nodiscard]] core::Status register_typed(
+        std::string_view module_name,
+        std::string_view symbol_name,
+        FnPtr fn) {
+        return register_symbol(
+            module_name,
+            symbol_name,
+            core::HostVirtAddr{reinterpret_cast<std::uintptr_t>(fn)});
+    }
+
+    [[nodiscard]] core::Result<core::HostVirtAddr> resolve(
+        std::string_view module_name,
+        std::string_view symbol_name) const noexcept;
+
+    [[nodiscard]] std::size_t registered_count() const noexcept;
+
+private:
+    using SymbolMap = std::map<std::string, core::HostVirtAddr, std::less<>>;
+    using ModuleMap = std::map<std::string, SymbolMap, detail::AsciiICaseLess>;
+
+    mutable memory::ContentionSharedMutex mutex_{};
+    ModuleMap modules_{};
+    std::size_t total_count_{0};
+};
+
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
+}  // namespace pz::exec
