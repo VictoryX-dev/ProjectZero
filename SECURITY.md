@@ -14,7 +14,7 @@ Under `ADR-013` and `ADR-014`, Project Zero's `pz_exec` executes guest x86-64 co
 - Zero persistent or transient `RWX` (`PAGE_EXECUTE_READWRITE`) allocations (`ADR-014`)
 - Cross-alias `W^X` enforcement via `PhysicalBackingDesc::enforce_wx` (`ADR-017`)
 - PE32+ header and bounds validation hardened against mutated inputs
-- Isolated FLS-backed `ExecutionContext` without TEB tampering (`ADR-016`)
+- Isolated FLS-backed `ExecutionContext` without TEB tampering (`ADR-016`) and PE32+ Static TLS Donor Bank (`StaticTlsSlotBank`, `pz_tls_donor_0..7.dll`) with zero TEB tampering and zero code patching
 - `RtlAddFunctionTable` SEH unwind registration (`ADR-017`)
 - Disposable child-process execution for native execution and fault tests (`CreateProcessW`)
 - Honest reporting of host process mitigations (`ACG`, `CFG`, `CET`, `MicrosoftSignedOnly`, `VBS`) via `query_process_mitigations()`
@@ -36,7 +36,8 @@ In-scope security issues include:
 
 | Version / Branch | Status | Notes |
 | :--- | :--- | :--- |
-| `v0.6.0-graphics-execution` / `master` | Supported | Active development (`HEAD`) |
+| `v0.7.0-scale-compatibility` / `master` | Supported | Active development (`HEAD`) |
+| `v0.6.0-graphics-execution` | Unsupported | Superseded by `v0.7.0-scale-compatibility` |
 | `v0.5.0-graphics-foundation` | Unsupported | Superseded by `v0.6.0-graphics-execution` |
 | `v0.4.0-kernel-compatibility` | Unsupported | Superseded by `v0.5.0-graphics-foundation` |
 | `v0.3.0-native-execution` | Unsupported | Superseded by `v0.4.0-kernel-compatibility` |
@@ -58,8 +59,8 @@ Please **do not** disclose security vulnerabilities, parser exploits, or memory-
 
 To help maintainers reproduce and triage your report quickly, please include:
 
-1. **Affected Target & Commit:** Subsystem (`pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, `pz_kernel`, `pz_graphics`), file paths, and commit hash / tag (e.g., `v0.6.0-graphics-execution`).
-2. **Environment Details:** Windows build, MSVC 2022 version, Windows SDK `dxc.exe` version, CMake preset (`msvc-debug`, `msvc-release`, `msvc-asan`), and D3D12 hardware GPU adapter/driver (if reporting a `pz_graphics` issue; `pz_graphics_tests`, `pz_m6_tests`, and `pz_synthetic_scene_app` require `dxc.exe` and a physical D3D12 GPU).
+1. **Affected Target & Commit:** Subsystem (`pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, `pz_kernel`, `pz_graphics`, `pz_services`), file paths, and commit hash / tag (e.g., `v0.7.0-scale-compatibility`).
+2. **Environment Details:** Windows build, MSVC 2022 version, Windows SDK `dxc.exe` version, CMake preset (`msvc-debug`, `msvc-release`, `msvc-asan`), and D3D12 hardware GPU adapter/driver (if reporting a `pz_graphics` issue; `pz_graphics_tests`, `pz_m6_tests`, `pz_m7_tests`, `pz_synthetic_scene_app`, and `pz_m7_heavy_workload_app` require `dxc.exe` and a physical D3D12 GPU).
 3. **Minimal Reproducer:** A minimal synthetic test case (for example, malformed PE32+ input bytes or unit test snippet) — **never** include retail binaries or proprietary files.
 4. **Observed Output:** Sanitizer report (`msvc-asan`), crash dump summary, or CTest failure output.
 

@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Use this form for reproducible **runtime, build, or test suite bugs** in Project Zero (`v0.6.0-graphics-execution`, Windows x86-64).
+        Use this form for reproducible **runtime, build, or test suite bugs** in Project Zero (`v0.7.0-scale-compatibility`, Windows x86-64).
         **Do NOT use this form for retail game or commercial application compatibility reports** — Project Zero has no retail application compatibility yet.
         For security vulnerabilities, see `SECURITY.md` instead of opening a public issue.
 
@@ -20,7 +20,8 @@ body:
         - Memory
         - Native Execution / ABI
         - Kernel / Async I/O
-        - Graphics / D3D12 (Foundation, Execution, Streaming & Presentation)
+        - Graphics / D3D12 (Foundation, Execution, Streaming, Presentation & Scale)
+        - Host Services (pz_services: InputService XInput / AudioService WASAPI)
         - Build / CI
         - Documentation
     validations:
@@ -37,7 +38,7 @@ body:
         - **GPU & Driver (if Graphics / D3D12):** (e.g., AMD Radeon RX 9070 XT)
         - **Compiler / Toolchain:** (e.g., MSVC 2022 17.x, Ninja, CMake 3.28+, dxc.exe)
         - **CMake Preset:** (e.g., msvc-debug / msvc-release / msvc-asan)
-        - **Commit / Tag:** (e.g., v0.6.0-graphics-execution)
+        - **Commit / Tag:** (e.g., v0.7.0-scale-compatibility)
     validations:
       required: true
 

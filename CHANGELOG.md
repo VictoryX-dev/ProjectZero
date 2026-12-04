@@ -13,6 +13,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.7.0-scale-compatibility] — Scale Hardening, Static TLS Donor Bank, Host Services & Compatibility
+
+### Added
+- **PE32+ Static TLS Donor Bank (`StaticTlsSlotBank`, `pz_tls_donor_0..7.dll`):**
+  - Pre-allocated native static TLS donor DLL bank supporting an **8-module / 64 KiB-per-module** envelope with zero TEB tampering and zero code patching.
+- **Console-Scale VRAM Budget Profiles & Fence-Safe Multi-Heap Residency (`GpuResidencyManager`):**
+  - Added Xbox Series S (`7.6 GB`) and Series X (`13.5 GB`) budget profiles, fence-safe `GpuResidencyManager` eviction/residency tracking, and multi-heap placed slab growth.
+- **High-Scale Parallel Command Recording:**
+  - Added `lower_stream_parallel` paired with RAII `ParallelPool` and `submit_batch_and_recycle` for scalable multi-threaded command list lowering and submission.
+- **Async PSO Compilation Storm Protection:**
+  - Added `compile_compute_async` with deterministic fallback substitution to prevent main-thread hitches during cold PSO compilation storms.
+- **Host Services (`pz_services`):**
+  - Added clean-room `InputService` (XInput controller state) and `AudioService` (WASAPI audio playback/mixing).
+- **Compatibility Matrix & Scale Workloads:**
+  - Added a 31-entry programmatic compatibility matrix (`docs/architecture/compatibility-gaps.md`), standalone scale workload app `pz_m7_heavy_workload_app`, and synthetic guest payloads `payload_m7_static_tls` and `payload_m7_heavy_workload`.
+- **Architecture Decisions:** Accepted `ADR-032` through `ADR-036` in `docs/architecture/decisions.md`.
+
+### Benchmarks & Endurance (`pz_m7_benchmarks.exe`, `msvc-release`, AMD Ryzen 9 9950X3D + AMD Radeon RX 9070 XT)
+- **4-Thread Parallel Command Recording:** **`2.79x` faster** (`3.22x` verifier repro) via `lower_stream_parallel` + RAII `ParallelPool`.
+- **64-PSO Cold Storm Main-Thread P99 Latency:** **`15.22x` P99 latency reduction** on the main thread via `compile_compute_async` + fallback substitution.
+- **Heavy Scale Stress Target:** Validated at **`4,096` placed resources / `8,192` descriptors / `4,096` draw calls**.
+- **15.50-Minute Endurance Run:** **`4,684,901` frames** executed with **`37,786` `Evict` / `37,775` `MakeResident`** operations, stable **`218.77 MiB`** DXGI VRAM residency, **`0` device losses**, and **`0` D3D12 validation errors** (the `7.6 GB` Series S and `13.5 GB` Series X budget profiles were configured for validation, though not fully saturated by the endurance run).
+
+### Verified
+- **Hardware Reference Run (`AMD Ryzen 9 9950X3D` + `AMD Radeon RX 9070 XT`, Windows 11):** **95 distinct CTest cases** (`73` CPU-only + `22` GPU-dependent: `10` `pz_graphics_tests` + `9` `pz_m6_tests` + `3` M7 GPU tests) passing across **1,900 / 1,900** repeated runs spanning 4 MSVC configurations (`0` compiler warnings, `0` ASan errors, and `0` D3D12 validation errors).
+- **Correctness Hardening:** **5 substantive correctness defects** independently identified and resolved during Milestone 7 verification.
+
+---
+
 ## [0.6.0-graphics-execution] — Graphics Command Execution, Streaming, Presentation & Telemetry
 
 ### Added
