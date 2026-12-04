@@ -27,3 +27,60 @@ __declspec(dllexport) void pz_host_tls_set(uint32_t slot, uint64_t value) {
 __declspec(dllexport) void pz_host_record_step(uint32_t step) {
     (void)step;
 }
+
+__declspec(dllexport) int32_t pz_k_event_set(uint64_t handle) {
+    (void)handle;
+    return 0;
+}
+
+__declspec(dllexport) int32_t pz_k_event_wait(uint64_t handle, uint32_t timeout_ms) {
+    (void)handle;
+    (void)timeout_ms;
+    return 0;
+}
+
+__declspec(dllexport) int32_t pz_k_mutex_lock(uint64_t handle, uint32_t timeout_ms) {
+    (void)handle;
+    (void)timeout_ms;
+    return 0;
+}
+
+__declspec(dllexport) int32_t pz_k_mutex_unlock(uint64_t handle) {
+    (void)handle;
+    return 0;
+}
+
+__declspec(dllexport) int32_t pz_k_sem_wait(uint64_t handle, uint32_t timeout_ms) {
+    (void)handle;
+    (void)timeout_ms;
+    return 0;
+}
+
+__declspec(dllexport) int32_t pz_k_sem_release(uint64_t handle, uint32_t count) {
+    (void)handle;
+    (void)count;
+    return 0;
+}
+
+__declspec(dllexport) uint64_t pz_k_async_read_and_wait(
+    uint64_t file_handle,
+    uint64_t offset,
+    uint64_t byte_count,
+    void* dest_buf) {
+    (void)file_handle;
+    (void)offset;
+    (void)byte_count;
+    (void)dest_buf;
+    return 0;
+}
+
+__declspec(dllexport) void* pz_k_get_shared_buffer(uint32_t worker_idx) {
+    (void)worker_idx;
+    return (void*)0;
+}
+
+__declspec(dllexport) void pz_k_report_checksum(uint32_t worker_idx, uint64_t fnv1a, uint64_t crc64) {
+    (void)worker_idx;
+    (void)fnv1a;
+    (void)crc64;
+}

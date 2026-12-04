@@ -6,3 +6,12 @@ EXPORTS
     pz_host_tls_get
     pz_host_tls_set
     pz_host_record_step
+    pz_k_event_set
+    pz_k_event_wait
+    pz_k_mutex_lock
+    pz_k_mutex_unlock
+    pz_k_sem_wait
+    pz_k_sem_release
+    pz_k_async_read_and_wait
+    pz_k_get_shared_buffer
+    pz_k_report_checksum

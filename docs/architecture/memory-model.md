@@ -139,7 +139,7 @@ Milestone 2 empirically evaluates four documented Windows x86-64 mechanisms via 
 | **PCIe Resizable BAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`)** | Future D3D12 adapters exposing ReBAR | Eliminates upload staging copies for CPU-write-only buffers; unsuitable for CPU-readback regions due to uncached/WC PCIe read penalty | `[INFERRED]` |
 
 ### Documented Milestone 5 Decision Gate / Blocker (**REMAINS EXPLICITLY OPEN**)
-> **Gate Status:** **OPEN (Unresolved through Milestone 3).** Passing CPU-side `CoherencyTracker` and native x86-64 execution tests does **not** resolve production GPU coherency.
+> **Gate Status:** **OPEN (Unresolved through Milestone 4).** Passing CPU-side `CoherencyTracker`, native x86-64 execution, and `pz_kernel` async I/O tests does **not** resolve production GPU coherency.
 
 Because `MapViewOfFile3` section-backed CPU aliases cannot use `MEM_WRITE_WATCH` (`[VERIFIED]`), **Milestone 5 (D3D12 Engine) must explicitly select a per-resource coherency strategy** for any persistently CPU-writable + GPU-sampled aliased resource:
 1. **Scoped one-shot `VEH` + `PAGE_READONLY` write-trapping** on GPU-cached epochs (re-armed only when promoted to GPU, never per-write),

@@ -1,7 +1,7 @@
 # Project Zero — Subsystem Boundaries & Contracts
 
-> **Authority:** Formalizes `ADR-001` and `ADR-008`–`ADR-017` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), and [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md).
-> **Status:** Milestone 3 (*Native Execution & ABI Foundation*) active. Subsystems 1 (`pz_exec`: `PeParser`, `HostImportRegistry`, `ModuleLoader`, `UnwindRegistry`, `ExecutionContext`, `win64_abi`, `ExecutionEngine`, `security_policy`), 2 (`pz::platform::vm` + `GuestVaManager` with `VaPinGuard` & fail-closed `Poisoned`), 3 (`PhysicalMemoryManager` with `enforce_wx` + `PersistentBackingArena` + `MemoryBudgetTracker`), 4 (`CoherencyTracker` + write-tracking capability probe — `ADR-012` gate remains **OPEN**), 5 (`RetirementManager` + `SyntheticTimelineProvider`), and 11 (`pz::core`) have active implementation; all 11 boundaries remain binding for every subsequent milestone.
+> **Authority:** Formalizes `ADR-001` and `ADR-008`–`ADR-022` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md), and [milestone-4-kernel-spec.md](milestone-4-kernel-spec.md).
+> **Status:** Milestone 4 (*Kernel Compatibility & Asynchronous I/O*) active. Subsystems 1 (`pz_exec`), 2 (`pz::platform::vm` + `GuestVaManager`), 3 (`PhysicalMemoryManager` + `PersistentBackingArena` + `MemoryBudgetTracker`), 4 (`CoherencyTracker` — `ADR-012` gate remains **OPEN**), 5 (`RetirementManager` + `MultiDomainTimelineHost` + `CpuCompletionTimeline`), 6 (`pz_kernel`: `GuestHandleTable`, `WaitService`, `AddressWaitService`, `GuestThreadManager`, `KernelTimer`, `SandboxedFileSystem`, `AsyncIoEngine`, `KernelRuntime`), 10 (CPU timeline domain & multi-object wait/cancel semantics), and 11 (`pz::core`) have active implementation; all 11 boundaries remain binding for every subsequent milestone.
 
 ---
 
@@ -35,6 +35,7 @@ flowchart TD
     S5 --> S11
     S6 --> S2
     S6 --> S4
+    S6 --> S5
     S6 --> S10
     S6 --> S11
     S1 --> S2
@@ -105,11 +106,13 @@ flowchart TD
   - Must **not** rely on non-deterministic reference-counting races or synchronous `WaitForGpuIdle()` stalls to free normal per-frame resources.
   - Must **not** directly mutate graphics pipeline state or guest VA trees.
 
-### Subsystem 6: Windows OS / Kernel Surface Translation
-- **Responsibility:** Translating guest OS/kernel synchronization objects, file/storage I/O, threading, virtual memory syscalls, and system queries onto native Windows primitives with faithful wait, priority, and error semantics.
-- **Inputs:** Guest syscall/API invocations, configuration profiles, host platform capabilities.
-- **Outputs:** Translated kernel handles, wait results, I/O completions routed through Subsystem 2 (VM) and Subsystem 10 (sync).
+### Subsystem 6: Windows OS / Kernel Surface Translation (`pz_kernel` — Implemented in Milestone 4)
+- **Responsibility:** Providing opaque 64-bit sharded handle management (`GuestHandleTable`, `[shard:5 | slot:19 | generation:40]` with permanent slot retirement and ref-drop outside shard locks), kernel waitable synchronization (`KernelEvent`, `KernelMutex` with abandonment, `KernelSemaphore`, atomic two-phase ascending-`object_id` `WaitService`, `AddressWaitService` with `VaPinGuard`), 1:1 managed `GuestThread`s (`GuestThreadManager` holding `ModuleExecutionLease` across guest execution and enforcing non-cooperative `StrandedOnShutdown` without `TerminateThread`), per-handle `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` `KernelTimer`s (zero global `timeBeginPeriod`), contiguous-watermark out-of-order `CpuCompletionTimeline` + `MultiDomainTimelineHost`, read-only `SandboxedFileSystem` (post-open `BY_HANDLE_FILE_INFORMATION` + `GetFinalPathNameByHandleW` containment), 5-state Overlapped + IOCP `AsyncIoEngine` behind replaceable `IAsyncIoBackend` (future `DirectStorage` seam), and deterministic multi-phase `KernelRuntime` lifecycle.
+- **Inputs:** Guest/host kernel API invocations, `GuestVaManager` (`VaPinGuard`), `ModuleLoader` (`ModuleExecutionLease`), `ExecutionEngine`, `RetirementManager`, and `MonotonicClock`.
+- **Outputs:** Opaque `GuestHandle`s, wait results, managed thread lifecycles, async I/O completions, monotonically advancing `Cpu` timeline epochs, and structured `Error` diagnostics.
 - **Forbidden Couplings:**
+  - Must **not** expose raw Win32 `HANDLE`s as `GuestHandle` values or hold any lock across blocking OS waits (`WaitOnAddress`, `GetQueuedCompletionStatusEx`, `thread::join`) or completion callbacks (`ADR-018`).
+  - Must **not** call `TerminateThread`, mutate undocumented TEB `gs:[58h]` static TLS arrays (`ADR-020`), or advance `GraphicsQueue`/`ComputeQueue`/`CopyQueue` domains from `CpuCompletionTimeline` (`ADR-021`).
   - Must **not** directly allocate or mutate GPU resources or descriptor heaps.
   - Must **not** silently swallow Win32 `GetLastError()` failures; every failure must map to `pz::core::Error` with `os_code` preserved.
 

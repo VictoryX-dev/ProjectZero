@@ -1,6 +1,6 @@
 # Project Zero — Concurrency & Synchronization Architecture
 
-> **Authority:** Formalizes `ADR-004`, `ADR-010`, and `ADR-017` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), and [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md).
+> **Authority:** Formalizes `ADR-004`, `ADR-010`, `ADR-017`, `ADR-018`, `ADR-019`, `ADR-020`, `ADR-021`, and `ADR-022` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md), and [milestone-4-kernel-spec.md](milestone-4-kernel-spec.md).
 > **Goal:** Achieve predictable, deadlock-free multi-core scaling across modern x86-64 CPUs (1–32+ hardware threads) with deterministic frame pacing and zero data races.
 
 ---
@@ -17,20 +17,25 @@
 
 ---
 
-## 2. Strict Global Lock Hierarchy (`ADR-010`, Extended in `ADR-017`)
+## 2. Strict Global Lock Hierarchy (`ADR-010`, Extended in `ADR-017` & `ADR-018`)
 
-To make deadlock structurally impossible across the Memory Core, Native Execution, and all subsequent subsystems, locks **must** be acquired strictly in outer-to-inner ascending level order (and ascending shard/partition index within any level):
+No lock may **ever** be held across a blocking OS wait (`WaitOnAddress`, `GetQueuedCompletionStatusEx`, `std::thread::join`) or across user/guest completion callbacks (`ADR-018`). To make deadlock structurally impossible across the Kernel, Native Execution, Memory Core, and all subsequent subsystems, locks **must** be acquired strictly in outer-to-inner ascending level order (and ascending shard/partition/`object_id` order within any level):
 
 | Level | Owner | Lock Type | Ordering & Scope Rules |
 | :---: | :--- | :--- | :--- |
-| **Level 1 (Outer)** | `CoherencyTracker` | Shard `ContentionMutex` | Ascending shard index. **Never** held across OS virtual memory syscalls. |
+| **Level 0.5 (Outer)** | `KernelRuntime` | `ContentionMutex` | Lifecycle state transitions (`shutting_down_`). Released before blocking thread/I/O drains. |
+| **Level 0.7** | `GuestThreadManager` | `ContentionMutex` | Thread registry only; **never** held during `join()`. Acquires `ModuleExecutionLease` (Level 1.5 -> Level 2) before starting OS threads or outside blocking paths. |
+| **Level 0.8** | `AsyncIoEngine` | `ContentionMutex` | Pre-allocated `IoRequestSlot` pool & priority dispatch state. Pins guest buffers (`VaPinGuard`, Level 2) *before* acquiring slot locks; invokes completion callbacks & `KernelEvent::set()` strictly **outside** all internal locks. |
+| **Level 0.9** | `GuestHandleTable` | 32× `alignas(64)` `ContentionSharedMutex` | Pure short metadata leaf: increments intrusive `KernelObject` atomic ref-count under shard lock and drops `KernelObjectRef`s strictly **after** releasing the shard lock. |
+| **Level 0.95** | `WaitableObject` | `alignas(64)` `ContentionMutex` | Multi-object waits (`wait_any`, two-phase non-destructive `wait_all`) lock targets in **strictly ascending immutable `object_id` order** (`obj_a->object_id() < obj_b->object_id()`). Sleeps outside all locks via `WaitOnAddress`. |
+| **Level 1.0** | `CoherencyTracker` | Shard `ContentionMutex` | Ascending shard index. **Never** held across OS virtual memory syscalls. |
 | **Level 1.5** | `ModuleLoader` | `ContentionMutex` | Above Levels 2–3 (`GuestVaManager` / `PhysicalMemoryManager`) and Level 5.5 (`UnwindRegistry`). Never held across guest code execution; `acquire_execution_lease()` increments `active_execution_count` and acquires a `VaPinGuard` before releasing the lock. |
-| **Level 2** | `GuestVaManager` | Partition `ContentionSharedMutex` | Strictly ascending `partition_index` when an operation spans multiple partitions. |
-| **Level 3** | `PhysicalMemoryManager` | Shard `ContentionMutex` | Ascending shard index. |
-| **Level 4** | `PersistentBackingArena` | Central Shard `ContentionMutex` | Ascending shard index. Thread-local cache (`TLC`) fast path requires **zero locks**. |
-| **Level 5** | `RetirementManager` | `ContentionMutex` | **Mandatory Invariant:** Ready reclamation callbacks (`reclaim_fn`) are moved into a local stack vector and invoked **after releasing** `RetirementManager`'s lock so callbacks freeing VA/physical/arena resources (Levels 2–4) can **never** cause lock-order inversion! |
-| **Level 5.5 (Leaf)** | `UnwindRegistry` | `ContentionMutex` | Leaf lock around registered `RtlAddFunctionTable` handles; **never** calls back into `ModuleLoader` or `GuestVaManager`. |
-| **Level 6 (Leaf)** | `MemoryBudgetTracker`, `OsMemoryCallCounts`, `DiagnosticsSystem`, `GuestTlsManager` | Atomic counters / leaf slot lock | Acquires zero lower locks (`GuestTlsManager` holds only its internal slot-table leaf mutex and never calls into Levels 1–5). |
+| **Level 2.0** | `GuestVaManager` | Partition `ContentionSharedMutex` | Strictly ascending `partition_index` when an operation spans multiple partitions. |
+| **Level 3.0** | `PhysicalMemoryManager` | Shard `ContentionMutex` | Ascending shard index. |
+| **Level 4.0** | `PersistentBackingArena` | Central Shard `ContentionMutex` | Ascending shard index. Thread-local cache (`TLC`) fast path requires **zero locks**. |
+| **Level 5.0** | `RetirementManager` | `ContentionMutex` | **Mandatory Invariant:** Ready reclamation callbacks (`reclaim_fn`) are moved into a local stack vector and invoked **after releasing** `RetirementManager`'s lock so callbacks freeing VA/physical/arena resources (Levels 2–4) can **never** cause lock-order inversion! |
+| **Level 5.5 (Leaf)** | `UnwindRegistry`, `CpuCompletionTimeline` | `ContentionMutex` | Leaf locks around registered `RtlAddFunctionTable` handles and out-of-order CPU ticket sets; never call back into outer subsystems while locked. |
+| **Level 6.0 (Leaf)** | `MemoryBudgetTracker`, `OsMemoryCallCounts`, `DiagnosticsSystem`, `GuestTlsManager`, `MultiDomainTimelineHost` | Atomic counters / leaf slot lock | Acquires zero lower locks (`MultiDomainTimelineHost` epochs are lock-free atomics). |
 
 ---
 

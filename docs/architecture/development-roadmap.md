@@ -1,7 +1,7 @@
 # Project Zero — Phased Development Roadmap & Risk Prevention Matrix
 
-> **Current Phase:** **Milestone 3 — Native Execution & ABI Foundation** *(Baselines `v0.1.0-foundation-zero` and `v0.2.0-memory-core` locked and verified)*
-> **Status Notice:** Project Zero is at Milestone 3 (*Native Execution & ABI Foundation*). It executes original freestanding synthetic AMD64 PE32+ payloads under strict W^X, `DirectIdentity`, and disposable child-process test harnesses. **Native execution is NOT a security sandbox, `ADR-012` CPU/GPU coherency remains OPEN, and Project Zero does NOT yet execute retail/commercial Xbox software.**
+> **Current Phase:** **Milestone 4 — Kernel Compatibility & Asynchronous I/O** *(Baselines `v0.1.0-foundation-zero`, `v0.2.0-memory-core`, and `v0.3.0-native-execution` locked and verified)*
+> **Status Notice:** Project Zero is at Milestone 4 (*Kernel Compatibility & Asynchronous I/O*). It provides sharded handle management, Win32-backed synchronization, 1:1 managed guest threads, per-handle high-resolution timers, out-of-order CPU completion timelines, and sandboxed Overlapped + IOCP async storage I/O (`pz_kernel`). **Native execution is NOT a security sandbox, `ADR-012` CPU/GPU coherency remains OPEN, and Project Zero does NOT yet execute retail/commercial Xbox software.**
 
 ---
 
@@ -23,18 +23,19 @@
   - `CoherencyTracker` + `probe_host_write_tracking_capabilities()` (`ADR-012`, gate **OPEN**): 9-dimension CPU-side coherency model and empirical write-detection evaluation (`MEM_WRITE_WATCH` vs. scoped ASan-safe `VEH` vs. Word/AVX2 dirty scan).
   - Verified 38/38 CTest + 190/190 stress-repeat PASS across Debug/Release/RelWithDebInfo/ASan and 1–32T hardware benchmarks.
 
-### Milestone 3: PE/Module Loader & Native x86-64 Execution / ABI *(Current)*
+### Milestone 3: PE/Module Loader & Native x86-64 Execution / ABI *(Completed — Tag `v0.3.0-native-execution`)*
 - **Scope:**
-  - Surgical Section 10 `pz_memory` hardening: fail-closed `VaSegmentState::Poisoned`, `VaPinGuard` pinning, `PhysicalBackingDesc::enforce_wx` cross-alias W^X enforcement, and `4 KiB` placeholder view granularity.
-  - Subsystem 1 (`pz_exec`): standalone bounds-checked PE32+ AMD64 parser (`PeParser`) with 10,000-seed non-executing mutation fuzzer; deny-by-default `HostImportRegistry`; `DirectIdentity`-only W^X `ModuleLoader` (`FlushInstructionCache`, zero `RWX`, zero simultaneous `RW + RX` aliases, `ModuleExecutionLease` + `VaPinGuard`); `.pdata`/`UNWIND_INFO` validation & `RtlAddFunctionTable` lifecycle (`UnwindRegistry`); `FlsAlloc`-backed reentrant `ExecutionContext` & isolated `GuestTlsManager` (rejecting PE static TLS with zero TEB tampering); auditable MASM64 Win64 ABI canary verifier (`win64_abi_verify.asm`); POD-only SEH guard (`seh_guard.cpp`); and process mitigation probing (`security_policy`).
-  - Original freestanding synthetic payload DLLs (A–I + negative `payload_bad_abi`) tested differentially against `pz_payload_reference` inside disposable child processes (`CreateProcessW`, `SEM_NOGPFAULTERRORBOX`, 5s timeout).
-- **Exit Criteria:** Zero-warning Debug/Release/RelWithDebInfo/ASan builds across all targets (`pz_tests`, `pz_memory_tests`, `pz_exec_tests`, `pz_benchmarks`, `pz_memory_benchmarks`, `pz_exec_benchmarks`), 10,000-seed fuzzer pass, disposable child-process differential/ABI/SEH/lease stress pass, authentic M3 execution benchmarks + M2 before/after zero-regression benchmark check, and independent 13-gate verification sign-off.
+  - Surgical Section 10 `pz_memory` hardening: fail-closed `VaSegmentState::Poisoned`, `VaPinGuard` pinning, `PhysicalBackingDesc::enforce_wx` cross-alias W^X enforcement, `4 KiB` placeholder view granularity, and `SECTION_MAP_EXECUTE` (`0x08`) fix.
+  - Subsystem 1 (`pz_exec`): standalone bounds-checked PE32+ AMD64 parser (`PeParser`) + 10,000-seed fuzzer, deny-by-default `HostImportRegistry`, `DirectIdentity`-only W^X `ModuleLoader`, `UnwindRegistry`, FLS-backed `ExecutionContext` & `GuestTlsManager`, MASM64 Win64 ABI verifier (`win64_abi_verify.asm`), POD-only `seh_guard`, and `security_policy`.
+  - Verified 53/53 CTest + 265/265 5× stress PASS across Debug/Release/RelWithDebInfo/ASan (1,272/1,272 total executions) with zero M2 benchmark regression.
 
-### Milestone 4: Kernel Synchronization, Threading, & Storage I/O
+### Milestone 4: Kernel Synchronization, Threading, & Storage I/O *(Current)*
 - **Scope:**
-  - Subsystem 6: Native Windows translation for guest kernel sync primitives (events, semaphores, mutexes, wait-on-address, timers), thread scheduling/affinity, and async storage I/O.
-  - Subsystem 10 CPU timeline tracking and wait-fairness verification.
-- **Exit Criteria:** High-contention multi-threaded sync stress tests with zero deadlocks, verified timer precision via `MonotonicClock`, and full error-code fidelity.
+  - Subsystem 6 (`pz_kernel`): intrusive ref-counted `KernelObject`/`WaitableObject` (`object_id` total ordering); 32-shard non-wrapping `GuestHandleTable` (`[shard:5 | slot:19 | generation:40]` with permanent slot retirement & ref-drop outside locks); `CancellationSource`/`CancellationToken`; `KernelEvent` (manual/auto-reset preserving signals across unsatisfied `wait_all`), recursive/abandonable `KernelMutex`, bounded `KernelSemaphore`; `WaitService` (single-object fast path, `wait_any`, atomic non-destructive two-phase `wait_all` via `WaitOnAddress`); `AddressWaitService` (`VaPinGuard`).
+  - 1:1 managed `GuestThreadManager` integrated with `pz_exec` (`ModuleExecutionLease` released in host wrapper after guest return/unwind; non-cooperative `StrandedOnShutdown` leak-over-UAF policy without `TerminateThread`; Section 7 PE static TLS `gs:[58h]` blocker verified via `payload_tls_static_rejected`).
+  - Per-handle `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` `KernelTimer` (zero global `timeBeginPeriod`) + `MultiDomainTimelineHost` & contiguous-watermark out-of-order `CpuCompletionTimeline` advancing `RetirementManager`'s `Cpu` domain without touching GPU/Compute/Copy domains.
+  - Read-only `SandboxedFileSystem` (post-open `BY_HANDLE_FILE_INFORMATION` + `GetFinalPathNameByHandleW` symlink/junction rejection) + replaceable `IAsyncIoBackend` / `Win32IocpBackend` 5-state `AsyncIoEngine` (`CancelIoEx` never reclaiming before terminal IOCP harvest, `VaPinGuard` across pending I/O, callbacks strictly outside locks) + deterministic multi-phase `KernelRuntime` shutdown.
+- **Exit Criteria:** Zero-warning Debug/Release/RelWithDebInfo/ASan builds across all M1–M4 targets (`pz_tests`, `pz_memory_tests`, `pz_exec_tests`, `pz_kernel_tests`), seeded randomized concurrency & Section 13 full-stack integrated workload pass, 1–32T kernel + OS-cached/unbuffered storage benchmarks, zero M1–M3 regressions, and independent 13-gate verification sign-off.
 
 ### Milestone 5: D3D12 Command, Resource, & Descriptor Engine
 - **Scope:**

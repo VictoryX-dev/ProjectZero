@@ -73,3 +73,12 @@ pz_add_freestanding_payload(payload_bad_abi
 )
 set_target_properties(payload_bad_abi PROPERTIES LINKER_LANGUAGE C)
 target_link_options(payload_bad_abi PRIVATE /EXPORT:pz_bad_abi_clobber)
+
+pz_add_freestanding_payload(payload_tls_static_rejected
+    payload_tls_static_rejected.c
+)
+
+pz_add_freestanding_payload(payload_m4_integrated
+    payload_m4_integrated.c
+)
+target_link_libraries(payload_m4_integrated PRIVATE pz_guest_imports)

@@ -247,3 +247,68 @@ if(TARGET pz_memory
         pz_configure_sanitizers(pz_exec_benchmarks)
     endif()
 endif()
+
+# Milestone 4: Kernel Compatibility & Asynchronous I/O (pz_kernel)
+if(TARGET pz_exec
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/kernel_object.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/kernel_runtime.cpp")
+    add_library(pz_kernel STATIC
+        src/kernel/kernel_object.cpp
+        src/kernel/handle_table.cpp
+        src/kernel/sync_primitives.cpp
+        src/kernel/guest_thread.cpp
+        src/kernel/timer_and_timeline.cpp
+        src/kernel/filesystem.cpp
+        src/kernel/async_io.cpp
+        src/kernel/kernel_runtime.cpp
+    )
+    target_link_libraries(pz_kernel PUBLIC
+        pz_core
+        pz_platform_vm
+        pz_memory
+        pz_exec
+    )
+    pz_set_compiler_warnings(pz_kernel)
+    pz_configure_sanitizers(pz_kernel)
+
+    if(PZ_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/kernel/handle_and_sync_tests.cpp")
+        add_executable(pz_kernel_tests
+            tests/kernel/handle_and_sync_tests.cpp
+            tests/kernel/thread_tls_timeline_tests.cpp
+            tests/kernel/async_io_and_fs_tests.cpp
+            tests/kernel/integrated_workload_and_fuzz_tests.cpp
+        )
+        target_link_libraries(pz_kernel_tests PRIVATE
+            pz_kernel
+            GTest::gtest
+        )
+        target_compile_definitions(pz_kernel_tests PRIVATE
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+        )
+        add_dependencies(pz_kernel_tests
+            payload_a_minimal
+            payload_f_imports
+            payload_g_multithread_tls
+            payload_tls_static_rejected
+            payload_m4_integrated
+        )
+        pz_set_compiler_warnings(pz_kernel_tests)
+        pz_configure_sanitizers(pz_kernel_tests)
+
+        gtest_discover_tests(pz_kernel_tests)
+    endif()
+
+    if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/kernel_compat_bench.cpp")
+        add_executable(pz_kernel_benchmarks
+            benchmarks/kernel_compat_bench.cpp
+        )
+        target_link_libraries(pz_kernel_benchmarks PRIVATE
+            pz_kernel
+        )
+        target_compile_definitions(pz_kernel_benchmarks PRIVATE
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+        )
+        pz_set_compiler_warnings(pz_kernel_benchmarks)
+        pz_configure_sanitizers(pz_kernel_benchmarks)
+    endif()
+endif()

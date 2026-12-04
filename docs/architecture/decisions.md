@@ -142,7 +142,7 @@
 ---
 
 ## ADR-012: CPU/GPU Coherency Correctness Gate & Host Write-Detection Evaluation
-- **Status:** Accepted — **GATE EXPLICITLY OPEN (Unresolved through Milestone 3; Milestone 5 Blocker)**
+- **Status:** Accepted — **GATE EXPLICITLY OPEN (Unresolved through Milestone 4; Milestone 5 Blocker)**
 - **Context:** An ownership state machine alone **cannot** detect unannounced native x86-64 CPU stores (`mov [reg], val`) to mapped guest memory (`[VERIFIED]`). Furthermore, Foundation Zero's M1 benchmark interpretation attributed multi-threaded `VirtualAlloc` scaling degradation to VBS/VAD/TLB shootdowns without ETW/PMU proof; those explanations are formally corrected to **`[INFERRED]` hypotheses**, while the poor native OS scaling itself remains **`[VERIFIED]`**.
 - **Decision:** Implement the 9-dimension deterministic `CoherencyTracker` in Milestone 2 alongside `probe_host_write_tracking_capabilities()` and synthetic benchmarks evaluating four Windows x86-64 write-detection mechanisms:
   1. `MEM_WRITE_WATCH` (`GetWriteWatch`): `[VERIFIED]` supported on private `VirtualAlloc` memory, **`[VERIFIED]` unsupported (`ERROR_INVALID_PARAMETER`) on `CreateFileMapping2` / `MapViewOfFile3` section views**.
@@ -153,7 +153,7 @@
   - *Assuming `MEM_WRITE_WATCH` works on aliased section views:* Rejected by empirical Windows kernel behavior (`ERROR_INVALID_PARAMETER`, `[VERIFIED]`).
   - *Prematurely coupling Milestone 2 to production D3D12 heaps:* Rejected to keep `pz_memory` independently verifiable and vendor-neutral.
 - **Invariants:** Scoped `VEH` handlers must strictly filter `ExceptionInformation[1]` to the exact target probe/resource range and return `EXCEPTION_CONTINUE_SEARCH` for all other faults (guaranteeing ASan shadow-memory safety).
-- **Unresolved Questions / Milestone 5 Blocker:** Because section-backed CPU aliases (`MapViewOfFile3`) cannot use `MEM_WRITE_WATCH`, Milestone 5 must select per-resource coherency policies (scoped one-shot `VEH` per GPU-cached epoch vs. explicit command-stream invalidation vs. SIMD dirty scan for small buffers) based on real D3D12 workload profiles (`[UNKNOWN]` until Milestone 5). **This gate remains explicitly OPEN in Milestone 3; passing simulated CPU-side coherency tests does not resolve production GPU coherency.**
+- **Unresolved Questions / Milestone 5 Blocker:** Because section-backed CPU aliases (`MapViewOfFile3`) cannot use `MEM_WRITE_WATCH`, Milestone 5 must select per-resource coherency policies (scoped one-shot `VEH` per GPU-cached epoch vs. explicit command-stream invalidation vs. SIMD dirty scan for small buffers) based on real D3D12 workload profiles (`[UNKNOWN]` until Milestone 5). **This gate remains explicitly OPEN through Milestone 4; passing simulated CPU-side coherency, native execution, and async I/O tests does not resolve production GPU coherency.**
 
 ---
 
@@ -200,7 +200,7 @@
 - **Rejected Alternatives:**
   - *Patching `TEB.ThreadLocalStoragePointer` (`GS:[0x58]`) to emulate `_tls_index`:* Rejected because mutating undocumented OS loader-owned TEB arrays is fragile across Windows builds and risks corrupting host CRT/DLL TLS (`[VERIFIED]`).
 - **Invariants:** Zero undocumented TEB field writes; deterministic FLS cleanup on thread exit; stale freed `GuestTlsSlot` handles rejected via generation bits.
-- **Unresolved Questions:** Whether future Milestone 4/kernel-surface work will need an isolated OS-sanctioned static TLS mechanism for real binaries (`[UNKNOWN]`).
+- **Unresolved Questions:** Verified in Milestone 4 (`ADR-020`) that MSVC x64 `__declspec(thread)` emits direct `gs:[58h]` loads into `ntdll`-owned TEB arrays with no documented manual-mapping API; deterministic rejection is retained unless a future OS-sanctioned mechanism is identified (`[UNKNOWN]`).
 
 ---
 
@@ -223,3 +223,74 @@
   - *Silently ignoring rollback OS failures in `GuestVaManager`:* Rejected because leaving half-rolled-back VA metadata open risks executing or accessing corrupted mappings.
 - **Invariants:** `RtlDeleteFunctionTable` always runs before unmapping module VA; zero C++ destructors inside `__try` (`seh_guard.cpp`); zero M2 performance regression (verified via before/after `pz_memory_benchmarks`).
 - **Unresolved Questions:** Support for dynamic JIT unwind tables (`RtlInstallFunctionTableCallback`) if future milestones require runtime code generation (`[UNKNOWN]`).
+
+---
+
+## ADR-018: Extended Global Lock Hierarchy (Levels 0.5–6.0) & Non-Blocking Lock Discipline
+- **Status:** Accepted (Milestone 4 — Implemented across `pz_kernel`)
+- **Context:** Kernel compatibility introduces multi-object waits, thread lifecycle management, handle tables, and asynchronous IOCP completion threads that interact with `pz_exec` and `pz_memory`. Holding any lock across a blocking OS wait or completion callback creates immediate deadlock hazards.
+- **Decision:** Extend `ADR-010`/`ADR-017` with strict outer-to-inner acquisition levels **0.5 (`KernelRuntime`) -> 0.7 (`GuestThreadManager`) -> 0.8 (`AsyncIoEngine`) -> 0.9 (`GuestHandleTable` 32 shards) -> 0.95 (`WaitableObject` ascending `object_id`) -> 1.0–6.0** (detailed in [concurrency-model.md](concurrency-model.md)). **Mandatory Non-Blocking Rule:** No lock may ever be held across `WaitOnAddress`, `GetQueuedCompletionStatusEx`, `std::thread::join`, `KernelObjectRef` destructor drop, or user/guest completion callbacks.
+- **Rejected Alternatives:**
+  - *Global kernel mutex serializing handle/wait/I/O operations:* Rejected due to multi-core scaling collapse and cross-subsystem deadlock risk.
+  - *Dropping `KernelObjectRef` inside `GuestHandleTable` shard locks:* Rejected because an object's destructor (`~SandboxedFile`, `~KernelTimer`, `~GuestThread`) could acquire lower locks or invoke OS cleanup while holding Level 0.9.
+- **Invariants:** Multi-object waits lock targets strictly in ascending immutable `object_id` order; `AsyncIoEngine` pins `VaPinGuard` (Level 2) before acquiring Level 0.8 slot locks and invokes callbacks/events strictly outside locks.
+- **Unresolved Questions:** None for Milestone 4.
+
+---
+
+## ADR-019: 32-Shard Non-Wrapping `GuestHandleTable` & Atomic Non-Destructive `wait_all`
+- **Status:** Accepted (Milestone 4 — Implemented in `handle_table` & `sync_primitives`)
+- **Context:** Exposing raw Win32 `HANDLE` values breaks handle-type safety and access-right subset enforcement, while wrapping generation counters eventually allows stale guest handles to alias newly allocated objects. Meanwhile, naive `wait_all` loops that consume one object before checking the next corrupt semaphore counts and lose auto-reset event signals.
+- **Decision:**
+  1. Pack opaque 64-bit `GuestHandle` values as `[shard: 5 bits | slot: 19 bits | generation: 40 bits]` across `32` `alignas(64)` shards. When a slot reaches `max_generations_per_slot` (configurable for exhaustion tests), **permanently retire** that slot so stale handles can **never** become valid via wraparound. Enforce access-right subset validation on `duplicate()` (`PermissionDenied` on escalation) and drop `KernelObjectRef` outside shard locks.
+  2. Implement `WaitService::wait_multiple(..., wait_all = true)` via **atomic non-destructive two-phase commit**: reject duplicate `object_id`s (`InvalidArgument`), lock all $N$ targets in ascending `object_id` order, verify `can_satisfy_unlocked()` on ALL $N$ before calling `commit_satisfy_unlocked()` on ANY, and sleep outside all locks via dynamically resolved `WaitOnAddress` (`KernelBase.dll`). Auto-reset `KernelEvent::set()` preserves `signaled_ = true` until a waiter commits, re-notifying remaining waiters if a woken `wait_all` cannot yet satisfy its other targets.
+- **Rejected Alternatives:**
+  - *Wrapping 16-bit/32-bit generation counters:* Rejected due to ABA stale-handle aliasing risk.
+  - *Polling sleep loop for `wait_all`:* Rejected due to CPU burn and wakeup latency jitter.
+- **Invariants:** Raw Win32 `HANDLE`s never leave `pz_kernel`; zero lost wakeups on auto-reset events; zero partial mutations on unsatisfied `wait_all`.
+- **Unresolved Questions:** Exact retail console handle-table quota constants (`[UNKNOWN]`; `max_handles` remains runtime-configurable).
+
+---
+
+## ADR-020: 1:1 Managed Guest Threading, Non-Cooperative `StrandedOnShutdown` Policy & PE Static TLS `gs:[58h]` Blocker
+- **Status:** Accepted (Milestone 4 — Implemented in `guest_thread`)
+- **Context:** Guest x86-64 code expects consistent Win32 thread identity, FLS `ExecutionContext`, recursive `KernelMutex` ownership, and SEH unwind safety. Furthermore, an unresponsive/infinite-looping guest thread cannot be safely killed inside a shared process via `TerminateThread` without risking held heap/loader locks and UAF crashes.
+- **Decision:**
+  1. Map each `GuestThread` 1:1 to a native OS `std::thread`. Acquire `ModuleExecutionLease` (`+ VaPinGuard`) *before* starting the OS thread and release it inside the **host C++ thread wrapper AFTER** `ExecutionEngine::invoke_seh_guarded` returns. On thread exit, abandon any still-held `KernelMutex`es (`WaitStatus::Abandoned`) and signal the `GuestThread` `WaitableObject`.
+  2. **Non-Cooperative Shutdown (Leak-Over-UAF):** **NEVER call `TerminateThread`.** If `shutdown_and_drain(timeout)` expires while a non-cooperative thread is still running, transition it to `GuestThreadState::StrandedOnShutdown`, return `InvalidState`, and **intentionally retain its `ModuleExecutionLease` and `VaPinGuard` for the remainder of process lifetime** so running guest instructions can never execute unmapped memory. Process exit (e.g., disposable child-process termination) reclaims OS resources cleanly.
+  3. **Section 7 PE Static TLS Follow-Up (`[VERIFIED]`):** MSVC x64 `__declspec(thread)` compiles to direct loads from `gs:[58h]` (`TEB->ThreadLocalStoragePointer[_tls_index]`), an array privately owned by `ntdll.dll` with no documented Win32 allocation API for manually mapped modules (empirically verified via `payload_tls_static_rejected.dll`). Mutating `gs:[58h]` remains strictly prohibited; deterministic rejection of static `.tls` / TLS callbacks in `ModuleLoader` (`ADR-016`) is retained.
+- **Rejected Alternatives:**
+  - *M:N userspace fibers:* Rejected because fibers violate per-thread Win32 mutex/FLS identity and break Windows SEH stack-limit assumptions (`[VERIFIED]`).
+  - *Calling `TerminateThread` on shutdown timeout:* Rejected because it corrupts process-wide CRT/heap/loader locks and causes UAF if memory is subsequently unmapped (`[VERIFIED]` Win32 guidance).
+- **Invariants:** Zero `TerminateThread` calls; zero undocumented TEB `gs:[58h]` writes; `ModuleExecutionLease` outlives every guest instruction.
+- **Unresolved Questions:** Whether future Milestones 5+ will run guest workloads inside an isolated helper process or find a documented OS mechanism if static TLS is ever required (`[UNKNOWN]`).
+
+---
+
+## ADR-021: Per-Handle High-Resolution Timers & Contiguous-Watermark Out-of-Order CPU Timelines
+- **Status:** Accepted (Milestone 4 — Implemented in `timer_and_timeline`)
+- **Context:** Global `timeBeginPeriod(1)` mutates system-wide Windows timer interrupt frequency across all processes and harms power efficiency. Separately, parallel CPU workers complete work tickets out of order (`ticket 3` before `ticket 2`), which would cause premature `RetirementManager` reclamation if the `Cpu` domain advanced directly to `max(completed_ticket)`.
+- **Decision:**
+  1. Drive `KernelTimer` (`WaitableObject`) using `MonotonicClock` overflow-safe `Deadline`s and per-handle `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` (falling back gracefully if unavailable; **zero** calls to `timeBeginPeriod`).
+  2. Implement `MultiDomainTimelineHost` (`memory::ITimelineProvider`) and `CpuCompletionTimeline` tracking `contiguous_completed_watermark` ($W$) plus an `out_of_order_completed` set ($> W$). Completing ticket `3` before ticket `2` keeps $W = 1$ until ticket `2` completes, advancing ONLY the `Cpu` domain in `MultiDomainTimelineHost` and **never** advancing `GraphicsQueue`, `ComputeQueue`, or `CopyQueue` domains.
+- **Rejected Alternatives:**
+  - *Global `timeBeginPeriod(1)`:* Rejected due to process-external OS power/scheduler side effects (`[VERIFIED]` Microsoft Win32 guidance).
+  - *Advancing `Cpu` epoch to `max(completed_ticket)`:* Rejected because out-of-order completion would prematurely reclaim still-in-flight earlier epochs in `RetirementManager`.
+- **Invariants:** Zero `timeBeginPeriod` calls; `CpuCompletionTimeline` never advances GPU/Compute/Copy domains; `RetirementManager::poll()` is never invoked under timeline locks.
+- **Unresolved Questions:** Optimal timer wheel batching granularity under 1,000+ simultaneous periodic timers (`[INFERRED]`).
+
+---
+
+## ADR-022: Sandboxed Overlapped + IOCP Storage Backend, 5-State Request Ownership & Future `DirectStorage` Seam
+- **Status:** Accepted (Milestone 4 — Implemented in `filesystem` & `async_io`)
+- **Context:** Asynchronous guest storage reads require strict directory containment against traversal/symlink escapes, pinned guest memory across kernel DMA, safe `CancelIoEx` handling without `OVERLAPPED` UAF, and a clean backend seam for future GPU-accelerated storage paths.
+- **Decision:**
+  1. **Post-Open Read-Only Containment (`SandboxedFileSystem`):** Lexically reject `..`, drive letters, UNC paths, NUL bytes, and ADS `:`, open with `GENERIC_READ | FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_REPARSE_POINT` (plus optional `FILE_FLAG_NO_BUFFERING`), then verify **on the opened Win32 `HANDLE`** via `GetFileInformationByHandle` (rejecting `FILE_ATTRIBUTE_DIRECTORY` and `FILE_ATTRIBUTE_REPARSE_POINT`) and `GetFinalPathNameByHandleW` strict canonical-root prefix matching.
+  2. **Replaceable `IAsyncIoBackend` + `Win32IocpBackend`:** Implement Win32 Overlapped `ReadFile` + `CreateIoCompletionPort` (`GetQueuedCompletionStatusEx` batch harvest) behind `IAsyncIoBackend`, documenting future `DirectStorage` integration seams (batch queueing, hardware decompression, direct VRAM upload) **without making any unmeasured performance claims** (`[UNKNOWN]` until Milestone 5+ benchmarking).
+  3. **5-State `IoRequestSlot` Ownership Gate:** Bounded pre-allocated slot pool (`Free -> Submitted -> PendingOs -> CancelRequested -> TerminalCompleted -> Reclaimed/Free`) with monotonic non-reused `IoRequestId`s, `High`/`Normal`/`Low` priority dispatch, and backpressure. Hold `VaPinGuard`, `KernelObjectRef<SandboxedFile>`, and optional `ModuleExecutionLease` across the entire OS operation. Follow exact Win32 IOCP packet rules (`ReadFile` `TRUE` or `ERROR_IO_PENDING` -> wait for IOCP packet; `FALSE` with `err != ERROR_IO_PENDING` e.g. `ERROR_HANDLE_EOF` -> immediate terminal completion). `cancel_request` calls `CancelIoEx` and **never** reclaims `OVERLAPPED` or unpins memory before terminal IOCP delivery; callbacks and `KernelEvent::set()` run strictly outside internal locks.
+- **Rejected Alternatives:**
+  - *Lexical-only path validation without post-open `HANDLE` verification:* Rejected due to TOCTOU and symlink/junction traversal escapes (`[VERIFIED]`).
+  - *Reclaiming `OVERLAPPED` immediately after `CancelIoEx` returns:* Rejected because the kernel still writes `IO_STATUS_BLOCK` / posts the cancelled IOCP packet asynchronously, causing stack/heap corruption (`[VERIFIED]` Win32 IOCP specification).
+  - *Prematurely integrating `DirectStorage` before D3D12 exists:* Rejected because `DirectStorage` GPU-upload queues belong to Milestone 5+ alongside Subsystem 9 (`ADR-005`).
+- **Invariants:** Zero `OVERLAPPED` or guest-buffer unpin before terminal IOCP completion; zero double-reclaim (`acknowledge_and_reclaim` rejects stale/reclaimed IDs with `InvalidState`); zero callbacks inside locks.
+- **Unresolved Questions:** Measured `DirectStorage` vs. Win32 IOCP + D3D12 Copy queue trade-offs on host NVMe hardware (`[UNKNOWN]` until Milestone 5+).

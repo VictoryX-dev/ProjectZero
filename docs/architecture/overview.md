@@ -1,7 +1,7 @@
 # Project Zero — Architectural Overview
 
-> **Milestone Status:** **Milestone 3 — Native Execution & ABI Foundation (building on `v0.1.0-foundation-zero` and `v0.2.0-memory-core`)**
-> **Execution Capability Notice:** Project Zero is currently at **Milestone 3 (Native Execution & ABI Foundation)**. It loads and natively executes **original, freestanding synthetic AMD64 PE32+ test payloads** under strict W^X, `DirectIdentity` addressing, deny-by-default imports, `RtlAddFunctionTable` unwind registration, and disposable child-process test harnesses (`pz_exec`). **Native in-process execution is NOT a security sandbox, and Project Zero does NOT yet load, translate, or execute retail/commercial Xbox software, titles, shaders, or OS binaries.**
+> **Milestone Status:** **Milestone 4 — Kernel Compatibility & Asynchronous I/O (building on `v0.1.0-foundation-zero`, `v0.2.0-memory-core`, and `v0.3.0-native-execution`)**
+> **Execution Capability Notice:** Project Zero is currently at **Milestone 4 (Kernel Compatibility & Asynchronous I/O)**. It provides a sharded non-wrapping `GuestHandleTable`, native Win32 synchronization (`KernelEvent`, `KernelMutex`, `KernelSemaphore`, `WaitService`, `AddressWaitService`), 1:1 managed `GuestThread`s integrated with `pz_exec`, per-handle high-resolution timers, contiguous-watermark out-of-order `CpuCompletionTimeline`, and sandboxed read-only Overlapped + IOCP asynchronous storage I/O (`pz_kernel`). **Native in-process execution is NOT a security sandbox, `ADR-012` CPU/GPU coherency remains OPEN, and Project Zero does NOT yet load, translate, or execute retail/commercial Xbox software, titles, shaders, or OS binaries.**
 
 ---
 
