@@ -1,6 +1,6 @@
 # Contributing to Project Zero
 
-Thank you for your interest in contributing to **Project Zero**. Project Zero is an experimental, clean-room systems runtime research project built from first principles on **Windows x86-64** (`v0.4.0-kernel-compatibility`).
+Thank you for your interest in contributing to **Project Zero**. Project Zero is an experimental, clean-room systems runtime research project built from first principles on **Windows x86-64** (`v0.5.0-graphics-foundation`).
 
 > [!IMPORTANT]
 > **Licensing (`GPL-3.0-or-later`):** Project Zero is licensed under the **GNU General Public License v3.0 or later** (`SPDX-License-Identifier: GPL-3.0-or-later`; see [`LICENSE`](LICENSE)). All contributions are accepted under `GPL-3.0-or-later`, and all existing third-party notices and license headers must be preserved. Do not incorporate incompatible or proprietary dependencies without prior maintainer review.
@@ -39,7 +39,8 @@ Before proposing or implementing changes, review the architecture specifications
 ### Prerequisites
 
 - **OS:** Windows 10 / 11 (x86-64)
-- **Toolchain:** Visual Studio 2022 (MSVC `cl.exe` and MASM64 `ml64.exe`)
+- **Toolchain:** Visual Studio 2022 (MSVC `cl.exe` and MASM64 `ml64.exe`) and Windows SDK DirectX Shader Compiler (`dxc.exe`)
+- **Graphics Hardware (for `pz_graphics_tests` / `pz_graphics_benchmarks`):** Direct3D 12-capable physical GPU (plus Windows *Graphics Tools* optional feature for D3D12 Debug Layer / GBV)
 - **Build System:** CMake **3.28+** and **Ninja**
 - **Test Framework:** GoogleTest & CTest (configured automatically via CMake)
 
@@ -47,7 +48,10 @@ Run commands from an **x64 Native Tools Command Prompt for VS 2022** (or a shell
 
 ### Configure, Build, and Test Presets
 
-Project Zero defines standard presets in [`CMakePresets.json`](CMakePresets.json). All pull requests are expected to pass the full test suite (**68 CTest cases** as of `v0.4.0-kernel-compatibility`) across Debug, Release, and ASan presets:
+Project Zero defines standard presets in [`CMakePresets.json`](CMakePresets.json). All pull requests are expected to pass the full test suite (**78 CTest cases** as of `v0.5.0-graphics-foundation`: `68` CPU-only cases across `pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, and `pz_kernel`, plus `10` GPU-dependent `pz_graphics_tests` cases) across Debug, Release, and ASan presets:
+
+> [!NOTE]
+> `pz_graphics` and offline `dxc.exe` HLSL shaders compile on any Windows x64 toolchain with `dxc.exe`, while executing the `10` GPU-dependent `^Graphics` tests in `pz_graphics_tests` requires a D3D12 hardware GPU (`allow_software_warp_fallback` defaults to `false`). On GPU-less machines or VMs, run the `68` CPU-only cases explicitly with `ctest --preset <preset> -E "^Graphics" --output-on-failure`.
 
 #### MSVC Debug (`msvc-debug`)
 

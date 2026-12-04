@@ -4,16 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: Benchmark suite to execute
+        description: Benchmark suite to execute (`all-cpu` for CPU suites on windows-latest; `graphics` requires a physical D3D12 GPU runner)
         required: true
-        default: all
+        default: all-cpu
         type: choice
         options:
-          - all
+          - all-cpu
           - foundation
           - memory
           - exec
           - kernel
+          - graphics
 
 permissions:
   contents: read
@@ -40,7 +41,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "ninja version: $(ninja --version)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-Command cmake, ninja, cl, ml64 | Format-Table Name, Source -AutoSize
+          Get-Command cmake, ninja, cl, ml64, dxc | Format-Table Name, Source -AutoSize
 
       - name: Cache FetchContent GoogleTest (_deps)
         uses: actions/cache@v4
@@ -66,26 +67,30 @@ jobs:
           $resultsDir = "benchmark-results"
           New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
 
-          $benchmarks = @(
+          $cpuBenchmarks = @(
             @{ Key = "foundation"; Name = "pz_benchmarks";        Exe = "build/msvc-release/pz_benchmarks.exe" },
             @{ Key = "memory";     Name = "pz_memory_benchmarks"; Exe = "build/msvc-release/pz_memory_benchmarks.exe" },
             @{ Key = "exec";       Name = "pz_exec_benchmarks";   Exe = "build/msvc-release/pz_exec_benchmarks.exe" },
             @{ Key = "kernel";     Name = "pz_kernel_benchmarks"; Exe = "build/msvc-release/pz_kernel_benchmarks.exe" }
           )
+          $gpuBenchmarks = @(
+            @{ Key = "graphics";   Name = "pz_graphics_benchmarks"; Exe = "build/msvc-release/pz_graphics_benchmarks.exe" }
+          )
+          $allBenchmarks = $cpuBenchmarks + $gpuBenchmarks
 
-          $selected = if ($suite -eq "all") {
-            $benchmarks
+          $selected = if ($suite -eq "all-cpu") {
+            $cpuBenchmarks
           } else {
-            $benchmarks | Where-Object { $_.Key -eq $suite }
+            $allBenchmarks | Where-Object { $_.Key -eq $suite }
           }
 
           $header = @'
           # Project Zero — Manual Benchmark Results (`msvc-release`, suite: `__SUITE__`)
 
           > [!WARNING]
-          > **Virtualization Jitter Notice:** These measurements were collected on a shared GitHub-hosted `windows-latest` virtualized runner.
-          > Shared VM hypervisor scheduling, CPU throttling, and noisy neighbors introduce significant latency and multi-thread scaling jitter.
-          > **Do NOT compare these runner numbers directly against bare-metal reference hardware reports** (such as the Ryzen 9 9950X3D reports in `docs/benchmarks/`).
+          > **Virtualization Jitter & GPU Runner Scope:**
+          > - `all-cpu` executes the **4 CPU-only benchmark suites** (`pz_benchmarks`, `pz_memory_benchmarks`, `pz_exec_benchmarks`, `pz_kernel_benchmarks`) on GPU-less `windows-latest` runners. Shared VM hypervisor scheduling, CPU throttling, and noisy neighbors introduce significant latency and multi-thread scaling jitter — **do NOT compare runner numbers directly against bare-metal reference hardware reports** (such as the Ryzen 9 9950X3D reports in `docs/benchmarks/`).
+          > - `graphics` (`pz_graphics_benchmarks.exe`) **requires a physical Direct3D 12 hardware GPU runner** (`allow_software_warp_fallback` defaults to `false`). If invoked on a GPU-less `windows-latest` VM, it **fails fast** rather than falling back to WARP or fabricating results.
 
           - **Commit:** `__SHA__`
           - **Ref:** `__REF__`
@@ -95,6 +100,11 @@ jobs:
             Replace('__SHA__', '${{ github.sha }}').
             Replace('__REF__', '${{ github.ref }}')
           $header | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+          if ($suite -eq "graphics") {
+            Write-Host "=== GPU Adapter Inventory (pz_graphics_benchmarks requires physical D3D12 hardware GPU) ==="
+            Get-CimInstance Win32_VideoController | Select-Object Name, AdapterCompatibility, DriverVersion | Format-Table -AutoSize
+          }
 
           foreach ($bench in $selected) {
             if (-not (Test-Path $bench.Exe)) {
@@ -109,12 +119,8 @@ jobs:
             & $bench.Exe 2>&1 | Tee-Object -FilePath $outFile
             $exitCode = $LASTEXITCODE
             $ErrorActionPreference = $prevErrorAction
-            if ($exitCode -ne 0) {
-              Write-Error "$($bench.Name) exited with code $exitCode"
-              exit $exitCode
-            }
 
-            $rawOutput = Get-Content -Path $outFile -Raw
+            $rawOutput = if (Test-Path $outFile) { Get-Content -Path $outFile -Raw } else { "" }
             @(
               ""
               "## $($bench.Name)"
@@ -123,6 +129,15 @@ jobs:
               $rawOutput.TrimEnd()
               '```'
             ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+            if ($exitCode -ne 0) {
+              if ($bench.Key -eq "graphics") {
+                Write-Output "`n> [!CAUTION]`n> **`pz_graphics_benchmarks.exe` failed fast (exit code $exitCode):** physical Direct3D 12 hardware GPU required (GPU-less VM or missing hardware adapter; results are never fabricated)." |
+                  Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+              }
+              Write-Error "$($bench.Name) exited with code $exitCode"
+              exit $exitCode
+            }
           }
 
       - name: Upload benchmark results artifact

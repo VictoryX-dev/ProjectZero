@@ -3,7 +3,9 @@
 Welcome to Project Zero! Before opening a thread or issue, please use the channels below so maintainers can triage engineering questions and bug reports effectively.
 
 > [!NOTE]
-> **Project Scope & Licensing:** Project Zero (`v0.4.0-kernel-compatibility`) is an experimental, clean-room systems runtime research project on Windows x86-64, licensed under **GPL-3.0-or-later** ([`LICENSE`](LICENSE)).
+> **Project Scope & Licensing:** Project Zero (`v0.5.0-graphics-foundation`) is an experimental, clean-room systems runtime research project on Windows x86-64, licensed under **GPL-3.0-or-later** ([`LICENSE`](LICENSE)).
+>
+> As of `v0.5.0-graphics-foundation`, the test suite comprises **78 CTest cases** (`68` CPU-only cases across `pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, and `pz_kernel`, plus `10` GPU-dependent `pz_graphics_tests` cases for `pz_graphics`). Building requires Windows SDK `dxc.exe`, and executing `pz_graphics_tests` or `pz_graphics_benchmarks` requires a physical Direct3D 12 hardware GPU.
 
 ---
 
@@ -21,7 +23,7 @@ Please use the structured templates in [`.github/ISSUE_TEMPLATE/`](.github/ISSUE
 
 - **Bug Report:** Reproducible runtime crashes, build failures, `/W4 /WX` compiler errors, ASan findings, or CTest failures.
 - **Feature Request:** Architectural or engineering proposals aligned with Project Zero's clean-room roadmap.
-- **Performance Report:** Benchmark investigations and measurements for `pz_benchmarks`, `pz_memory_benchmarks`, `pz_exec_benchmarks`, or `pz_kernel_benchmarks`.
+- **Performance Report:** Benchmark investigations and measurements for `pz_benchmarks`, `pz_memory_benchmarks`, `pz_exec_benchmarks`, `pz_kernel_benchmarks`, or `pz_graphics_benchmarks` (physical D3D12 GPU required for `pz_graphics_benchmarks`).
 - **Security Vulnerabilities:** Do **not** open public issues or discussions. Follow [SECURITY.md](SECURITY.md) for responsible disclosure.
 
 ---

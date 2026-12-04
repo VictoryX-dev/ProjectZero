@@ -36,7 +36,8 @@ In-scope security issues include:
 
 | Version / Branch | Status | Notes |
 | :--- | :--- | :--- |
-| `v0.4.0-kernel-compatibility` / `master` | Supported | Active development (`HEAD`) |
+| `v0.5.0-graphics-foundation` / `master` | Supported | Active development (`HEAD`) |
+| `v0.4.0-kernel-compatibility` | Unsupported | Superseded by `v0.5.0-graphics-foundation` |
 | `v0.3.0-native-execution` | Unsupported | Superseded by `v0.4.0-kernel-compatibility` |
 | `v0.2.0-memory-core` | Unsupported | Superseded by `v0.3.0-native-execution` |
 | `v0.1.0-foundation-zero` | Unsupported | Superseded by `v0.2.0-memory-core` |
@@ -56,8 +57,8 @@ Please **do not** disclose security vulnerabilities, parser exploits, or memory-
 
 To help maintainers reproduce and triage your report quickly, please include:
 
-1. **Affected Target & Commit:** Subsystem (`pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, `pz_kernel`), file paths, and commit hash / tag (e.g., `v0.4.0-kernel-compatibility`).
-2. **Environment Details:** Windows build, MSVC 2022 version, and CMake preset (`msvc-debug`, `msvc-release`, `msvc-asan`).
+1. **Affected Target & Commit:** Subsystem (`pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, `pz_kernel`, `pz_graphics`), file paths, and commit hash / tag (e.g., `v0.5.0-graphics-foundation`).
+2. **Environment Details:** Windows build, MSVC 2022 version, Windows SDK `dxc.exe` version, CMake preset (`msvc-debug`, `msvc-release`, `msvc-asan`), and D3D12 hardware GPU adapter/driver (if reporting a `pz_graphics` issue; `pz_graphics_tests` requires `dxc.exe` and a physical D3D12 GPU).
 3. **Minimal Reproducer:** A minimal synthetic test case (for example, malformed PE32+ input bytes or unit test snippet) — **never** include retail binaries or proprietary files.
 4. **Observed Output:** Sanitizer report (`msvc-asan`), crash dump summary, or CTest failure output.
 

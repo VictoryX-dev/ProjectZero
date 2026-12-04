@@ -13,6 +13,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.5.0-graphics-foundation] — Direct3D 12 Graphics Foundation
+
+### Added
+- **`pz_graphics` Native Direct3D 12 Backend (7 Units, `ADR-023`–`ADR-026`):**
+  - **`d3d12_device`:** Vendor-neutral `IDXGIFactory6::EnumAdapterByGpuPreference` hardware adapter selection, D3D12 device initialization, feature probing (Feature Level `12_2`, Shader Model `6.7`, `GPU_UPLOAD`/ReBAR, Enhanced Barriers), and D3D12 Debug Layer, GPU-Based Validation (GBV), and DRED diagnostics.
+  - **`gpu_queues`:** Dedicated `Direct`, `Compute`, and `Copy` command queues backed by independent GPU fence timelines (`ID3D12Fence` + event wait) with a `UINT64_MAX` device-loss guard and cross-queue GPU `Wait` synchronization.
+  - **`gpu_memory` (`GpuMemoryManager`):** Persistent `64 MiB` placed `DEFAULT` heaps (`ADR-023`), fence-tracked `UPLOAD` ring, `READBACK` buffers, `GPU_UPLOAD` / ReBAR heap detection, and live DXGI VRAM budget querying (`IDXGIAdapter3::QueryVideoMemoryInfo`).
+  - **`descriptors`:** 40-bit generation-validated fence-tracked CPU staging descriptor pools and a contiguous fence-gated shader-visible transient descriptor ring (`ADR-025`).
+  - **`command_submission`:** `DirectD3d12CommandRecorder` (default lowering path) and opt-in `LinearCommandIrRecorder` (`enable_experimental_command_ir`, `ADR-026`) with `CommandContextPool` per-thread recording leases and `submit_and_recycle`.
+  - **`gpu_coherency`:** 6 verified CPU/GPU coherency classes (`ExplicitStagedUploadReadback`, `PrivateWriteWatchCoherent`, `SmallBufferShadowDiff` with AVX2, `ScopedEpochPageTrap` opt-in, `DirectGpuUploadHeap`, and read-only immutable tracking) providing partial `ADR-012` closure (`ADR-024`); Class 7 (`UnsynchronizedConcurrentCpuGpuAliased`) remains explicitly unsupported and deterministically rejected with `ErrorCategory::UnsupportedFeature`.
+  - **`graphics_runtime`:** Top-level lifecycle coordinator integrating `pz_memory` (`RetirementManager` multi-domain CPU + Direct + Compute + Copy timelines) and `pz_graphics` subsystems.
+- **Offline `dxc.exe` HLSL Shaders:** Compiled `buffer_hash_cs` (`cs_6_0`), `offscreen_tri_vs_ps` (`vs_6_0`/`ps_6_0`), and `textured_quad_vs_ps` (`vs_6_0`/`ps_6_0`) offline to DXIL headers via `dxc.exe` (`-WX -Ges -O3`).
+- **Full-Stack Synthetic Guest App:** Added `payload_m5_graphics` executing across `pz_exec`, `pz_kernel`, IOCP async storage, and `pz_graphics` D3D12 compute (`WorkloadI`).
+- **Architecture Decisions:** Accepted `ADR-023` through `ADR-026` in `docs/architecture/decisions.md`.
+
+### Benchmarks (`pz_graphics_benchmarks.exe`, `msvc-release`, D3D12 Debug/GBV/DRED OFF)
+- **`DirectD3d12CommandRecorder` (1T, 256 cmds):** **`+7.9%`** P50 overhead vs. bare `ID3D12GraphicsCommandList` (`+7.9%–9.9%` across 64–1,024 commands).
+- **4-Thread Parallel Direct Recording (256 cmds, 4T):** **`111,821 lists/s`** aggregate (`3.67x` vs. 1T, zero hot-path recording contention).
+- **4-Thread Parallel `LinearCommandIrRecorder` (256 cmds, 4T):** **`107,753 lists/s`** aggregate (`3.94x` vs. 1T).
+- **Queue Submission (`CommandContextPool::submit_and_recycle`, 2FiF):** **`+200 ns`** P50 overhead over bare `ExecuteCommandLists + Signal`.
+- **Copy Queue `UPLOAD` Ring -> VRAM (`16 MiB`, CPU `memcpy` + DMA):** **`15.09 GiB/s`** (`1,019.1 µs` P50).
+- **Copy Queue VRAM -> `READBACK` (`16 MiB`, PCIe DMA):** **`36.65 GiB/s`** (`425.2 µs` P50).
+- **CPU Staging Descriptor Pool (`alloc + CreateSRV + free`, `batch=16`):** **`75 ns`** P50 (`75.0 ns`, `12.79M ops/s`).
+- **Multi-Domain `RetirementManager` (`Direct + Compute + Copy` retire+poll, `batch=16`):** **`93.8 ns`** P50 (`9.45M ops/s`).
+
+### Verified
+- **Hardware Reference Run (`AMD Ryzen 9 9950X3D` + `AMD Radeon RX 9070 XT`, Windows 11):** **78 distinct CTest cases** (`68` CPU-only + `10` GPU-dependent `pz_graphics_tests`) passing across **1,872 test executions** spanning 4 MSVC configurations (repeated runs verify determinism and are not distinct test cases).
+- **`0` D3D12 validation errors** (Debug Layer + GBV + DRED), **`0` ASan violations**, **`0` GPU resource leaks**, and **`0` compiler warnings** (`/W4 /WX`).
+- **`7` implementation defects** and **`4` validation gaps** identified and resolved during Milestone 5 verification.
+
+---
+
 ## [0.4.0-kernel-compatibility] — Kernel Compatibility & Async I/O
 
 ### Added
