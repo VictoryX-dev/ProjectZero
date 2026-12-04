@@ -96,6 +96,16 @@ struct GpuResourceInfo {
     std::uint16_t array_size{1};
 };
 
+struct GpuHeapFragmentationStats {
+    std::uint64_t total_heap_capacity_bytes{0};
+    std::uint64_t total_in_use_bytes{0};
+    std::uint64_t total_free_bytes{0};
+    std::uint64_t largest_free_contiguous_bytes{0};
+    std::uint32_t free_block_count{0};
+    std::uint32_t placed_heap_count{0};
+    double external_fragmentation_ratio{0.0};
+};
+
 struct GpuMemoryMetrics {
     std::uint64_t persistent_heap_reserved_bytes{0};
     std::uint64_t placed_in_use_bytes{0};
@@ -183,6 +193,9 @@ public:
 
     [[nodiscard]] std::size_t active_resource_count() const noexcept;
     [[nodiscard]] GpuMemoryMetrics metrics() const noexcept;
+    [[nodiscard]] GpuHeapFragmentationStats fragmentation_stats() const noexcept;
+    [[nodiscard]] memory::MemoryFootprintSnapshot memory_footprint(
+        std::uint64_t resident_gpu_heap_bytes = 0) const noexcept;
 
     // Must be called after GPU idle + retirement poll so all D3D12 heaps/resources drop cleanly.
     void shutdown() noexcept;

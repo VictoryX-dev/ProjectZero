@@ -108,3 +108,49 @@ target_link_libraries(payload_m7_heavy_workload PRIVATE pz_guest_imports)
 if(MSVC)
     target_link_options(payload_m7_heavy_workload PRIVATE /INCREMENTAL)
 endif()
+
+# Milestone 8 payloads
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/payload_m8_illegal_insn.asm")
+    pz_add_freestanding_payload(payload_m8_illegal_insn
+        payload_m8_illegal_insn.asm
+    )
+    set_target_properties(payload_m8_illegal_insn PROPERTIES LINKER_LANGUAGE C)
+    if(MSVC)
+        target_link_options(payload_m8_illegal_insn PRIVATE /EXPORT:pz_m8_trigger_ud2)
+    endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/payload_m8_engine_lib.c"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/payload_m8_engine_lib.def")
+    pz_add_freestanding_payload(payload_m8_engine_lib
+        payload_m8_engine_lib.c
+        payload_m8_engine_lib.def
+    )
+    target_link_libraries(payload_m8_engine_lib PRIVATE pz_guest_imports)
+    if(MSVC)
+        target_link_options(payload_m8_engine_lib PRIVATE /INCREMENTAL)
+    endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/payload_m8_complex_app.c"
+   AND TARGET payload_m8_engine_lib)
+    add_executable(payload_m8_complex_app
+        payload_m8_complex_app.c
+    )
+    set_target_properties(payload_m8_complex_app PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/payloads"
+        OUTPUT_NAME "payload_m8_complex_app"
+    )
+    target_link_libraries(payload_m8_complex_app PRIVATE
+        pz_guest_imports
+        payload_m8_engine_lib
+    )
+    if(MSVC)
+        target_compile_options(payload_m8_complex_app PRIVATE
+            $<$<COMPILE_LANGUAGE:C,CXX>:/W4 /WX /GS- /Zl /Gy /Oi /O2 /Gd>
+        )
+        target_link_options(payload_m8_complex_app PRIVATE
+            /NODEFAULTLIB /ENTRY:pz_guest_exe_entry /INCREMENTAL /DYNAMICBASE /HIGHENTROPYVA /GUARD:NO /MANIFEST:NO /SUBSYSTEM:CONSOLE
+        )
+    endif()
+endif()

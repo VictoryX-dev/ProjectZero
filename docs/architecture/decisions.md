@@ -505,3 +505,84 @@
   - *Blocking guest or render threads on audio endpoint buffer drains:* Rejected because audio clock stalls would corrupt visual frame pacing.
 - **Invariants:** Zero hot-path heap allocations in `InputService` or `AudioService`; clean headless execution when no controller or audio output device is present.
 - **Unresolved Questions:** Spatial 7.1 / object-audio downmixing and hardware XMA2/Opus decoding in Milestones 8–9 (`[UNKNOWN]`).
+
+
+---
+
+## ADR-037: Clean-Room Guest Shader IR (`PZSH`), Reflection & Live In-Process DXIL Compilation (`dxil.dll` + `dxcompiler.dll`)
+- **Status:** Accepted (Milestone 8 — Specified in [milestone-8-translation-compat-spec.md](milestone-8-translation-compat-spec.md))
+- **Context:** Advancing beyond CMake-precompiled host shaders requires a runtime-validated shader intermediate representation, static reflection, root-signature/PSO reconstruction, and hardware-signed DXIL generation without proprietary console shader microcode or external subprocess overhead.
+- **Decision:**
+  1. Define a strongly typed, clean-room SSA/register **`GuestShaderIrModule` (`"PZSH"` binary envelope + `FNV-1a64` CRC)** supporting `Vertex`, `Pixel`, and `Compute` stages, typed semantic signatures, CBV/SRV/UAV/Sampler bindings, and ~35 validated arithmetic, comparison, sampling, buffer/atomic, discard, and barrier instructions. Unsupported stages (`Geometry`, `Hull`, `Domain`, `Mesh`, `Amplification`, `Raytracing`) and unsupported opcodes (`>= 0xFF00`) fail deterministically with `ErrorCategory::UnsupportedFeature` and emit a `CompatibilityDiagnostics` record.
+  2. Implement `ShaderTranslator` (`Lock Level 0.46` cache, never held during compilation) lowering verified `GuestShaderIrModule`s to deterministic SM 6.0 HLSL and compiling in-process via dynamically loaded Windows SDK `dxil.dll` + `dxcompiler.dll` (`IDxcCompiler3`, `-WX -Ges -O3`), validating the resulting `"DXBC"` / `DXIL` container and caching by 128-bit IR hash.
+  3. Implement `PipelineReconstructor` synthesizing canonical `RootSignatureDesc` and `GraphicsPipelineDesc` / `ComputePipelineDesc` from `ShaderReflectionInfo` + guest render state, failing closed on VS->PS signature or RTV mask mismatches.
+- **Rejected Alternatives:**
+  - *Fabricating undocumented console shader ISA binary formats:* Rejected per `ADR-007` clean-room and honesty rules.
+  - *Spawning `dxc.exe` child processes per runtime shader translation:* Rejected due to multi-millisecond process-creation overhead when `dxil.dll` + `dxcompiler.dll` (`IDxcCompiler3`) are available in-process (`[VERIFIED]`).
+- **Invariants:** Every translated shader passes structural IR verification + DXC `-WX -Ges` + DXIL container verification prior to D3D12 PSO creation; unsupported constructs never silently emit no-op instructions.
+- **Unresolved Questions:** Direct LLVM bitcode / raw DXIL emission bypassing intermediate HLSL text if compilation throughput ever becomes a bottleneck (`[INFERRED]`, Milestone 9).
+
+---
+
+## ADR-038: Full Guest-Driven Multi-Pass Render State, Block-Compressed/Swizzled Formats, Strict PSO Policy & Differential D3D12 Validation
+- **Status:** Accepted (Milestone 8)
+- **Context:** Complex guest applications require Reversed-Z depth, front/back stencil masking, MRT G-buffers, independent blend equations, `BC1`–`BC7` block-compressed & channel-swizzled textures, typeless depth SRVs, and guest-recorded target binding/clears/copies. Furthermore, fallback PSOs used during async streaming must never masquerade as rendering correctness.
+- **Decision:**
+  1. Extend `GraphicsPipelineDesc` (hashing all fields into the 128-bit `PipelineCacheKey`) with full `CompareFunc` (including Reversed-Z `GreaterEqual`), front/back `StencilFaceDesc`, `RenderTargetBlendDesc[8]`, depth bias, and `front_counter_clockwise`. Introduce `PipelineFallbackPolicy` (`StrictExactOnly` vs. `DiagnosticLoadingFallback`): all correctness, differential, and first-frame gates enforce **`StrictExactOnly` (`fallback_substitutions == 0`)**.
+  2. Extend `GuestCommandOpcode` (`17..24`) with `SetRenderTargets`, `ClearRenderTarget`, `ClearDepthStencil`, `SetBlendFactor`, `SetStencilRef`, `CopyBufferRegion`, `CopyTextureRegion`, and `AliasingBarrier`.
+  3. Introduce `FormatCompatibility` (`BC1`/`BC3`/`BC4`/`BC5`/`BC6H`/`BC7`, sRGB, `RGBA16F`, `R10G10B10A2`, `R11G11B10F`, typeless depth `D32F`/`D24S8`, plus 4-channel `D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING` SRV swizzles), deterministically rejecting planar video or undocumented console-tiled layouts (`UnsupportedFeature` + diagnostic).
+  4. Validate rendering accuracy via **`DifferentialRenderValidator`**, comparing Project Zero's full translated guest path (`Direct` and `Command IR`) pixel-by-pixel against an independent native D3D12 reference renderer (`<= 1 ULP` / `0` structural pixel mismatches).
+- **Rejected Alternatives:**
+  - *Counting frames rendered with a fallback PSO as passing correctness tests:* Explicitly prohibited.
+- **Invariants:** `0` fallback substitutions under `StrictExactOnly`; `4x4` block alignment enforced on all BC texture footprints; differential render parity verified on RX 9070 XT hardware.
+- **Unresolved Questions:** Hardware decompression (`BCPack` / `DirectStorage` GDeflate) remains `[UNKNOWN]` / out of scope for M8.
+
+---
+
+## ADR-039: PE32+ `.exe` + Cross-Module Guest `.dll` Linking, Opt-In Validated Ordinals & Unified `CompatibilityDiagnostics`
+- **Status:** Accepted (Milestone 8)
+- **Context:** Real guest software executes from a primary `.exe` importing companion guest `.dll`s (by name or explicit ordinal) and requires structured diagnostics whenever unsupported CPU instructions, imports, PE flags, shaders, or formats are encountered.
+- **Decision:**
+  1. Support PE32+ `.exe` (`!is_dll`) and `.dll` loading in `ModuleLoader`, cross-module guest export registration (`export_module_symbols_to_registry`), and dependency reference counting (`unload_module` returns `InvalidState` while dependent modules remain loaded), plus opt-in `ModuleLoadOptions::allow_ordinal_imports` resolving explicit ordinals via `HostImportRegistry::resolve_ordinal` while preserving 100% of M3 `PeParser` default expectations.
+  2. Decode `EXCEPTION_ILLEGAL_INSTRUCTION` (`0xC000001D`) and `EXCEPTION_PRIV_INSTRUCTION` (`0xC0000096`) inside `seh_guard` / `ExecutionEngine`, capturing faulting RVA and instruction bytes into **`CompatibilityDiagnostics` (`Lock Level 5.80` leaf)** alongside shader, import, PE, format, command, and fallback diagnostic categories.
+- **Rejected Alternatives:**
+  - *Silently stubbing unresolved imports with dummy `ret 0` thunks:* Rejected because fake zero returns corrupt guest pointer/handle state and mask real compatibility gaps (`ADR-007`).
+- **Invariants:** Dependent guest `.dll`s cannot be unmapped while importing `.exe`/`.dll` modules remain loaded; every deterministic rejection increments atomic category counters and logs a structured diagnostic record.
+- **Unresolved Questions:** Dynamic runtime `GetProcAddress`-equivalent guest self-lookup across loaded guest modules (supported via exported host import helper).
+
+---
+
+## ADR-040: Sandboxed Quota-Enforced Transactional `SaveContainerService` & `SystemInfoService`
+- **Status:** Accepted (Milestone 8)
+- **Context:** Milestone 4's `SandboxedFileSystem` is strictly read-only for immutable title assets (`ADR-022`), whereas interactive applications require persistent, crash-safe read-write save storage isolated from the host filesystem.
+- **Decision:** Introduce `SaveContainerService` (`Lock Level 5.60` leaf in `pz_services`) confined to a dedicated canonical `save_root` directory (post-open `GetFinalPathNameByHandleW` verified, rejecting `..`, symlinks/reparse points, UNC, and ADS `:`), enforcing per-container byte and blob-count quotas, and committing blobs via `<key>.tmp` + `"PZSV"` `FNV-1a64` CRC header + `FlushFileBuffers` + `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`. Pair with `SystemInfoService` exposing deterministic console profile, QPC clock, user UID, and UTF-8 locale queries.
+- **Rejected Alternatives:**
+  - *Allowing direct in-place overwrites of guest save files without CRC or atomic rename:* Rejected due to partial-write corruption on crash.
+  - *Allowing guest writes inside the read-only asset `SandboxedFileSystem`:* Rejected to preserve immutable title package integrity.
+- **Invariants:** Corrupted or truncated save blobs fail deterministically on read; read-only asset root and read-write save root remain strictly separated.
+- **Unresolved Questions:** Encrypted cloud-sync container envelopes (`[UNKNOWN]`, Milestone 9+).
+
+---
+
+## ADR-041: Multi-Gigabyte Console Memory Validation & 5-Category Memory Telemetry (`Reserved / Committed / Resident / Mapped / ActivelyAccessed`)
+- **Status:** Accepted (Milestone 8)
+- **Context:** Milestone 7's endurance run validated high-frequency paging mechanics within a `~219 MiB` VRAM footprint, which is insufficient to prove console-scale memory behavior, suballocator fragmentation resistance, or multi-gigabyte streaming/eviction stability.
+- **Decision:**
+  1. Introduce multi-gigabyte hardware pressure workloads on the `31.19 GiB` RAM / `15,419 MiB` VRAM host: **Series S multi-GB tier (`~5.5–6.8 GiB` committed across D3D12 placed slabs + Guest physical RAM within the `7.6 GB` decimal title cap, `2.5–3.0 GiB` VRAM residency cap)** and **Series X multi-GB tier (`~9.0–10.5 GiB` committed within safe host OS margins toward the `13.5 GB` decimal cap, `4.0 GiB` VRAM residency cap)**.
+  2. Report **`reserved_bytes`**, **`committed_bytes`**, **`resident_bytes`**, **`mapped_bytes`**, and **`actively_accessed_bytes`** (verified by CPU/GPU touch checksums) separately, alongside placed-heap external fragmentation metrics (`largest_free_contiguous_bytes`, `free_block_count`, `external_fragmentation_ratio`) under mixed `64 KiB`–`16 MiB` churn.
+- **Rejected Alternatives:**
+  - *Reserving multi-GB virtual ranges without committing, mapping, or actively touching pages/VRAM:* Rejected as synthetic accounting inflation (`ADR-007`).
+  - *Silently shrinking memory footprints when residency caps tighten:* Prohibited; pressure must be resolved via genuine `GpuResidencyManager` `Evict`/`MakeResident` paging.
+- **Invariants:** All 5 memory categories reported distinctly; `ADR-012`/`ADR-024` Class 7 coherency remains deterministically rejected.
+- **Unresolved Questions:** Host swapfile thrash thresholds on `<= 16 GiB` RAM PCs (`[INFERRED]`).
+
+---
+
+## ADR-042: 6-Stage Progressive Guest Application Compatibility Gate & Retail Blocker Disclosure
+- **Status:** Accepted (Milestone 8)
+- **Context:** Preparing Project Zero for complex guest software requires validating the complete lifecycle of an untailored multi-module `.exe` + `.dll` guest application and explicitly separating clean-room compatibility milestones from future authorized retail testing requirements.
+- **Decision:** Implement `GuestApplicationHarness` enforcing six ordered gates (`1. Executable Validation & Load` -> `2. Native Entry-Point Execution` -> `3. Import Resolution & Kernel/Service Init` -> `4. Guest-Driven Graphics/Shader-IR Init` -> `5. First Valid Rendered Frame [0 Fallbacks]` -> `6. Interactive Multi-Subsystem Loop`), exercised by `payload_m8_complex_app.exe` + `payload_m8_engine_lib.dll`, and publish an explicit engineering audit of all remaining blockers for future authorized retail testing in [retail-readiness-blockers.md](retail-readiness-blockers.md).
+- **Rejected Alternatives:**
+  - *Claiming retail Xbox game compatibility from clean-room synthetic `.exe` execution:* Strictly prohibited (`ADR-007`).
+- **Invariants:** Every gate records pass/fail, duration, memory breakdown, and diagnostic counts; failure at Gate $N$ halts progression to Gate $N+1$ deterministically.
+- **Unresolved Questions:** Authorized GDK/retail binary container & system-DLL ABI research boundaries (`[UNKNOWN]`, documented in `retail-readiness-blockers.md`).

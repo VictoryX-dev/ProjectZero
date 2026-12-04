@@ -16,6 +16,7 @@
 
 #include "pz/core/error.hpp"
 #include "pz/graphics/d3d12_device.hpp"
+#include "pz/graphics/format_compatibility.hpp"
 #include "pz/graphics/graphics_types.hpp"
 #include "pz/memory/os_memory_interface.hpp"
 #include "pz/memory/retirement_manager.hpp"
@@ -103,6 +104,51 @@ public:
         CpuDescriptorHandle dst,
         ID3D12Resource* resource,
         const D3D12_SHADER_RESOURCE_VIEW_DESC& desc) noexcept;
+
+    // Milestone 8 expanded format/swizzle/array/buffer descriptor helpers (ADR-038).
+    [[nodiscard]] core::Status create_texture2d_srv_ex(
+        CpuDescriptorHandle dst,
+        ID3D12Resource* resource,
+        GuestTextureFormat view_format,
+        ShaderChannelSwizzle swizzle = ShaderChannelSwizzle::identity(),
+        std::uint32_t most_detailed_mip = 0,
+        std::uint32_t mip_levels = 0xFFFFFFFFu) noexcept;
+
+    [[nodiscard]] core::Status create_texture2d_array_srv(
+        CpuDescriptorHandle dst,
+        ID3D12Resource* resource,
+        GuestTextureFormat view_format,
+        std::uint32_t first_array_slice,
+        std::uint32_t array_size,
+        ShaderChannelSwizzle swizzle = ShaderChannelSwizzle::identity(),
+        std::uint32_t most_detailed_mip = 0,
+        std::uint32_t mip_levels = 0xFFFFFFFFu) noexcept;
+
+    [[nodiscard]] core::Status create_byte_address_buffer_srv(
+        CpuDescriptorHandle dst,
+        ID3D12Resource* resource,
+        std::uint32_t first_element_u32,
+        std::uint32_t num_u32_elements) noexcept;
+
+    [[nodiscard]] core::Status create_byte_address_buffer_uav(
+        CpuDescriptorHandle dst,
+        ID3D12Resource* resource,
+        std::uint32_t first_element_u32,
+        std::uint32_t num_u32_elements) noexcept;
+
+    [[nodiscard]] core::Status create_structured_buffer_srv(
+        CpuDescriptorHandle dst,
+        ID3D12Resource* resource,
+        std::uint32_t num_elements,
+        std::uint32_t stride_bytes,
+        std::uint64_t first_element = 0) noexcept;
+
+    [[nodiscard]] core::Status create_structured_buffer_uav(
+        CpuDescriptorHandle dst,
+        ID3D12Resource* resource,
+        std::uint32_t num_elements,
+        std::uint32_t stride_bytes,
+        std::uint64_t first_element = 0) noexcept;
 
     [[nodiscard]] core::Status create_rtv(
         CpuDescriptorHandle dst,

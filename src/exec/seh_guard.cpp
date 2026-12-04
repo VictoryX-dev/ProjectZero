@@ -9,6 +9,7 @@
 #include <Windows.h>
 
 #include <cstdint>
+#include <cstring>
 
 namespace pz::exec::detail {
 
@@ -18,6 +19,10 @@ struct SehInvokeRawResult {
     std::uint64_t return_value{0};
     std::uint32_t unwound_frame_count{0};
     bool guest_frame_observed_in_walk{false};
+    std::uint64_t faulting_rva{0};
+    std::uint8_t faulting_instruction_bytes[16]{};
+    std::uint8_t faulting_instruction_byte_count{0};
+    bool is_unsupported_cpu_instruction{false};
 };
 
 namespace {
@@ -30,7 +35,40 @@ LONG seh_exception_filter(
     if (out != nullptr) {
         out->faulted = true;
         if (ep != nullptr && ep->ExceptionRecord != nullptr) {
-            out->exception_code = static_cast<std::uint32_t>(ep->ExceptionRecord->ExceptionCode);
+            const DWORD code = ep->ExceptionRecord->ExceptionCode;
+            out->exception_code = static_cast<std::uint32_t>(code);
+            if (code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION) {
+                out->is_unsupported_cpu_instruction = true;
+            }
+        }
+
+        // Capture faulting RVA and up to 16 instruction bytes when RIP lies inside mapped module bounds.
+        if (ep != nullptr && ep->ContextRecord != nullptr) {
+            const auto fault_rip = static_cast<std::uintptr_t>(ep->ContextRecord->Rip);
+            if (fault_rip >= module_base && fault_rip < module_end) {
+                out->faulting_rva = static_cast<std::uint64_t>(fault_rip - module_base);
+                const std::uintptr_t avail = module_end - fault_rip;
+                const std::size_t to_copy = (avail < 16u) ? static_cast<std::size_t>(avail) : 16u;
+                // Only copy bytes if faulting address is readable/executable within the mapped module.
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (VirtualQuery(reinterpret_cast<LPCVOID>(fault_rip), &mbi, sizeof(mbi)) == sizeof(mbi) &&
+                    mbi.State == MEM_COMMIT &&
+                    (mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_READONLY | PAGE_READWRITE)) != 0u) {
+                    const std::uintptr_t region_end =
+                        reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                    const std::size_t safe_copy =
+                        (fault_rip + to_copy <= region_end)
+                            ? to_copy
+                            : static_cast<std::size_t>(region_end - fault_rip);
+                    if (safe_copy > 0u) {
+                        std::memcpy(
+                            out->faulting_instruction_bytes,
+                            reinterpret_cast<const void*>(fault_rip),
+                            safe_copy);
+                        out->faulting_instruction_byte_count = static_cast<std::uint8_t>(safe_copy);
+                    }
+                }
+            }
         }
 
         // 1. Walk faulting CONTEXT directly with RtlLookupFunctionEntry + RtlVirtualUnwind

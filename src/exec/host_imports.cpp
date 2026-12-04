@@ -64,9 +64,69 @@ core::Result<core::HostVirtAddr> HostImportRegistry::resolve(
     return sym_it->second;
 }
 
+core::Status HostImportRegistry::register_ordinal(
+    std::string_view module_name,
+    std::uint16_t ordinal,
+    core::HostVirtAddr function_address) {
+    if (module_name.empty() || ordinal == 0u || function_address.value() == 0) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "module_name, ordinal, and function_address must be non-empty/non-zero"));
+    }
+
+    std::unique_lock lock(mutex_);
+    auto mod_it = module_ordinals_.find(module_name);
+    if (mod_it == module_ordinals_.end()) {
+        mod_it = module_ordinals_.emplace(std::string{module_name}, OrdinalMap{}).first;
+    }
+
+    auto& ord_map = mod_it->second;
+    const auto ord_it = ord_map.find(ordinal);
+    if (ord_it == ord_map.end()) {
+        ord_map.emplace(ordinal, function_address);
+        ++total_ordinal_count_;
+    } else {
+        ord_it->second = function_address;
+    }
+
+    return core::Status{};
+}
+
+core::Result<core::HostVirtAddr> HostImportRegistry::resolve_ordinal(
+    std::string_view module_name,
+    std::uint16_t ordinal) const noexcept {
+    if (module_name.empty() || ordinal == 0u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "module_name and ordinal must be non-empty/non-zero"));
+    }
+
+    std::shared_lock lock(mutex_);
+    const auto mod_it = module_ordinals_.find(module_name);
+    if (mod_it == module_ordinals_.end()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::UnsupportedFeature,
+            "import module has no registered ordinal table in HostImportRegistry"));
+    }
+
+    const auto ord_it = mod_it->second.find(ordinal);
+    if (ord_it == mod_it->second.end()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::UnsupportedFeature,
+            "import ordinal is not registered in HostImportRegistry"));
+    }
+
+    return ord_it->second;
+}
+
 std::size_t HostImportRegistry::registered_count() const noexcept {
     std::shared_lock lock(mutex_);
     return total_count_;
+}
+
+std::size_t HostImportRegistry::registered_ordinal_count() const noexcept {
+    std::shared_lock lock(mutex_);
+    return total_ordinal_count_;
 }
 
 }  // namespace pz::exec

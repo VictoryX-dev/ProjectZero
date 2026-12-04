@@ -1,6 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "pz/memory/memory_budget.hpp"
 
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#include <Psapi.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -171,6 +183,83 @@ void MemoryBudgetTracker::record_alias_mapping(core::ByteSize bytes) noexcept {
 void MemoryBudgetTracker::release_alias_mapping(core::ByteSize bytes) noexcept {
     sub_saturating(active_alias_views_, 1);
     sub_saturating(aliased_mapping_, bytes.value());
+}
+
+void MemoryBudgetTracker::record_mapped_bytes(core::ByteSize bytes) noexcept {
+    if (bytes.value() != 0ULL) {
+        explicit_mapped_bytes_.fetch_add(bytes.value(), std::memory_order_acq_rel);
+    }
+}
+
+void MemoryBudgetTracker::release_mapped_bytes(core::ByteSize bytes) noexcept {
+    sub_saturating(explicit_mapped_bytes_, bytes.value());
+}
+
+void MemoryBudgetTracker::record_active_cpu_access(
+    core::ByteSize bytes,
+    std::uint64_t touch_checksum) noexcept {
+    if (bytes.value() != 0ULL) {
+        active_cpu_bytes_.fetch_add(bytes.value(), std::memory_order_acq_rel);
+    }
+    if (touch_checksum != 0ULL) {
+        active_cpu_checksum_.fetch_xor(touch_checksum, std::memory_order_acq_rel);
+    }
+}
+
+void MemoryBudgetTracker::record_active_gpu_access(
+    core::ByteSize bytes,
+    std::uint64_t touch_checksum) noexcept {
+    if (bytes.value() != 0ULL) {
+        active_gpu_bytes_.fetch_add(bytes.value(), std::memory_order_acq_rel);
+    }
+    if (touch_checksum != 0ULL) {
+        active_gpu_checksum_.fetch_xor(touch_checksum, std::memory_order_acq_rel);
+    }
+}
+
+void MemoryBudgetTracker::reset_active_access_window() noexcept {
+    active_cpu_bytes_.store(0ULL, std::memory_order_release);
+    active_gpu_bytes_.store(0ULL, std::memory_order_release);
+    active_cpu_checksum_.store(0ULL, std::memory_order_release);
+    active_gpu_checksum_.store(0ULL, std::memory_order_release);
+}
+
+MemoryFootprintSnapshot MemoryBudgetTracker::footprint_snapshot(
+    std::uint64_t resident_gpu_heap_bytes,
+    std::uint64_t dxgi_vram_usage_bytes,
+    std::uint64_t gpu_mapped_bytes,
+    std::uint64_t gpu_reserved_heap_bytes) const noexcept {
+    MemoryFootprintSnapshot fp{};
+
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    if (K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+            sizeof(pmc)) != FALSE) {
+        fp.process_working_set_bytes = static_cast<std::uint64_t>(pmc.WorkingSetSize);
+        fp.process_private_bytes = static_cast<std::uint64_t>(pmc.PrivateUsage);
+    }
+
+    const std::uint64_t va_res = guest_va_reserved_.load(std::memory_order_acquire);
+    const std::uint64_t phys_commit = committed_physical_backing_.load(std::memory_order_acquire);
+    const std::uint64_t staging_commit = temporary_staging_.load(std::memory_order_acquire);
+    const std::uint64_t alias_mapped = aliased_mapping_.load(std::memory_order_acquire);
+    const std::uint64_t exp_mapped = explicit_mapped_bytes_.load(std::memory_order_acquire);
+
+    fp.dxgi_vram_usage_bytes = dxgi_vram_usage_bytes;
+    fp.reserved_bytes = va_res + gpu_reserved_heap_bytes;
+    fp.committed_bytes = phys_commit + staging_commit;
+    fp.resident_bytes =
+        ((resident_gpu_heap_bytes > 0ULL) ? resident_gpu_heap_bytes : dxgi_vram_usage_bytes) +
+        fp.process_working_set_bytes;
+    fp.mapped_bytes = alias_mapped + exp_mapped + gpu_mapped_bytes;
+    fp.cpu_active_bytes = active_cpu_bytes_.load(std::memory_order_acquire);
+    fp.gpu_active_bytes = active_gpu_bytes_.load(std::memory_order_acquire);
+    fp.actively_accessed_bytes = fp.cpu_active_bytes + fp.gpu_active_bytes;
+    fp.cpu_touch_checksum = active_cpu_checksum_.load(std::memory_order_acquire);
+    fp.gpu_touch_checksum = active_gpu_checksum_.load(std::memory_order_acquire);
+    return fp;
 }
 
 MemoryBudgetSnapshot MemoryBudgetTracker::snapshot() const noexcept {

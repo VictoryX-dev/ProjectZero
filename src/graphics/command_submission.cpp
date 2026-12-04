@@ -270,6 +270,18 @@ public:
         ++command_count_;
     }
 
+    void set_blend_factor(const float rgba[4]) noexcept override {
+        if (rgba != nullptr) {
+            cmd_->OMSetBlendFactor(rgba);
+            ++command_count_;
+        }
+    }
+
+    void set_stencil_ref(std::uint32_t stencil_ref) noexcept override {
+        cmd_->OMSetStencilRef(stencil_ref);
+        ++command_count_;
+    }
+
     void set_viewport_and_scissor(
         const D3D12_VIEWPORT& viewport,
         const D3D12_RECT& scissor) noexcept override {
@@ -406,6 +418,8 @@ public:
         SetComputeCbv,
         SetGraphicsCbv,
         SetRenderTargets,
+        SetBlendFactor,
+        SetStencilRef,
         SetViewportScissor,
         SetVertexBuffers,
         SetIndexBuffer,
@@ -663,6 +677,23 @@ public:
             p.dsv = *dsv;
         }
         append_pod(Op::SetRenderTargets, p);
+        ++command_count_;
+    }
+
+    void set_blend_factor(const float rgba[4]) noexcept override {
+        if (rgba == nullptr) {
+            return;
+        }
+        struct Payload {
+            float rgba[4];
+        };
+        Payload p{{rgba[0], rgba[1], rgba[2], rgba[3]}};
+        append_pod(Op::SetBlendFactor, p);
+        ++command_count_;
+    }
+
+    void set_stencil_ref(std::uint32_t stencil_ref) noexcept override {
+        append_pod(Op::SetStencilRef, stencil_ref);
         ++command_count_;
     }
 
@@ -1107,6 +1138,19 @@ private:
                 sink_.set_render_targets(
                     std::span<const D3D12_CPU_DESCRIPTOR_HANDLE>{p.rtvs, p.count},
                     p.has_dsv ? &p.dsv : nullptr);
+                break;
+            }
+            case Op::SetBlendFactor: {
+                struct Payload { float rgba[4]; };
+                Payload p{};
+                std::memcpy(&p, data, sizeof(p));
+                sink_.set_blend_factor(p.rgba);
+                break;
+            }
+            case Op::SetStencilRef: {
+                std::uint32_t ref = 0;
+                std::memcpy(&ref, data, sizeof(ref));
+                sink_.set_stencil_ref(ref);
                 break;
             }
             case Op::SetViewportScissor: {

@@ -99,6 +99,23 @@ struct MemoryBudgetSnapshot {
     std::uint64_t active_alias_view_count{0};
 };
 
+// ADR-041: Explicit 5-category memory telemetry separating virtual reservation, OS commit,
+// hardware residency, active CPU/VA mapping, and verified actively-accessed working data.
+struct MemoryFootprintSnapshot {
+    std::uint64_t reserved_bytes{0};
+    std::uint64_t committed_bytes{0};
+    std::uint64_t resident_bytes{0};
+    std::uint64_t mapped_bytes{0};
+    std::uint64_t actively_accessed_bytes{0};
+    std::uint64_t cpu_active_bytes{0};
+    std::uint64_t gpu_active_bytes{0};
+    std::uint64_t cpu_touch_checksum{0};
+    std::uint64_t gpu_touch_checksum{0};
+    std::uint64_t process_working_set_bytes{0};
+    std::uint64_t process_private_bytes{0};
+    std::uint64_t dxgi_vram_usage_bytes{0};
+};
+
 class MemoryBudgetTracker {
 public:
     explicit MemoryBudgetTracker(const MemoryBudgetConfig& config = {}) noexcept;
@@ -124,7 +141,23 @@ public:
     void record_alias_mapping(core::ByteSize bytes) noexcept;
     void release_alias_mapping(core::ByteSize bytes) noexcept;
 
+    void record_mapped_bytes(core::ByteSize bytes) noexcept;
+    void release_mapped_bytes(core::ByteSize bytes) noexcept;
+
+    void record_active_cpu_access(core::ByteSize bytes, std::uint64_t touch_checksum = 0) noexcept;
+    void record_active_gpu_access(core::ByteSize bytes, std::uint64_t touch_checksum = 0) noexcept;
+    void reset_active_access_window() noexcept;
+
+    [[nodiscard]] const MemoryBudgetConfig& config() const noexcept { return config_; }
     [[nodiscard]] MemoryBudgetSnapshot snapshot() const noexcept;
+
+    // Captures all 5 memory categories combining tracked guest/CPU/GPU counters with live
+    // Win32 process WorkingSet/PrivateUsage and caller-provided GPU residency/DXGI metrics.
+    [[nodiscard]] MemoryFootprintSnapshot footprint_snapshot(
+        std::uint64_t resident_gpu_heap_bytes = 0,
+        std::uint64_t dxgi_vram_usage_bytes = 0,
+        std::uint64_t gpu_mapped_bytes = 0,
+        std::uint64_t gpu_reserved_heap_bytes = 0) const noexcept;
 
 private:
     MemoryBudgetConfig config_{};
@@ -141,6 +174,11 @@ private:
     std::atomic<std::uint64_t> aliased_mapping_{0};
     std::atomic<std::uint64_t> peak_aliased_mapping_{0};
     std::atomic<std::uint64_t> active_alias_views_{0};
+    std::atomic<std::uint64_t> explicit_mapped_bytes_{0};
+    std::atomic<std::uint64_t> active_cpu_bytes_{0};
+    std::atomic<std::uint64_t> active_gpu_bytes_{0};
+    std::atomic<std::uint64_t> active_cpu_checksum_{0};
+    std::atomic<std::uint64_t> active_gpu_checksum_{0};
 };
 
 }  // namespace pz::memory

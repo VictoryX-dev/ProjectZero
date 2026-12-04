@@ -98,6 +98,7 @@ struct PeLoadConfigMetadata {
 
 struct PeFeatureSupport {
     bool supported_for_execution{true};
+    bool supported_with_extended_loader{true};
     std::string_view unsupported_reason{};
     bool relocs_stripped{false};
     bool has_relocations{false};
@@ -114,6 +115,7 @@ struct PeFeatureSupport {
 };
 
 struct ParsedPeImage {
+    bool is_dll{false};
     std::uint64_t preferred_image_base{0};
     std::uint32_t size_of_image{0};
     std::uint32_t size_of_headers{0};

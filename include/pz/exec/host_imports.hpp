@@ -69,15 +69,41 @@ public:
         std::string_view module_name,
         std::string_view symbol_name) const noexcept;
 
+    [[nodiscard]] core::Status register_ordinal(
+        std::string_view module_name,
+        std::uint16_t ordinal,
+        core::HostVirtAddr function_address);
+
+    template <typename FnPtr>
+        requires std::is_pointer_v<FnPtr>
+    [[nodiscard]] core::Status register_typed_ordinal(
+        std::string_view module_name,
+        std::uint16_t ordinal,
+        FnPtr fn) {
+        return register_ordinal(
+            module_name,
+            ordinal,
+            core::HostVirtAddr{reinterpret_cast<std::uintptr_t>(fn)});
+    }
+
+    [[nodiscard]] core::Result<core::HostVirtAddr> resolve_ordinal(
+        std::string_view module_name,
+        std::uint16_t ordinal) const noexcept;
+
     [[nodiscard]] std::size_t registered_count() const noexcept;
+    [[nodiscard]] std::size_t registered_ordinal_count() const noexcept;
 
 private:
     using SymbolMap = std::map<std::string, core::HostVirtAddr, std::less<>>;
     using ModuleMap = std::map<std::string, SymbolMap, detail::AsciiICaseLess>;
+    using OrdinalMap = std::map<std::uint16_t, core::HostVirtAddr>;
+    using ModuleOrdinalMap = std::map<std::string, OrdinalMap, detail::AsciiICaseLess>;
 
     mutable memory::ContentionSharedMutex mutex_{};
     ModuleMap modules_{};
+    ModuleOrdinalMap module_ordinals_{};
     std::size_t total_count_{0};
+    std::size_t total_ordinal_count_{0};
 };
 
 #if defined(_MSC_VER)

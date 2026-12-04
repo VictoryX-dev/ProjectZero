@@ -95,6 +95,17 @@ struct FrameTelemetrySample {
     std::uint32_t parallel_command_lists{1};
     std::uint32_t audio_quanta_mixed{0};
     std::uint32_t audio_underruns{0};
+
+    // Milestone 8 5-category memory, placed-heap fragmentation & compatibility diagnostics (ADR-041)
+    std::uint64_t mem_reserved_bytes{0};
+    std::uint64_t mem_committed_bytes{0};
+    std::uint64_t mem_resident_bytes{0};
+    std::uint64_t mem_mapped_bytes{0};
+    std::uint64_t mem_actively_accessed_bytes{0};
+    std::uint64_t heap_free_bytes{0};
+    std::uint64_t heap_largest_free_block_bytes{0};
+    double heap_external_fragmentation_ratio{0.0};
+    std::uint64_t compat_diagnostic_count{0};
 };
 
 // Optional zero-dependency compile-time Tracy C-API hook seam (ADR-031):

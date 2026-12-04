@@ -33,6 +33,9 @@ set(PZ_CORE_SOURCES
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/core/compatibility_matrix.cpp")
     list(APPEND PZ_CORE_SOURCES src/core/compatibility_matrix.cpp)
 endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/core/compatibility_diagnostics.cpp")
+    list(APPEND PZ_CORE_SOURCES src/core/compatibility_diagnostics.cpp)
+endif()
 add_library(pz_core STATIC ${PZ_CORE_SOURCES})
 target_include_directories(pz_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -392,10 +395,17 @@ endif()
 # Milestone 7: Extended System Services (pz_services: InputService & AudioService)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/services/input_service.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/services/audio_service.cpp")
-    add_library(pz_services STATIC
+    set(PZ_SERVICES_SOURCES
         src/services/input_service.cpp
         src/services/audio_service.cpp
     )
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/services/save_container.cpp")
+        list(APPEND PZ_SERVICES_SOURCES src/services/save_container.cpp)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/services/system_services.cpp")
+        list(APPEND PZ_SERVICES_SOURCES src/services/system_services.cpp)
+    endif()
+    add_library(pz_services STATIC ${PZ_SERVICES_SOURCES})
     target_link_libraries(pz_services PUBLIC
         pz_core
     )
@@ -429,6 +439,15 @@ if(TARGET pz_kernel
     )
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/gpu_residency.cpp")
         list(APPEND PZ_GRAPHICS_SOURCES src/graphics/gpu_residency.cpp)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/shader_translation.cpp")
+        list(APPEND PZ_GRAPHICS_SOURCES src/graphics/shader_translation.cpp)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/format_compatibility.cpp")
+        list(APPEND PZ_GRAPHICS_SOURCES src/graphics/format_compatibility.cpp)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/differential_validator.cpp")
+        list(APPEND PZ_GRAPHICS_SOURCES src/graphics/differential_validator.cpp)
     endif()
 
     add_library(pz_graphics STATIC ${PZ_GRAPHICS_SOURCES})
@@ -644,5 +663,99 @@ if(TARGET pz_kernel
         )
         pz_set_compiler_warnings(pz_m7_benchmarks)
         pz_configure_sanitizers(pz_m7_benchmarks)
+    endif()
+
+    # Milestone 8: GuestApplicationHarness, Complex App Runner, M8 Tests & M8 Benchmarks
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/guest_app_harness.cpp")
+        add_library(pz_m8_app_harness STATIC
+            src/app/guest_app_harness.cpp
+        )
+        add_dependencies(pz_m8_app_harness
+            pz_generated_shaders
+            pz_tls_donor_0 pz_tls_donor_1 pz_tls_donor_2 pz_tls_donor_3
+            pz_tls_donor_4 pz_tls_donor_5 pz_tls_donor_6 pz_tls_donor_7
+        )
+        target_include_directories(pz_m8_app_harness PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        target_link_libraries(pz_m8_app_harness PUBLIC
+            pz_graphics
+        )
+        target_compile_definitions(pz_m8_app_harness PUBLIC
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+            PZ_TLS_DONOR_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+        )
+        pz_set_compiler_warnings(pz_m8_app_harness)
+        pz_configure_sanitizers(pz_m8_app_harness)
+    endif()
+
+    if(TARGET pz_m8_app_harness AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/m8_complex_app_runner.cpp")
+        add_executable(pz_m8_complex_app_runner
+            src/app/m8_complex_app_runner.cpp
+        )
+        if(TARGET payload_m8_complex_app)
+            add_dependencies(pz_m8_complex_app_runner payload_m8_complex_app payload_m8_engine_lib)
+        endif()
+        target_link_libraries(pz_m8_complex_app_runner PRIVATE
+            pz_m8_app_harness
+            psapi
+        )
+        pz_set_compiler_warnings(pz_m8_complex_app_runner)
+        pz_configure_sanitizers(pz_m8_complex_app_runner)
+    endif()
+
+    if(PZ_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/m8/m8_shader_ir_and_pipeline_tests.cpp")
+        set(PZ_M8_TEST_SOURCES
+            tests/m8/m8_shader_ir_and_pipeline_tests.cpp
+        )
+        foreach(m8_test_src
+            tests/m8/m8_formats_render_and_diff_tests.cpp
+            tests/m8/m8_exe_imports_save_diag_tests.cpp
+            tests/m8/m8_multigb_memory_and_app_gate_tests.cpp
+        )
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${m8_test_src}")
+                list(APPEND PZ_M8_TEST_SOURCES "${m8_test_src}")
+            endif()
+        endforeach()
+        add_executable(pz_m8_tests ${PZ_M8_TEST_SOURCES})
+        if(TARGET payload_m8_illegal_insn)
+            add_dependencies(pz_m8_tests payload_m8_illegal_insn)
+        endif()
+        if(TARGET payload_m8_complex_app)
+            add_dependencies(pz_m8_tests payload_m8_complex_app payload_m8_engine_lib)
+        endif()
+        target_include_directories(pz_m8_tests PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        if(TARGET pz_m8_app_harness)
+            target_link_libraries(pz_m8_tests PRIVATE pz_m8_app_harness)
+        else()
+            target_link_libraries(pz_m8_tests PRIVATE pz_graphics)
+        endif()
+        target_link_libraries(pz_m8_tests PRIVATE GTest::gtest_main)
+        target_compile_definitions(pz_m8_tests PRIVATE
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+            PZ_TLS_DONOR_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+        )
+        pz_set_compiler_warnings(pz_m8_tests)
+        pz_configure_sanitizers(pz_m8_tests)
+        gtest_discover_tests(pz_m8_tests)
+    endif()
+
+    if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/m8_compat_memory_bench.cpp")
+        add_executable(pz_m8_benchmarks
+            benchmarks/m8_compat_memory_bench.cpp
+        )
+        add_dependencies(pz_m8_benchmarks pz_generated_shaders)
+        target_include_directories(pz_m8_benchmarks PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        target_link_libraries(pz_m8_benchmarks PRIVATE
+            pz_graphics
+            psapi
+        )
+        pz_set_compiler_warnings(pz_m8_benchmarks)
+        pz_configure_sanitizers(pz_m8_benchmarks)
     endif()
 endif()

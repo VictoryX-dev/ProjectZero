@@ -193,9 +193,6 @@ To guarantee **zero merge conflicts** and **strict isolation from the GitHub pre
 | Worker | Model | Exclusive File Ownership |
 | :--- | :--- | :--- |
 
-### Forbidden Paths (External Presentation Agent — DO NOT TOUCH)
-`.github/**`, `README.md`, `CHANGELOG.md`, `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `SUPPORT.md`, and internal `project governance documentation`.
-
 ### Exit Criteria
 1. Zero warnings (`/W4 /WX`) and `100%` passing CTest + 5× stress repeats across `msvc-debug`, `msvc-release`, `msvc-relwithdebinfo`, and `msvc-asan` for **all M1–M7 test suites** (`0` M1–M6 test regressions).
 2. `0` D3D12 Debug Layer / GBV errors and `0` live D3D12/DXGI/OS handle or memory leaks.

@@ -1699,6 +1699,59 @@ GpuMemoryMetrics GpuMemoryManager::metrics() const noexcept {
     return m;
 }
 
+GpuHeapFragmentationStats GpuMemoryManager::fragmentation_stats() const noexcept {
+    GpuHeapFragmentationStats s{};
+    if (!impl_) {
+        return s;
+    }
+    std::unique_lock lock{impl_->mutex};
+    s.placed_heap_count = static_cast<std::uint32_t>(impl_->placed_heaps.size());
+    s.total_heap_capacity_bytes = impl_->persistent_heap_reserved_bytes;
+    s.total_in_use_bytes = impl_->placed_in_use_bytes;
+    for (const auto& h : impl_->placed_heaps) {
+        for (const auto& fr : h.free_ranges) {
+            s.total_free_bytes += fr.size;
+            s.largest_free_contiguous_bytes = (std::max)(s.largest_free_contiguous_bytes, fr.size);
+            ++s.free_block_count;
+        }
+    }
+    if (s.total_free_bytes > 0ULL) {
+        s.external_fragmentation_ratio =
+            1.0 - (static_cast<double>(s.largest_free_contiguous_bytes) /
+                   static_cast<double>(s.total_free_bytes));
+    }
+    return s;
+}
+
+memory::MemoryFootprintSnapshot GpuMemoryManager::memory_footprint(
+    std::uint64_t resident_gpu_heap_bytes) const noexcept {
+    if (!impl_) {
+        return {};
+    }
+    std::uint64_t gpu_reserved_heaps = 0;
+    std::uint64_t gpu_mapped = 0;
+    {
+        std::unique_lock lock{impl_->mutex};
+        gpu_reserved_heaps = impl_->persistent_heap_reserved_bytes;
+        gpu_mapped = impl_->upload_ring_capacity;
+        for (const auto& [k, rec] : impl_->resources) {
+            (void)k;
+            if (rec.mapped_cpu_ptr != nullptr) {
+                gpu_mapped += rec.aligned_size_bytes;
+            }
+        }
+    }
+    std::uint64_t dxgi_usage = 0;
+    if (const auto dxgi = impl_->device.query_dxgi_memory_budget(); dxgi.has_value()) {
+        dxgi_usage = dxgi->local_current_usage_bytes;
+    }
+    return impl_->budget.footprint_snapshot(
+        resident_gpu_heap_bytes,
+        dxgi_usage,
+        gpu_mapped,
+        gpu_reserved_heaps);
+}
+
 void GpuMemoryManager::shutdown() noexcept {
     if (impl_) {
         impl_->shutdown_internal();

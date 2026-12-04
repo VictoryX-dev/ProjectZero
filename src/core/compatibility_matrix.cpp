@@ -7,7 +7,7 @@ namespace pz::core {
 
 namespace {
 
-constexpr std::array<CompatibilityFeatureEntry, 31> kCompatibilityMatrix{{
+constexpr std::array<CompatibilityFeatureEntry, 43> kCompatibilityMatrix{{
     // --- CpuExecutionAndAbi ---
     {
         .id = "exec.win64_native_abi",
@@ -28,13 +28,22 @@ constexpr std::array<CompatibilityFeatureEntry, 31> kCompatibilityMatrix{{
         .verified_by_test = "pz_exec_tests: UnwindAndSehTest.*",
     },
     {
+        .id = "exec.illegal_or_priv_cpu_instruction",
+        .domain = CompatibilityDomain::CpuExecutionAndAbi,
+        .feature_name = "Illegal or Privileged x86-64 Instructions (UD2 / Ring-0 Opcodes)",
+        .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Caught by SEH guard (0xC000001D / 0xC0000096); records faulting RVA + up to 16 instruction bytes into CompatibilityDiagnostics (ADR-039).",
+        .verified_by_test = "pz_m8_tests: M8ExeImportsSaveDiagTest.*",
+    },
+    {
         .id = "exec.static_tls_well_formed",
         .domain = CompatibilityDomain::CpuExecutionAndAbi,
         .feature_name = "PE32+ Static TLS (__declspec(thread) + PIMAGE_TLS_CALLBACK)",
         .support_level = CompatibilitySupportLevel::SupportedWithConstraints,
         .rejection_category = ErrorCategory::UnsupportedFeature,
         .notes = "OS-sanctioned 8-slot host donor bank (<= 64 KiB, <= 64 B align, dedicated non-exec .tls section). Zero gs:[58h]/TEB writes or .text patching (ADR-032).",
-        .verified_by_test = "pz_m7_tests: StaticTlsAndCompatTest.*",
+        .verified_by_test = "pz_m7_tests: M7StaticTlsAndCompatTest.*",
     },
     {
         .id = "exec.static_tls_malformed_or_merged",
@@ -48,13 +57,22 @@ constexpr std::array<CompatibilityFeatureEntry, 31> kCompatibilityMatrix{{
 
     // --- PeModuleLoader ---
     {
+        .id = "pe.exe_and_multi_module_dll_linking",
+        .domain = CompatibilityDomain::PeModuleLoader,
+        .feature_name = "PE32+ .exe Entry-Point Execution & Cross-Module Guest .dll Linking",
+        .support_level = CompatibilitySupportLevel::Supported,
+        .rejection_category = ErrorCategory::InvalidState,
+        .notes = "Supports PE32+ .exe (!is_dll) and .dll images, export_module_symbols_to_registry, and dependency ref-counting blocking premature provider unload (ADR-039).",
+        .verified_by_test = "pz_m8_tests: M8ExeImportsSaveDiagTest.*",
+    },
+    {
         .id = "pe.wx_sections",
         .domain = CompatibilityDomain::PeModuleLoader,
         .feature_name = "Writable + Executable (W+X) PE Sections",
         .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
         .rejection_category = ErrorCategory::UnsupportedFeature,
         .notes = "Strict W^X enforcement (ADR-014): no section may be simultaneously writable and executable.",
-        .verified_by_test = "pz_exec_tests: PeParserTest.RejectsUnsupportedFeaturesDeterministically",
+        .verified_by_test = "pz_exec_tests: PeParserTest.UnsupportedFeatureMatrixDetection",
     },
     {
         .id = "pe.clr_managed",
@@ -63,7 +81,7 @@ constexpr std::array<CompatibilityFeatureEntry, 31> kCompatibilityMatrix{{
         .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
         .rejection_category = ErrorCategory::UnsupportedFeature,
         .notes = "Only native unmanaged AMD64 PE32+ modules are supported.",
-        .verified_by_test = "pz_exec_tests: PeParserTest.RejectsUnsupportedFeaturesDeterministically",
+        .verified_by_test = "pz_exec_tests: PeParserTest.UnsupportedFeatureMatrixDetection",
     },
     {
         .id = "pe.delay_imports",
@@ -72,16 +90,16 @@ constexpr std::array<CompatibilityFeatureEntry, 31> kCompatibilityMatrix{{
         .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
         .rejection_category = ErrorCategory::UnsupportedFeature,
         .notes = "All imports must be eagerly bound through deny-by-default HostImportRegistry.",
-        .verified_by_test = "pz_exec_tests: PeParserTest.RejectsUnsupportedFeaturesDeterministically",
+        .verified_by_test = "pz_exec_tests: PeParserTest.UnsupportedFeatureMatrixDetection",
     },
     {
         .id = "pe.ordinal_imports",
         .domain = CompatibilityDomain::PeModuleLoader,
-        .feature_name = "PE Ordinal-Based Imports",
-        .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
+        .feature_name = "PE Ordinal-Based Imports (Opt-In Validated Ordinals)",
+        .support_level = CompatibilitySupportLevel::SupportedWithConstraints,
         .rejection_category = ErrorCategory::UnsupportedFeature,
-        .notes = "Imports must resolve explicitly by symbol name through HostImportRegistry.",
-        .verified_by_test = "pz_exec_tests: PeParserTest.RejectsUnsupportedFeaturesDeterministically",
+        .notes = "Rejected by default; permitted when ModuleLoadOptions::allow_ordinal_imports=true and explicitly registered via HostImportRegistry::register_ordinal (ADR-039). Unregistered ordinals emit UnresolvedImportSymbol.",
+        .verified_by_test = "pz_m8_tests: M8ExeImportsSaveDiagTest.*",
     },
     {
         .id = "pe.forwarded_exports",
@@ -90,7 +108,7 @@ constexpr std::array<CompatibilityFeatureEntry, 31> kCompatibilityMatrix{{
         .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
         .rejection_category = ErrorCategory::UnsupportedFeature,
         .notes = "Export targets must resolve directly inside the loaded module image.",
-        .verified_by_test = "pz_exec_tests: PeParserTest.RejectsUnsupportedFeaturesDeterministically",
+        .verified_by_test = "pz_exec_tests: PeParserTest.UnsupportedFeatureMatrixDetection",
     },
     {
         .id = "pe.relocations_dir64",
@@ -115,11 +133,11 @@ constexpr std::array<CompatibilityFeatureEntry, 31> kCompatibilityMatrix{{
     {
         .id = "mem.console_pressure_profiles",
         .domain = CompatibilityDomain::MemoryAndCoherency,
-        .feature_name = "Series S (7.6 GB) & Series X (13.5 GB) Guest Budget Pressure Profiles",
+        .feature_name = "Series S (7.6 GB) & Series X (13.5 GB) Multi-GB Profiles & 5-Category Telemetry",
         .support_level = CompatibilitySupportLevel::Supported,
         .rejection_category = ErrorCategory::OutOfMemory,
-        .notes = "Explicit decimal GB vs binary GiB enforcement (ADR-011, ADR-033).",
-        .verified_by_test = "pz_m7_tests: ResidencyAndBudgetTest.*",
+        .notes = "Explicit decimal GB vs binary GiB enforcement + Reserved/Committed/Resident/Mapped/ActivelyAccessed + fragmentation telemetry (ADR-011, ADR-033, ADR-041).",
+        .verified_by_test = "pz_m8_tests: M8MultiGbMemoryAndAppGateTest.*",
     },
     {
         .id = "mem.coherency_6_verified_classes",
@@ -175,7 +193,7 @@ constexpr std::array<CompatibilityFeatureEntry, 31> kCompatibilityMatrix{{
         .support_level = CompatibilitySupportLevel::DeferredToFutureMilestone,
         .rejection_category = ErrorCategory::UnsupportedFeature,
         .notes = "Not implemented; 1:1 OS threads are used for native SEH/TLS compatibility.",
-        .verified_by_test = "pz_m7_tests: StaticTlsAndCompatTest.CompatibilityMatrixCoversAllRejections",
+        .verified_by_test = "pz_m7_tests: M7StaticTlsAndCompatTest.CompatibilityMatrixCoversAllSevenDomainsAndRejections",
     },
 
     // --- StorageAndIo ---
@@ -194,11 +212,65 @@ constexpr std::array<CompatibilityFeatureEntry, 31> kCompatibilityMatrix{{
         .feature_name = "Guest Path Traversal, UNC/Absolute Escape, or Unsandboxed Writes",
         .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
         .rejection_category = ErrorCategory::PermissionDenied,
-        .notes = "Strictly blocked by SandboxedFileSystem canonical containment.",
+        .notes = "Strictly blocked by SandboxedFileSystem and SaveContainerService canonical containment.",
         .verified_by_test = "pz_kernel_tests: FilesystemTest.RejectsTraversalAbsoluteUncAndDirectory",
+    },
+    {
+        .id = "io.transactional_save_containers",
+        .domain = CompatibilityDomain::StorageAndIo,
+        .feature_name = "Sandboxed Quota-Enforced Transactional SaveContainerService",
+        .support_level = CompatibilitySupportLevel::Supported,
+        .rejection_category = ErrorCategory::PermissionDenied,
+        .notes = "Isolated canonical save_root, PZSV FNV-1a64 CRC envelope, FlushFileBuffers + MoveFileExW atomic replace, corruption detection (ADR-040).",
+        .verified_by_test = "pz_m8_tests: M8ExeImportsSaveDiagTest.*",
     },
 
     // --- GraphicsD3d12 ---
+    {
+        .id = "gfx.pzsh_shader_ir_and_dxil",
+        .domain = CompatibilityDomain::GraphicsD3d12,
+        .feature_name = "Clean-Room PZSH Shader IR (VS/PS/CS) -> Live In-Process Signed SM 6.0 DXIL",
+        .support_level = CompatibilitySupportLevel::Supported,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Structural IR verification, reflection, PipelineReconstructor, dynamic dxil.dll+dxcompiler.dll IDxcCompiler3 (-WX -Ges -O3), 128-bit IR cache (ADR-037).",
+        .verified_by_test = "pz_m8_tests: M8ShaderIrAndPipelineTest.*",
+    },
+    {
+        .id = "gfx.unsupported_shader_stages_or_opcodes",
+        .domain = CompatibilityDomain::GraphicsD3d12,
+        .feature_name = "Geometry/Hull/Domain/Mesh/Amplification/Raytracing Shader IR & Unsupported Opcodes (>=0xFF00)",
+        .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Deterministically rejected during IR validation and logged to CompatibilityDiagnostics::UnsupportedShaderConstruct (ADR-037).",
+        .verified_by_test = "pz_m8_tests: M8ShaderIrAndPipelineTest.*",
+    },
+    {
+        .id = "gfx.formats_bc1_bc7_typeless_swizzle",
+        .domain = CompatibilityDomain::GraphicsD3d12,
+        .feature_name = "Color/HDR/BC1-BC7 Formats, Typeless Depth SRVs & 4-Channel Shader Swizzles",
+        .support_level = CompatibilitySupportLevel::Supported,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Enforces 4x4 block alignment & 256-byte row pitch, R32_TYPELESS/R24G8_TYPELESS DSV+SRV aliasing, D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING (ADR-038).",
+        .verified_by_test = "pz_m8_tests: M8FormatsRenderAndDiffTest.*",
+    },
+    {
+        .id = "gfx.planar_video_or_console_tiled_formats",
+        .domain = CompatibilityDomain::GraphicsD3d12,
+        .feature_name = "Planar Video (NV12/P010), ASTC/ETC & Undocumented Console Tiled/Macro-Tiled Textures",
+        .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Deterministically rejected with UnsupportedResourceFormatOrLayout diagnostic (ADR-038).",
+        .verified_by_test = "pz_m8_tests: M8FormatsRenderAndDiffTest.*",
+    },
+    {
+        .id = "gfx.multipass_render_state_and_diff_validator",
+        .domain = CompatibilityDomain::GraphicsD3d12,
+        .feature_name = "Reversed-Z Depth, Front/Back Stencil, MRT, Independent Blend & Differential D3D12 Validation",
+        .support_level = CompatibilitySupportLevel::Supported,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "StrictExactOnly PSO policy (0 fallbacks for correctness), GuestCommandOpcode 17..24, pixel-level differential parity <= 1 ULP vs native D3D12 (ADR-038).",
+        .verified_by_test = "pz_m8_tests: M8FormatsRenderAndDiffTest.*",
+    },
     {
         .id = "gfx.d3d12_multi_queue_sync",
         .domain = CompatibilityDomain::GraphicsD3d12,
@@ -214,17 +286,17 @@ constexpr std::array<CompatibilityFeatureEntry, 31> kCompatibilityMatrix{{
         .feature_name = "Multi-Heap Placed Allocator & Fence-Safe LRU GpuResidencyManager",
         .support_level = CompatibilitySupportLevel::Supported,
         .rejection_category = ErrorCategory::OutOfMemory,
-        .notes = "Priority-aware Evict/MakeResident paging; never evicts in-flight or CriticalPinned heaps (ADR-033).",
+        .notes = "Priority-aware Evict/MakeResident paging; never evicts in-flight or CriticalPinned heaps; transition_cv concurrency safety (ADR-033).",
         .verified_by_test = "pz_m7_tests: ResidencyAndBudgetTest.*",
     },
     {
         .id = "gfx.pipeline_cache_async",
         .domain = CompatibilityDomain::GraphicsD3d12,
-        .feature_name = "128-Bit PipelineCache, ID3D12PipelineLibrary1 & Async Graphics/Compute PSOs",
+        .feature_name = "128-Bit PipelineCache, ID3D12PipelineLibrary1, StrictExactOnly & Async Graphics/Compute PSOs",
         .support_level = CompatibilitySupportLevel::Supported,
         .rejection_category = ErrorCategory::ConfigError,
-        .notes = "Strict vendor/device/driver/FNV-1a64 envelope validation + non-blocking fallback PSO substitution (ADR-028, ADR-035).",
-        .verified_by_test = "pz_m7_tests: ScaleComputePsoTest.*",
+        .notes = "Strict vendor/device/driver/FNV-1a64 envelope validation + StrictExactOnly correctness policy vs DiagnosticLoadingFallback (ADR-028, ADR-035, ADR-038).",
+        .verified_by_test = "pz_m8_tests: M8ShaderIrAndPipelineTest.*",
     },
     {
         .id = "gfx.execute_indirect",
@@ -268,8 +340,8 @@ constexpr std::array<CompatibilityFeatureEntry, 31> kCompatibilityMatrix{{
         .feature_name = "Mesh & Amplification Shader Pipelines (AS/MS)",
         .support_level = CompatibilitySupportLevel::DeferredToFutureMilestone,
         .rejection_category = ErrorCategory::UnsupportedFeature,
-        .notes = "Deferred to future graphics expansion milestone; VS/PS/CS + ExecuteIndirect active.",
-        .verified_by_test = "pz_m7_tests: StaticTlsAndCompatTest.CompatibilityMatrixCoversAllRejections",
+        .notes = "Deferred to Milestone 10; VS/PS/CS + ExecuteIndirect active.",
+        .verified_by_test = "pz_m8_tests: M8ShaderIrAndPipelineTest.*",
     },
     {
         .id = "gfx.enhanced_barriers",
@@ -299,6 +371,42 @@ constexpr std::array<CompatibilityFeatureEntry, 31> kCompatibilityMatrix{{
         .rejection_category = ErrorCategory::None,
         .notes = "Bounded lock-ordered ring mixer, [-1, +1] clamp, clean fallback to NullDeterministic when headless (ADR-036).",
         .verified_by_test = "pz_m7_tests: ServicesAndPacingTest.*",
+    },
+    {
+        .id = "services.system_info",
+        .domain = CompatibilityDomain::SystemServices,
+        .feature_name = "Deterministic SystemInfoService (Console Profile, QPC Clock, User UID, Locale)",
+        .support_level = CompatibilitySupportLevel::Supported,
+        .rejection_category = ErrorCategory::None,
+        .notes = "Provides deterministic virtual console environment queries without leaking host OS state (ADR-040).",
+        .verified_by_test = "pz_m8_tests: M8ExeImportsSaveDiagTest.*",
+    },
+    {
+        .id = "services.compatibility_diagnostics",
+        .domain = CompatibilityDomain::SystemServices,
+        .feature_name = "Unified 7-Category CompatibilityDiagnostics Ring & JSON Export",
+        .support_level = CompatibilitySupportLevel::Supported,
+        .rejection_category = ErrorCategory::None,
+        .notes = "Lock Level 5.80 leaf sink capturing CPU, shader, import, PE, format, command, and fallback diagnostics (ADR-039).",
+        .verified_by_test = "pz_m8_tests: M8ExeImportsSaveDiagTest.*",
+    },
+    {
+        .id = "services.guest_app_6stage_gate",
+        .domain = CompatibilityDomain::SystemServices,
+        .feature_name = "6-Stage Progressive GuestApplicationHarness Integration Gate",
+        .support_level = CompatibilitySupportLevel::Supported,
+        .rejection_category = ErrorCategory::InvalidState,
+        .notes = "Validates clean-room multi-module .exe+.dll guest apps through Load -> Entry -> Services -> Graphics/IR -> First Frame (0 Fallbacks) -> Interactive Loop (ADR-042).",
+        .verified_by_test = "pz_m8_tests: M8MultiGbMemoryAndAppGateTest.*",
+    },
+    {
+        .id = "services.retail_console_containers_and_abi",
+        .domain = CompatibilityDomain::SystemServices,
+        .feature_name = "Retail Console Packaging (XVC/MSIXVC) & Proprietary Console System DLL ABIs",
+        .support_level = CompatibilitySupportLevel::DeferredToFutureMilestone,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Out of scope for clean-room M8; all remaining blockers explicitly documented in docs/architecture/retail-readiness-blockers.md (ADR-007, ADR-042).",
+        .verified_by_test = "pz_m7_tests: M7StaticTlsAndCompatTest.CompatibilityMatrixCoversAllSevenDomainsAndRejections",
     },
 }};
 

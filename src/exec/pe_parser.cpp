@@ -208,68 +208,109 @@ core::Status parse_exports(
         return std::unexpected(core::Error::make(
             core::ErrorCategory::InvalidArgument, "PE export table exceeds safety cap"));
     }
-    if (num_names.value() == 0u) {
-        return core::Status{};
-    }
     if (num_funcs.value() == 0u) {
-        return std::unexpected(core::Error::make(
-            core::ErrorCategory::InvalidArgument, "PE export names present with zero functions"));
+        if (num_names.value() > 0u) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument, "PE export names present with zero functions"));
+        }
+        return core::Status{};
     }
 
     const auto funcs_bytes = core::checked_mul<std::uint64_t>(num_funcs.value(), 4ULL);
-    const auto names_bytes = core::checked_mul<std::uint64_t>(num_names.value(), 4ULL);
-    const auto ords_bytes = core::checked_mul<std::uint64_t>(num_names.value(), 2ULL);
-    if (!funcs_bytes || !names_bytes || !ords_bytes) {
+    if (!funcs_bytes) {
         return std::unexpected(core::Error::make(
-            core::ErrorCategory::ArithmeticOverflow, "PE export table size overflow"));
+            core::ErrorCategory::ArithmeticOverflow, "PE export function table size overflow"));
     }
-
     const auto funcs_off = rva_to_file_offset(
         img, file_bytes.size(), addr_funcs.value(), static_cast<std::uint32_t>(funcs_bytes.value()));
-    const auto names_off = rva_to_file_offset(
-        img, file_bytes.size(), addr_names.value(), static_cast<std::uint32_t>(names_bytes.value()));
-    const auto ords_off = rva_to_file_offset(
-        img, file_bytes.size(), addr_ords.value(), static_cast<std::uint32_t>(ords_bytes.value()));
-    if (!funcs_off || !names_off || !ords_off) {
+    if (!funcs_off) {
         return std::unexpected(core::Error::make(
-            core::ErrorCategory::OutOfBounds, "PE export subtables out of bounds"));
+            core::ErrorCategory::OutOfBounds, "PE export function table out of bounds"));
     }
 
     const std::uint64_t exp_start = dir.virtual_address.value;
     const std::uint64_t exp_end = exp_start + dir.size;
+    std::vector<bool> covered_func(num_funcs.value(), false);
+    img.exports.reserve(num_funcs.value());
 
-    img.exports.reserve(num_names.value());
-    for (std::uint32_t i = 0; i < num_names.value(); ++i) {
-        const auto name_rva = read_pod<std::uint32_t>(file_bytes, names_off.value() + (i * 4ULL));
-        const auto ord_idx = read_pod<std::uint16_t>(file_bytes, ords_off.value() + (i * 2ULL));
-        if (!name_rva || !ord_idx || ord_idx.value() >= num_funcs.value()) {
+    if (num_names.value() > 0u) {
+        const auto names_bytes = core::checked_mul<std::uint64_t>(num_names.value(), 4ULL);
+        const auto ords_bytes = core::checked_mul<std::uint64_t>(num_names.value(), 2ULL);
+        if (!names_bytes || !ords_bytes) {
             return std::unexpected(core::Error::make(
-                core::ErrorCategory::OutOfBounds, "PE export ordinal index out of bounds"));
+                core::ErrorCategory::ArithmeticOverflow, "PE export name/ordinal table size overflow"));
+        }
+        const auto names_off = rva_to_file_offset(
+            img, file_bytes.size(), addr_names.value(), static_cast<std::uint32_t>(names_bytes.value()));
+        const auto ords_off = rva_to_file_offset(
+            img, file_bytes.size(), addr_ords.value(), static_cast<std::uint32_t>(ords_bytes.value()));
+        if (!names_off || !ords_off) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::OutOfBounds, "PE export subtables out of bounds"));
         }
 
-        const auto fn_rva =
-            read_pod<std::uint32_t>(file_bytes, funcs_off.value() + (ord_idx.value() * 4ULL));
+        for (std::uint32_t i = 0; i < num_names.value(); ++i) {
+            const auto name_rva = read_pod<std::uint32_t>(file_bytes, names_off.value() + (i * 4ULL));
+            const auto ord_idx = read_pod<std::uint16_t>(file_bytes, ords_off.value() + (i * 2ULL));
+            if (!name_rva || !ord_idx || ord_idx.value() >= num_funcs.value()) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::OutOfBounds, "PE export ordinal index out of bounds"));
+            }
+
+            const auto fn_rva =
+                read_pod<std::uint32_t>(file_bytes, funcs_off.value() + (ord_idx.value() * 4ULL));
+            if (!fn_rva) {
+                return std::unexpected(fn_rva.error());
+            }
+
+            auto name_str = read_rva_cstr(img, file_bytes, name_rva.value());
+            if (!name_str.has_value()) {
+                return std::unexpected(name_str.error());
+            }
+
+            const bool forwarded =
+                (fn_rva.value() >= exp_start && static_cast<std::uint64_t>(fn_rva.value()) < exp_end);
+            if (forwarded) {
+                img.features.has_forwarded_exports = true;
+            } else if (fn_rva.value() >= img.size_of_image) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::OutOfBounds, "PE export target RVA exceeds SizeOfImage"));
+            }
+
+            covered_func[ord_idx.value()] = true;
+            img.exports.push_back(PeExportSymbol{
+                .name = std::move(name_str.value()),
+                .ordinal = static_cast<std::uint16_t>(base_ord.value() + ord_idx.value()),
+                .target_rva = Rva{fn_rva.value()},
+                .is_forwarded = forwarded,
+            });
+        }
+    }
+
+    // Also include ordinal-only (NONAME) exports from AddressOfFunctions so guest DLLs
+    // exporting symbols solely by ordinal can be linked via HostImportRegistry::register_ordinal.
+    for (std::uint32_t f = 0; f < num_funcs.value(); ++f) {
+        if (covered_func[f]) {
+            continue;
+        }
+        const auto fn_rva = read_pod<std::uint32_t>(file_bytes, funcs_off.value() + (f * 4ULL));
         if (!fn_rva) {
             return std::unexpected(fn_rva.error());
         }
-
-        auto name_str = read_rva_cstr(img, file_bytes, name_rva.value());
-        if (!name_str.has_value()) {
-            return std::unexpected(name_str.error());
+        if (fn_rva.value() == 0u) {
+            continue;
         }
-
         const bool forwarded =
             (fn_rva.value() >= exp_start && static_cast<std::uint64_t>(fn_rva.value()) < exp_end);
         if (forwarded) {
             img.features.has_forwarded_exports = true;
         } else if (fn_rva.value() >= img.size_of_image) {
             return std::unexpected(core::Error::make(
-                core::ErrorCategory::OutOfBounds, "PE export target RVA exceeds SizeOfImage"));
+                core::ErrorCategory::OutOfBounds, "PE ordinal export target RVA exceeds SizeOfImage"));
         }
-
         img.exports.push_back(PeExportSymbol{
-            .name = std::move(name_str.value()),
-            .ordinal = static_cast<std::uint16_t>(base_ord.value() + ord_idx.value()),
+            .name = {},
+            .ordinal = static_cast<std::uint16_t>(base_ord.value() + f),
             .target_rva = Rva{fn_rva.value()},
             .is_forwarded = forwarded,
         });
@@ -881,6 +922,7 @@ core::Result<ParsedPeImage> parse_pe_image(std::span<const std::byte> file_bytes
         }
 
         ParsedPeImage img{};
+        img.is_dll = (coff_chars.value() & 0x2000u) != 0u;
         img.features.relocs_stripped = (coff_chars.value() & kFileRelocsStripped) != 0u;
 
         const auto ep_rva = read_pod<std::uint32_t>(file_bytes, opt_off + 16u);
@@ -1089,27 +1131,35 @@ core::Result<ParsedPeImage> parse_pe_image(std::span<const std::byte> file_bytes
         }
 
         // Evaluate execution feature support matrix cleanly and deterministically.
+        // M3 regression guard: keep supported_for_execution == false for ordinal imports,
+        // while marking supported_with_extended_loader == true when only ordinal imports are present.
         if (img.features.has_wx_section) {
             img.features.supported_for_execution = false;
+            img.features.supported_with_extended_loader = false;
             img.features.unsupported_reason = "PE contains writable and executable (W+X) section";
         } else if (img.features.has_clr_runtime) {
             img.features.supported_for_execution = false;
+            img.features.supported_with_extended_loader = false;
             img.features.unsupported_reason = "CLR/.NET managed PE images are unsupported";
         } else if (img.features.has_static_tls && !img.tls.well_formed_for_static_tls) {
             img.features.supported_for_execution = false;
+            img.features.supported_with_extended_loader = false;
             img.features.unsupported_reason =
                 img.tls.tls_rejection_reason.empty()
                     ? "PE static TLS (.tls) layout is malformed or unsupported"
                     : img.tls.tls_rejection_reason;
         } else if (img.features.has_delay_imports) {
             img.features.supported_for_execution = false;
+            img.features.supported_with_extended_loader = false;
             img.features.unsupported_reason = "PE delay-load imports are unsupported";
-        } else if (img.features.has_ordinal_imports) {
-            img.features.supported_for_execution = false;
-            img.features.unsupported_reason = "PE ordinal-based imports are unsupported";
         } else if (img.features.has_forwarded_exports) {
             img.features.supported_for_execution = false;
+            img.features.supported_with_extended_loader = false;
             img.features.unsupported_reason = "PE forwarded exports are unsupported";
+        } else if (img.features.has_ordinal_imports) {
+            img.features.supported_for_execution = false;
+            img.features.supported_with_extended_loader = true;
+            img.features.unsupported_reason = "PE ordinal-based imports require allow_ordinal_imports=true";
         }
 
         return img;

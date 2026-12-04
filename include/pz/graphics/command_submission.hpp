@@ -125,6 +125,9 @@ public:
         std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> rtvs,
         const D3D12_CPU_DESCRIPTOR_HANDLE* dsv = nullptr) noexcept = 0;
 
+    virtual void set_blend_factor(const float rgba[4]) noexcept = 0;
+    virtual void set_stencil_ref(std::uint32_t stencil_ref) noexcept = 0;
+
     virtual void set_viewport_and_scissor(
         const D3D12_VIEWPORT& viewport,
         const D3D12_RECT& scissor) noexcept = 0;

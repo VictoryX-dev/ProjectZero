@@ -347,6 +347,15 @@ core::Status FrameTelemetryCollector::export_json(
                 << ", \"parallel_cmd_lists\": " << s.parallel_command_lists
                 << ", \"audio_quanta\": " << s.audio_quanta_mixed
                 << ", \"audio_underruns\": " << s.audio_underruns
+                << ", \"mem_reserved_bytes\": " << s.mem_reserved_bytes
+                << ", \"mem_committed_bytes\": " << s.mem_committed_bytes
+                << ", \"mem_resident_bytes\": " << s.mem_resident_bytes
+                << ", \"mem_mapped_bytes\": " << s.mem_mapped_bytes
+                << ", \"mem_actively_accessed_bytes\": " << s.mem_actively_accessed_bytes
+                << ", \"heap_free_bytes\": " << s.heap_free_bytes
+                << ", \"heap_largest_free_block_bytes\": " << s.heap_largest_free_block_bytes
+                << ", \"heap_ext_frag_ratio\": " << s.heap_external_fragmentation_ratio
+                << ", \"compat_diag_count\": " << s.compat_diagnostic_count
                 << "}" << (i + 1u < recent.size() ? "," : "") << "\n";
         }
         ofs << "  ]\n";

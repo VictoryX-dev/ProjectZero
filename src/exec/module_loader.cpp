@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "pz/core/checked_math.hpp"
+#include "pz/core/compatibility_diagnostics.hpp"
 #include "pz/core/scope.hpp"
 #include "pz/exec/security_policy.hpp"
 
@@ -360,23 +361,42 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
         }
         const ParsedPeImage& parsed = parsed_res.value();
 
-        if (!parsed.features.supported_for_execution) {
+        const bool supported_by_loader =
+            parsed.features.supported_for_execution ||
+            (options.allow_ordinal_imports && parsed.features.supported_with_extended_loader);
+        if (!supported_by_loader) {
+            core::CompatibilityDiagnostics::instance().record(
+                core::DiagnosticCategory::UnsupportedPeFeature,
+                core::ErrorCategory::UnsupportedFeature,
+                "pz_exec::ModuleLoader",
+                parsed.features.unsupported_reason);
             return std::unexpected(core::Error::make(
                 core::ErrorCategory::UnsupportedFeature, parsed.features.unsupported_reason));
         }
 
         const bool has_static_tls = parsed.features.has_static_tls;
         if (has_static_tls && !options.allow_static_tls) {
+            core::CompatibilityDiagnostics::instance().record(
+                core::DiagnosticCategory::UnsupportedPeFeature,
+                core::ErrorCategory::UnsupportedFeature,
+                "pz_exec::ModuleLoader",
+                "PE static TLS disabled by ModuleLoadOptions::allow_static_tls == false");
             return std::unexpected(core::Error::make(
                 core::ErrorCategory::UnsupportedFeature,
                 "PE static TLS disabled by ModuleLoadOptions::allow_static_tls == false"));
         }
         if (has_static_tls && !parsed.tls.well_formed_for_static_tls) {
-            return std::unexpected(core::Error::make(
-                core::ErrorCategory::UnsupportedFeature,
+            const std::string_view reason =
                 parsed.tls.tls_rejection_reason.empty()
                     ? std::string_view{"malformed PE static TLS directory"}
-                    : std::string_view{parsed.tls.tls_rejection_reason}));
+                    : std::string_view{parsed.tls.tls_rejection_reason};
+            core::CompatibilityDiagnostics::instance().record(
+                core::DiagnosticCategory::UnsupportedPeFeature,
+                core::ErrorCategory::UnsupportedFeature,
+                "pz_exec::ModuleLoader",
+                reason);
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::UnsupportedFeature, reason));
         }
 
         // Pre-validate and resolve every PE import strictly against deny-by-default HostImportRegistry.
@@ -388,12 +408,40 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
         for (const auto& mod : parsed.imports) {
             for (const auto& sym : mod.symbols) {
                 if (sym.by_ordinal) {
-                    return std::unexpected(core::Error::make(
-                        core::ErrorCategory::UnsupportedFeature,
-                        "PE ordinal imports are unsupported"));
+                    if (!options.allow_ordinal_imports) {
+                        core::CompatibilityDiagnostics::instance().record(
+                            core::DiagnosticCategory::UnresolvedImportSymbol,
+                            core::ErrorCategory::UnsupportedFeature,
+                            "pz_exec::ModuleLoader",
+                            mod.module_name + ":#" + std::to_string(sym.ordinal),
+                            sym.ordinal);
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::UnsupportedFeature,
+                            "PE ordinal imports are unsupported"));
+                    }
+                    const auto resolved = imports.resolve_ordinal(mod.module_name, sym.ordinal);
+                    if (!resolved.has_value()) {
+                        core::CompatibilityDiagnostics::instance().record(
+                            core::DiagnosticCategory::UnresolvedImportSymbol,
+                            resolved.error().category,
+                            "pz_exec::ModuleLoader",
+                            mod.module_name + ":#" + std::to_string(sym.ordinal),
+                            sym.ordinal);
+                        return std::unexpected(resolved.error());
+                    }
+                    resolved_imports.push_back(ResolvedImport{
+                        .iat_rva = sym.iat_rva.value,
+                        .target = resolved.value(),
+                    });
+                    continue;
                 }
                 const auto resolved = imports.resolve(mod.module_name, sym.name);
                 if (!resolved.has_value()) {
+                    core::CompatibilityDiagnostics::instance().record(
+                        core::DiagnosticCategory::UnresolvedImportSymbol,
+                        resolved.error().category,
+                        "pz_exec::ModuleLoader",
+                        mod.module_name + "!" + sym.name);
                     return std::unexpected(resolved.error());
                 }
                 resolved_imports.push_back(ResolvedImport{
@@ -876,6 +924,7 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
 
         LoadedModuleRecord rec{};
         rec.handle = mod_handle;
+        rec.is_dll = parsed.is_dll;
         rec.va_handle = image_va_handle;
         rec.preferred_base = core::GuestVirtAddr{parsed.preferred_image_base};
         rec.actual_guest_base = actual_guest_base;
@@ -888,10 +937,24 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
         rec.was_relocated = was_relocated;
         rec.unwind_handle = unwind_handle;
         rec.active_execution_count = 0;
+        rec.dependent_module_count = 0;
         rec.has_static_tls = has_static_tls;
         rec.tls_slot = tls_slot;
         rec.tls_size_of_zero_fill = has_static_tls ? parsed.tls.size_of_zero_fill : 0u;
         rec.tls_total_bytes = has_static_tls ? parsed.tls.total_tls_bytes : 0u;
+
+        // Deduplicate required guest module dependencies.
+        for (const ModuleHandle dep : options.required_guest_modules) {
+            if (!dep.is_valid()) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::InvalidArgument,
+                    "invalid ModuleHandle in required_guest_modules"));
+            }
+            if (std::find(rec.required_dependencies.begin(), rec.required_dependencies.end(), dep) ==
+                rec.required_dependencies.end()) {
+                rec.required_dependencies.push_back(dep);
+            }
+        }
 
         // Keep local copies for calling-thread initialization and DLL_PROCESS_ATTACH outside mutex_.
         const std::vector<std::byte> init_template = tls_template;
@@ -917,15 +980,37 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
         }
 
         for (const auto& exp : parsed.exports) {
-            if (!exp.is_forwarded && !exp.name.empty()) {
-                rec.exports.emplace(
-                    exp.name,
-                    core::GuestVirtAddr{actual_guest_base.value() + exp.target_rva.value});
+            if (exp.is_forwarded) {
+                continue;
+            }
+            const core::GuestVirtAddr target_va{actual_guest_base.value() + exp.target_rva.value};
+            if (!exp.name.empty()) {
+                rec.exports.emplace(exp.name, target_va);
+            }
+            if (exp.ordinal != 0u) {
+                rec.ordinal_exports.emplace(exp.ordinal, target_va);
             }
         }
 
         {
             std::scoped_lock lock(mutex_);
+            for (const ModuleHandle dep : rec.required_dependencies) {
+                const auto dit = modules_.find(dep.value());
+                if (dit == modules_.end()) {
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::InvalidState,
+                        "required guest dependency module is not loaded"));
+                }
+                if (dit->second.dependent_module_count ==
+                    std::numeric_limits<std::uint32_t>::max()) {
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::ArithmeticOverflow,
+                        "dependent_module_count overflow"));
+                }
+            }
+            for (const ModuleHandle dep : rec.required_dependencies) {
+                ++modules_[dep.value()].dependent_module_count;
+            }
             modules_.emplace(mod_handle.value(), std::move(rec));
             if (has_static_tls) {
                 active_static_tls_modules_.fetch_add(1u, std::memory_order_release);
@@ -949,6 +1034,12 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
                 {
                     std::scoped_lock lock(mutex_);
                     if (const auto it = modules_.find(mod_handle.value()); it != modules_.end()) {
+                        for (const ModuleHandle dep : it->second.required_dependencies) {
+                            if (const auto dit = modules_.find(dep.value());
+                                dit != modules_.end() && dit->second.dependent_module_count > 0u) {
+                                --dit->second.dependent_module_count;
+                            }
+                        }
                         extracted = std::move(it->second);
                         modules_.erase(it);
                         found = true;
@@ -1025,6 +1116,17 @@ core::Status ModuleLoader::unload_module(ModuleHandle handle) noexcept {
                 core::ErrorCategory::InvalidState,
                 "cannot unload module while execution lease is active"));
         }
+        if (it->second.dependent_module_count > 0) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidState,
+                "cannot unload guest provider module while dependent modules remain loaded"));
+        }
+        for (const ModuleHandle dep : it->second.required_dependencies) {
+            if (const auto dit = modules_.find(dep.value());
+                dit != modules_.end() && dit->second.dependent_module_count > 0u) {
+                --dit->second.dependent_module_count;
+            }
+        }
         extracted = std::move(it->second);
         modules_.erase(it);
     }
@@ -1073,6 +1175,84 @@ core::Result<core::GuestVirtAddr> ModuleLoader::resolve_export(
     return exp_it->second;
 }
 
+core::Result<core::GuestVirtAddr> ModuleLoader::resolve_export_by_ordinal(
+    ModuleHandle handle,
+    std::uint16_t ordinal) const noexcept {
+    if (!handle.is_valid() || ordinal == 0u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "invalid ModuleHandle or zero ordinal"));
+    }
+
+    std::scoped_lock lock(mutex_);
+    const auto it = modules_.find(handle.value());
+    if (it == modules_.end()) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidArgument, "unknown ModuleHandle"));
+    }
+    const auto ord_it = it->second.ordinal_exports.find(ordinal);
+    if (ord_it == it->second.ordinal_exports.end()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "export ordinal not found in module"));
+    }
+    return ord_it->second;
+}
+
+core::Result<std::size_t> ModuleLoader::export_module_symbols_to_registry(
+    ModuleHandle provider,
+    std::string_view import_dll_name,
+    HostImportRegistry& registry) const noexcept {
+    if (!provider.is_valid() || import_dll_name.empty()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "provider ModuleHandle and import_dll_name must be valid/non-empty"));
+    }
+
+    std::vector<std::pair<std::string, core::HostVirtAddr>> named_copy{};
+    std::vector<std::pair<std::uint16_t, core::HostVirtAddr>> ordinal_copy{};
+    try {
+        std::scoped_lock lock(mutex_);
+        const auto it = modules_.find(provider.value());
+        if (it == modules_.end()) {
+            return std::unexpected(
+                core::Error::make(core::ErrorCategory::InvalidArgument, "unknown provider ModuleHandle"));
+        }
+        named_copy.reserve(it->second.exports.size());
+        for (const auto& [name, gva] : it->second.exports) {
+            named_copy.emplace_back(name, core::HostVirtAddr{gva.value()});
+        }
+        ordinal_copy.reserve(it->second.ordinal_exports.size());
+        for (const auto& [ord, gva] : it->second.ordinal_exports) {
+            ordinal_copy.emplace_back(ord, core::HostVirtAddr{gva.value()});
+        }
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory, "OOM copying provider module export tables"));
+    }
+
+    // Register strictly outside ModuleLoader::mutex_ to preserve lock hierarchy.
+    std::size_t registered = 0u;
+    try {
+        for (const auto& [name, hva] : named_copy) {
+            if (const auto st = registry.register_symbol(import_dll_name, name, hva);
+                !st.has_value()) {
+                return std::unexpected(st.error());
+            }
+            ++registered;
+        }
+        for (const auto& [ord, hva] : ordinal_copy) {
+            if (const auto st = registry.register_ordinal(import_dll_name, ord, hva);
+                !st.has_value()) {
+                return std::unexpected(st.error());
+            }
+            ++registered;
+        }
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory, "OOM registering guest module symbols"));
+    }
+    return registered;
+}
+
 core::Result<LoadedModuleInfo> ModuleLoader::query_module(ModuleHandle handle) const {
     if (!handle.is_valid()) {
         return std::unexpected(
@@ -1089,6 +1269,7 @@ core::Result<LoadedModuleInfo> ModuleLoader::query_module(ModuleHandle handle) c
     const auto& r = it->second;
     return LoadedModuleInfo{
         .handle = r.handle,
+        .is_dll = r.is_dll,
         .preferred_base = r.preferred_base,
         .actual_guest_base = r.actual_guest_base,
         .actual_host_base = r.actual_host_base,
@@ -1097,6 +1278,7 @@ core::Result<LoadedModuleInfo> ModuleLoader::query_module(ModuleHandle handle) c
         .was_relocated = r.was_relocated,
         .has_registered_unwind = r.unwind_handle.is_valid(),
         .active_execution_count = r.active_execution_count,
+        .dependent_module_count = r.dependent_module_count,
         .has_static_tls = r.has_static_tls,
         .assigned_tls_index = r.has_static_tls ? r.tls_slot.os_tls_index : 0u,
         .total_tls_bytes = r.tls_total_bytes,

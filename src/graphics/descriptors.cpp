@@ -551,6 +551,149 @@ core::Status DescriptorSystem::create_texture2d_srv(
     return create_buffer_srv(dst, resource, desc);
 }
 
+core::Status DescriptorSystem::create_texture2d_srv_ex(
+    CpuDescriptorHandle dst,
+    ID3D12Resource* resource,
+    GuestTextureFormat view_format,
+    ShaderChannelSwizzle swizzle,
+    std::uint32_t most_detailed_mip,
+    std::uint32_t mip_levels) noexcept {
+    const auto info = query_format_compatibility(view_format);
+    if (!info.supported || info.srv_dxgi_format == 0u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::UnsupportedFeature,
+            info.rejection_reason.empty() ? "unsupported SRV texture format" : info.rejection_reason));
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = static_cast<DXGI_FORMAT>(info.srv_dxgi_format);
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = swizzle.encode_d3d12_mapping();
+    srv.Texture2D.MostDetailedMip = most_detailed_mip;
+    srv.Texture2D.MipLevels = mip_levels;
+    srv.Texture2D.PlaneSlice = 0u;
+    srv.Texture2D.ResourceMinLODClamp = 0.0f;
+    return create_buffer_srv(dst, resource, srv);
+}
+
+core::Status DescriptorSystem::create_texture2d_array_srv(
+    CpuDescriptorHandle dst,
+    ID3D12Resource* resource,
+    GuestTextureFormat view_format,
+    std::uint32_t first_array_slice,
+    std::uint32_t array_size,
+    ShaderChannelSwizzle swizzle,
+    std::uint32_t most_detailed_mip,
+    std::uint32_t mip_levels) noexcept {
+    if (array_size == 0u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "create_texture2d_array_srv requires array_size > 0"));
+    }
+    const auto info = query_format_compatibility(view_format);
+    if (!info.supported || info.srv_dxgi_format == 0u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::UnsupportedFeature,
+            info.rejection_reason.empty() ? "unsupported Texture2DArray SRV format" : info.rejection_reason));
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = static_cast<DXGI_FORMAT>(info.srv_dxgi_format);
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    srv.Shader4ComponentMapping = swizzle.encode_d3d12_mapping();
+    srv.Texture2DArray.MostDetailedMip = most_detailed_mip;
+    srv.Texture2DArray.MipLevels = mip_levels;
+    srv.Texture2DArray.FirstArraySlice = first_array_slice;
+    srv.Texture2DArray.ArraySize = array_size;
+    srv.Texture2DArray.PlaneSlice = 0u;
+    srv.Texture2DArray.ResourceMinLODClamp = 0.0f;
+    return create_buffer_srv(dst, resource, srv);
+}
+
+core::Status DescriptorSystem::create_byte_address_buffer_srv(
+    CpuDescriptorHandle dst,
+    ID3D12Resource* resource,
+    std::uint32_t first_element_u32,
+    std::uint32_t num_u32_elements) noexcept {
+    if (num_u32_elements == 0u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "create_byte_address_buffer_srv requires num_u32_elements > 0"));
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R32_TYPELESS;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer.FirstElement = first_element_u32;
+    srv.Buffer.NumElements = num_u32_elements;
+    srv.Buffer.StructureByteStride = 0u;
+    srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    return create_buffer_srv(dst, resource, srv);
+}
+
+core::Status DescriptorSystem::create_byte_address_buffer_uav(
+    CpuDescriptorHandle dst,
+    ID3D12Resource* resource,
+    std::uint32_t first_element_u32,
+    std::uint32_t num_u32_elements) noexcept {
+    if (num_u32_elements == 0u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "create_byte_address_buffer_uav requires num_u32_elements > 0"));
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R32_TYPELESS;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer.FirstElement = first_element_u32;
+    uav.Buffer.NumElements = num_u32_elements;
+    uav.Buffer.StructureByteStride = 0u;
+    uav.Buffer.CounterOffsetInBytes = 0u;
+    uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    return create_buffer_uav(dst, resource, uav, nullptr);
+}
+
+core::Status DescriptorSystem::create_structured_buffer_srv(
+    CpuDescriptorHandle dst,
+    ID3D12Resource* resource,
+    std::uint32_t num_elements,
+    std::uint32_t stride_bytes,
+    std::uint64_t first_element) noexcept {
+    if (num_elements == 0u || stride_bytes == 0u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "create_structured_buffer_srv requires non-zero num_elements and stride_bytes"));
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_UNKNOWN;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer.FirstElement = first_element;
+    srv.Buffer.NumElements = num_elements;
+    srv.Buffer.StructureByteStride = stride_bytes;
+    srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+    return create_buffer_srv(dst, resource, srv);
+}
+
+core::Status DescriptorSystem::create_structured_buffer_uav(
+    CpuDescriptorHandle dst,
+    ID3D12Resource* resource,
+    std::uint32_t num_elements,
+    std::uint32_t stride_bytes,
+    std::uint64_t first_element) noexcept {
+    if (num_elements == 0u || stride_bytes == 0u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "create_structured_buffer_uav requires non-zero num_elements and stride_bytes"));
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_UNKNOWN;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer.FirstElement = first_element;
+    uav.Buffer.NumElements = num_elements;
+    uav.Buffer.StructureByteStride = stride_bytes;
+    uav.Buffer.CounterOffsetInBytes = 0u;
+    uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+    return create_buffer_uav(dst, resource, uav, nullptr);
+}
+
 core::Status DescriptorSystem::create_rtv(
     CpuDescriptorHandle dst,
     ID3D12Resource* resource,

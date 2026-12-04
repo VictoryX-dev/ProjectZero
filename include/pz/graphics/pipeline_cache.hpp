@@ -8,6 +8,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "pz/core/error.hpp"
@@ -78,6 +79,109 @@ struct InputElementDesc {
     std::uint32_t instance_step_rate{0};
 };
 
+// Full D3D12 comparison, stencil, blend & fallback policy enums (ADR-038).
+// Numeric values match documented D3D12 enumerants.
+enum class CompareFunc : std::uint8_t {
+    Never = 1,
+    Less = 2,
+    Equal = 3,
+    LessEqual = 4,
+    Greater = 5,
+    NotEqual = 6,
+    GreaterEqual = 7,  // Reversed-Z standard depth test
+    Always = 8,
+};
+
+enum class StencilOp : std::uint8_t {
+    Keep = 1,
+    Zero = 2,
+    Replace = 3,
+    IncrSat = 4,
+    DecrSat = 5,
+    Invert = 6,
+    Incr = 7,
+    Decr = 8,
+};
+
+struct StencilFaceDesc {
+    StencilOp fail_op{StencilOp::Keep};
+    StencilOp depth_fail_op{StencilOp::Keep};
+    StencilOp pass_op{StencilOp::Keep};
+    CompareFunc func{CompareFunc::Always};
+
+    [[nodiscard]] constexpr bool operator==(const StencilFaceDesc&) const noexcept = default;
+};
+
+enum class BlendFactor : std::uint8_t {
+    Zero = 1,
+    One = 2,
+    SrcColor = 3,
+    InvSrcColor = 4,
+    SrcAlpha = 5,
+    InvSrcAlpha = 6,
+    DestAlpha = 7,
+    InvDestAlpha = 8,
+    DestColor = 9,
+    InvDestColor = 10,
+    SrcAlphaSat = 11,
+    BlendFactor = 14,
+    InvBlendFactor = 15,
+};
+
+enum class BlendOp : std::uint8_t {
+    Add = 1,
+    Subtract = 2,
+    RevSubtract = 3,
+    Min = 4,
+    Max = 5,
+};
+
+struct RenderTargetBlendDesc {
+    bool blend_enable{false};
+    BlendFactor src_blend{BlendFactor::One};
+    BlendFactor dst_blend{BlendFactor::Zero};
+    BlendOp blend_op{BlendOp::Add};
+    BlendFactor src_blend_alpha{BlendFactor::One};
+    BlendFactor dst_blend_alpha{BlendFactor::Zero};
+    BlendOp blend_op_alpha{BlendOp::Add};
+    std::uint8_t write_mask{0x0Fu};  // D3D12_COLOR_WRITE_ENABLE_ALL
+
+    [[nodiscard]] static constexpr RenderTargetBlendDesc alpha_blend() noexcept {
+        return RenderTargetBlendDesc{
+            .blend_enable = true,
+            .src_blend = BlendFactor::SrcAlpha,
+            .dst_blend = BlendFactor::InvSrcAlpha,
+            .blend_op = BlendOp::Add,
+            .src_blend_alpha = BlendFactor::One,
+            .dst_blend_alpha = BlendFactor::InvSrcAlpha,
+            .blend_op_alpha = BlendOp::Add,
+            .write_mask = 0x0Fu,
+        };
+    }
+
+    [[nodiscard]] static constexpr RenderTargetBlendDesc additive_blend() noexcept {
+        return RenderTargetBlendDesc{
+            .blend_enable = true,
+            .src_blend = BlendFactor::One,
+            .dst_blend = BlendFactor::One,
+            .blend_op = BlendOp::Add,
+            .src_blend_alpha = BlendFactor::One,
+            .dst_blend_alpha = BlendFactor::One,
+            .blend_op_alpha = BlendOp::Add,
+            .write_mask = 0x0Fu,
+        };
+    }
+
+    [[nodiscard]] constexpr bool operator==(const RenderTargetBlendDesc&) const noexcept = default;
+};
+
+// ADR-038: Fallback PSOs NEVER count as rendering correctness.
+// StrictExactOnly rejects any fallback substitution deterministically.
+enum class PipelineFallbackPolicy : std::uint8_t {
+    StrictExactOnly = 0,
+    DiagnosticLoadingFallback = 1,
+};
+
 struct GraphicsPipelineDesc {
     PipelineKind kind{PipelineKind::Graphics};
     RootSignatureHandle root_signature{};
@@ -86,7 +190,7 @@ struct GraphicsPipelineDesc {
     std::vector<InputElementDesc> input_layout{};
     std::array<std::uint32_t, 8> rtv_formats{28u, 0, 0, 0, 0, 0, 0, 0};  // R8G8B8A8_UNORM = 28
     std::uint32_t num_render_targets{1};
-    std::uint32_t dsv_format{0};  // 0 = none, 40 = D32_FLOAT
+    std::uint32_t dsv_format{0};  // 0 = none, 40 = D32_FLOAT, 45 = D24_UNORM_S8_UINT
     bool depth_enable{false};
     bool depth_write{true};
     bool blend_enable{false};
@@ -94,6 +198,20 @@ struct GraphicsPipelineDesc {
     bool wireframe{false};
     std::uint32_t primitive_topology_type{3};  // 1=POINT, 2=LINE, 3=TRIANGLE
     std::string debug_name{};
+
+    // Milestone 8 full multi-pass render state extensions (ADR-038; backward-compatible defaults)
+    CompareFunc depth_func{CompareFunc::Less};
+    bool stencil_enable{false};
+    std::uint8_t stencil_read_mask{0xFFu};
+    std::uint8_t stencil_write_mask{0xFFu};
+    StencilFaceDesc front_stencil{};
+    StencilFaceDesc back_stencil{};
+    bool independent_blend_enable{false};
+    std::array<RenderTargetBlendDesc, 8> rt_blends{};
+    bool front_counter_clockwise{false};
+    std::int32_t depth_bias{0};
+    float slope_scaled_depth_bias{0.0f};
+    float depth_bias_clamp{0.0f};
 };
 
 struct ComputePipelineDesc {
@@ -172,6 +290,15 @@ public:
         PipelineHandle& out_handle) noexcept;
 
     void record_fallback_substitution() noexcept;
+
+    // ADR-038 Strict PSO Fallback Policy:
+    // Under StrictExactOnly, request_fallback_substitution() returns ErrorCategory::InvalidState
+    // and never increments fallback_substitutions. Under DiagnosticLoadingFallback, records a
+    // CompatibilityDiagnostics::DiagnosticPipelineFallbackUsed entry and increments counter.
+    void set_fallback_policy(PipelineFallbackPolicy policy) noexcept;
+    [[nodiscard]] PipelineFallbackPolicy fallback_policy() const noexcept;
+    [[nodiscard]] core::Status request_fallback_substitution(
+        std::string_view context_label = {}) noexcept;
 
     [[nodiscard]] ID3D12PipelineState* native_pipeline(PipelineHandle h) const noexcept;
     [[nodiscard]] ID3D12RootSignature* native_root_signature(RootSignatureHandle h) const noexcept;

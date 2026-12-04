@@ -9,6 +9,7 @@
 #include <pz/memory/guest_va_manager.hpp>
 #include <pz/platform/virtual_memory.hpp>
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <type_traits>
@@ -21,6 +22,10 @@ struct SehCallResult {
     std::uint64_t return_value{0};
     std::uint32_t unwound_frame_count{0};
     bool guest_frame_observed_in_walk{false};
+    std::uint64_t faulting_rva{0};
+    std::array<std::uint8_t, 16> faulting_instruction_bytes{};
+    std::uint8_t faulting_instruction_byte_count{0};
+    bool is_unsupported_cpu_instruction{false};
 };
 
 class ExecutionEngine {
@@ -66,6 +71,11 @@ public:
     [[nodiscard]] core::Result<SehCallResult> invoke_seh_guarded(
         ModuleHandle module,
         core::GuestVirtAddr fn_guest_addr,
+        std::uint64_t arg0 = 0,
+        std::uint64_t arg1 = 0) noexcept;
+
+    [[nodiscard]] core::Result<SehCallResult> invoke_entry_point_seh_guarded(
+        ModuleHandle module,
         std::uint64_t arg0 = 0,
         std::uint64_t arg1 = 0) noexcept;
 

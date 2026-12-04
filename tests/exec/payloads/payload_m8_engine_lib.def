@@ -1,0 +1,9 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+LIBRARY payload_m8_engine_lib
+EXPORTS
+    pz_eng_mat4_mul              @1
+    pz_eng_frustum_cull_batch    @2
+    pz_eng_generate_bc1_checker  @3
+    pz_eng_build_pzsh_shader     @4
+    pz_eng_synth_audio_chord     @5
+    pz_eng_fnv1a64               @6 NONAME

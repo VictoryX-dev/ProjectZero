@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "pz/core/compatibility_diagnostics.hpp"
 #include "pz/core/time.hpp"
 
 namespace pz::graphics {
@@ -200,6 +201,18 @@ struct OwnedGraphicsDesc {
     bool wireframe{false};
     std::uint32_t primitive_topology_type{3};
     std::string debug_name{};
+    CompareFunc depth_func{CompareFunc::Less};
+    bool stencil_enable{false};
+    std::uint8_t stencil_read_mask{0xFFu};
+    std::uint8_t stencil_write_mask{0xFFu};
+    StencilFaceDesc front_stencil{};
+    StencilFaceDesc back_stencil{};
+    bool independent_blend_enable{false};
+    std::array<RenderTargetBlendDesc, 8> rt_blends{};
+    bool front_counter_clockwise{false};
+    std::int32_t depth_bias{0};
+    float slope_scaled_depth_bias{0.0f};
+    float depth_bias_clamp{0.0f};
 
     [[nodiscard]] GraphicsPipelineDesc as_view() const noexcept {
         return GraphicsPipelineDesc{
@@ -218,6 +231,18 @@ struct OwnedGraphicsDesc {
             .wireframe = wireframe,
             .primitive_topology_type = primitive_topology_type,
             .debug_name = debug_name,
+            .depth_func = depth_func,
+            .stencil_enable = stencil_enable,
+            .stencil_read_mask = stencil_read_mask,
+            .stencil_write_mask = stencil_write_mask,
+            .front_stencil = front_stencil,
+            .back_stencil = back_stencil,
+            .independent_blend_enable = independent_blend_enable,
+            .rt_blends = rt_blends,
+            .front_counter_clockwise = front_counter_clockwise,
+            .depth_bias = depth_bias,
+            .slope_scaled_depth_bias = slope_scaled_depth_bias,
+            .depth_bias_clamp = depth_bias_clamp,
         };
     }
 };
@@ -306,6 +331,8 @@ struct PipelineCache::Impl {
     std::atomic<std::uint64_t> async_completed{0};
     std::atomic<std::uint64_t> async_pending{0};
     std::atomic<std::uint64_t> fallback_substitutions{0};
+    std::atomic<std::uint8_t> fallback_policy_val{
+        static_cast<std::uint8_t>(PipelineFallbackPolicy::StrictExactOnly)};
     std::atomic<std::uint64_t> total_compile_ns{0};
     std::atomic<std::uint64_t> disk_loads{0};
     std::atomic<std::uint64_t> disk_rejections{0};
@@ -391,6 +418,19 @@ struct PipelineCache::Impl {
         h.feed_pod(desc.cull_mode);
         h.feed_pod(desc.wireframe);
         h.feed_pod(desc.primitive_topology_type);
+        // Milestone 8 full multi-pass render state key fields (ADR-038)
+        h.feed_pod(desc.depth_func);
+        h.feed_pod(desc.stencil_enable);
+        h.feed_pod(desc.stencil_read_mask);
+        h.feed_pod(desc.stencil_write_mask);
+        h.feed_pod(desc.front_stencil);
+        h.feed_pod(desc.back_stencil);
+        h.feed_pod(desc.independent_blend_enable);
+        h.feed_pod(desc.rt_blends);
+        h.feed_pod(desc.front_counter_clockwise);
+        h.feed_pod(desc.depth_bias);
+        h.feed_pod(desc.slope_scaled_depth_bias);
+        h.feed_pod(desc.depth_bias_clamp);
         return h.finalize();
     }
 
@@ -486,27 +526,51 @@ struct PipelineCache::Impl {
         pso_desc.VS = {desc.vs_dxil.data(), desc.vs_dxil.size()};
         pso_desc.PS = {desc.ps_dxil.data(), desc.ps_dxil.size()};
         pso_desc.BlendState.AlphaToCoverageEnable = FALSE;
-        pso_desc.BlendState.IndependentBlendEnable = FALSE;
+        pso_desc.BlendState.IndependentBlendEnable = desc.independent_blend_enable ? TRUE : FALSE;
+        const bool any_custom_rt_blend = [&]() noexcept {
+            for (const auto& rb : desc.rt_blends) {
+                if (rb.blend_enable || rb.write_mask != 0x0Fu ||
+                    rb.src_blend != BlendFactor::One || rb.dst_blend != BlendFactor::Zero ||
+                    rb.blend_op != BlendOp::Add || rb.src_blend_alpha != BlendFactor::One ||
+                    rb.dst_blend_alpha != BlendFactor::Zero || rb.blend_op_alpha != BlendOp::Add) {
+                    return true;
+                }
+            }
+            return false;
+        }();
         for (UINT i = 0; i < 8; ++i) {
             auto& rt = pso_desc.BlendState.RenderTarget[i];
-            rt.BlendEnable = desc.blend_enable ? TRUE : FALSE;
             rt.LogicOpEnable = FALSE;
-            rt.SrcBlend = D3D12_BLEND_SRC_ALPHA;
-            rt.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
-            rt.BlendOp = D3D12_BLEND_OP_ADD;
-            rt.SrcBlendAlpha = D3D12_BLEND_ONE;
-            rt.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
-            rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-            rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            if (desc.independent_blend_enable || any_custom_rt_blend) {
+                const auto& src_rt = desc.independent_blend_enable ? desc.rt_blends[i] : desc.rt_blends[0];
+                rt.BlendEnable = src_rt.blend_enable ? TRUE : FALSE;
+                rt.SrcBlend = static_cast<D3D12_BLEND>(src_rt.src_blend);
+                rt.DestBlend = static_cast<D3D12_BLEND>(src_rt.dst_blend);
+                rt.BlendOp = static_cast<D3D12_BLEND_OP>(src_rt.blend_op);
+                rt.SrcBlendAlpha = static_cast<D3D12_BLEND>(src_rt.src_blend_alpha);
+                rt.DestBlendAlpha = static_cast<D3D12_BLEND>(src_rt.dst_blend_alpha);
+                rt.BlendOpAlpha = static_cast<D3D12_BLEND_OP>(src_rt.blend_op_alpha);
+                rt.RenderTargetWriteMask = src_rt.write_mask;
+            } else {
+                // Backward-compatible M6/M7 default alpha blend when legacy blend_enable == true
+                rt.BlendEnable = desc.blend_enable ? TRUE : FALSE;
+                rt.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+                rt.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+                rt.BlendOp = D3D12_BLEND_OP_ADD;
+                rt.SrcBlendAlpha = D3D12_BLEND_ONE;
+                rt.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+                rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            }
         }
         pso_desc.SampleMask = UINT_MAX;
         pso_desc.RasterizerState.FillMode =
             desc.wireframe ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
         pso_desc.RasterizerState.CullMode = static_cast<D3D12_CULL_MODE>(desc.cull_mode);
-        pso_desc.RasterizerState.FrontCounterClockwise = FALSE;
-        pso_desc.RasterizerState.DepthBias = D3D12_DEFAULT_DEPTH_BIAS;
-        pso_desc.RasterizerState.DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
-        pso_desc.RasterizerState.SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
+        pso_desc.RasterizerState.FrontCounterClockwise = desc.front_counter_clockwise ? TRUE : FALSE;
+        pso_desc.RasterizerState.DepthBias = desc.depth_bias;
+        pso_desc.RasterizerState.DepthBiasClamp = desc.depth_bias_clamp;
+        pso_desc.RasterizerState.SlopeScaledDepthBias = desc.slope_scaled_depth_bias;
         pso_desc.RasterizerState.DepthClipEnable = TRUE;
         pso_desc.RasterizerState.MultisampleEnable = FALSE;
         pso_desc.RasterizerState.AntialiasedLineEnable = FALSE;
@@ -516,8 +580,20 @@ struct PipelineCache::Impl {
         pso_desc.DepthStencilState.DepthEnable = desc.depth_enable ? TRUE : FALSE;
         pso_desc.DepthStencilState.DepthWriteMask =
             desc.depth_write ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-        pso_desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
-        pso_desc.DepthStencilState.StencilEnable = FALSE;
+        pso_desc.DepthStencilState.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(desc.depth_func);
+        pso_desc.DepthStencilState.StencilEnable = desc.stencil_enable ? TRUE : FALSE;
+        pso_desc.DepthStencilState.StencilReadMask = desc.stencil_read_mask;
+        pso_desc.DepthStencilState.StencilWriteMask = desc.stencil_write_mask;
+        auto to_d3d_stencil = [](const StencilFaceDesc& f) noexcept {
+            D3D12_DEPTH_STENCILOP_DESC d{};
+            d.StencilFailOp = static_cast<D3D12_STENCIL_OP>(f.fail_op);
+            d.StencilDepthFailOp = static_cast<D3D12_STENCIL_OP>(f.depth_fail_op);
+            d.StencilPassOp = static_cast<D3D12_STENCIL_OP>(f.pass_op);
+            d.StencilFunc = static_cast<D3D12_COMPARISON_FUNC>(f.func);
+            return d;
+        };
+        pso_desc.DepthStencilState.FrontFace = to_d3d_stencil(desc.front_stencil);
+        pso_desc.DepthStencilState.BackFace = to_d3d_stencil(desc.back_stencil);
 
         pso_desc.InputLayout = {
             d3d_elements.empty() ? nullptr : d3d_elements.data(),
@@ -1117,6 +1193,18 @@ core::Result<std::uint64_t> PipelineCache::compile_graphics_async(
         owned.wireframe = desc.wireframe;
         owned.primitive_topology_type = desc.primitive_topology_type;
         owned.debug_name = desc.debug_name;
+        owned.depth_func = desc.depth_func;
+        owned.stencil_enable = desc.stencil_enable;
+        owned.stencil_read_mask = desc.stencil_read_mask;
+        owned.stencil_write_mask = desc.stencil_write_mask;
+        owned.front_stencil = desc.front_stencil;
+        owned.back_stencil = desc.back_stencil;
+        owned.independent_blend_enable = desc.independent_blend_enable;
+        owned.rt_blends = desc.rt_blends;
+        owned.front_counter_clockwise = desc.front_counter_clockwise;
+        owned.depth_bias = desc.depth_bias;
+        owned.slope_scaled_depth_bias = desc.slope_scaled_depth_bias;
+        owned.depth_bias_clamp = desc.depth_bias_clamp;
     } catch (const std::bad_alloc&) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::OutOfMemory, "failed to copy async graphics pipeline desc"));
@@ -1251,6 +1339,39 @@ void PipelineCache::record_fallback_substitution() noexcept {
     if (impl_) {
         impl_->fallback_substitutions.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+void PipelineCache::set_fallback_policy(PipelineFallbackPolicy policy) noexcept {
+    if (impl_) {
+        impl_->fallback_policy_val.store(static_cast<std::uint8_t>(policy), std::memory_order_release);
+    }
+}
+
+PipelineFallbackPolicy PipelineCache::fallback_policy() const noexcept {
+    if (!impl_) {
+        return PipelineFallbackPolicy::StrictExactOnly;
+    }
+    return static_cast<PipelineFallbackPolicy>(
+        impl_->fallback_policy_val.load(std::memory_order_acquire));
+}
+
+core::Status PipelineCache::request_fallback_substitution(std::string_view context_label) noexcept {
+    if (!impl_) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "PipelineCache is not initialized"));
+    }
+    if (fallback_policy() == PipelineFallbackPolicy::StrictExactOnly) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState,
+            "fallback PSO substitution forbidden under PipelineFallbackPolicy::StrictExactOnly (ADR-038)"));
+    }
+    impl_->fallback_substitutions.fetch_add(1, std::memory_order_relaxed);
+    core::CompatibilityDiagnostics::instance().record(
+        core::DiagnosticCategory::DiagnosticPipelineFallbackUsed,
+        core::ErrorCategory::InvalidState,
+        "pz_graphics::PipelineCache",
+        context_label.empty() ? "diagnostic fallback PSO substituted while async compile pending" : context_label);
+    return {};
 }
 
 AsyncCompileStatus PipelineCache::poll_async_compile(

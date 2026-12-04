@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 
 #include "pz/core/error.hpp"
 #include "pz/graphics/command_submission.hpp"
+#include "pz/graphics/descriptors.hpp"
 #include "pz/graphics/execute_indirect.hpp"
 #include "pz/graphics/gpu_memory.hpp"
 #include "pz/graphics/graphics_types.hpp"
@@ -45,7 +47,16 @@ enum class GuestCommandOpcode : std::uint16_t {
     UavBarrier = 14,
     BeginMarker = 15,
     EndMarker = 16,
-    // Explicitly unsupported in Milestone 6 (DXR deferred to Milestone 10, ADR-027).
+    // Milestone 8 guest-driven multi-pass render/copy/barrier opcodes (ADR-038)
+    SetRenderTargets = 17,
+    ClearRenderTarget = 18,
+    ClearDepthStencil = 19,
+    SetBlendFactor = 20,
+    SetStencilRef = 21,
+    CopyBufferRegion = 22,
+    CopyTextureRegion = 23,
+    AliasingBarrier = 24,
+    // Explicitly unsupported in Milestone 6-8 (DXR deferred to Milestone 10, ADR-027).
     DispatchRaysUnsupportedInM6 = 0xFF00u,
 };
 
@@ -157,6 +168,68 @@ struct GuestCmdUavBarrier {
     std::uint64_t resource_id{0};
 };
 
+// Milestone 8 packet payloads (ADR-038)
+struct GuestCmdSetRenderTargets {
+    std::uint32_t num_rtvs{0};  // 0..8
+    std::uint32_t has_dsv{0};
+    std::array<std::uint64_t, 8> rtv_cpu_handles{};
+    std::uint64_t dsv_cpu_handle{0};
+};
+
+struct GuestCmdClearRenderTarget {
+    std::uint64_t rtv_cpu_handle{0};
+    float rgba[4]{0.0f, 0.0f, 0.0f, 1.0f};
+};
+
+struct GuestCmdClearDepthStencil {
+    std::uint64_t dsv_cpu_handle{0};
+    std::uint32_t clear_depth{1};
+    std::uint32_t clear_stencil{0};
+    float depth{1.0f};
+    std::uint8_t stencil{0};
+    std::uint8_t reserved[3]{0, 0, 0};
+};
+
+struct GuestCmdSetBlendFactor {
+    float rgba[4]{1.0f, 1.0f, 1.0f, 1.0f};
+};
+
+struct GuestCmdSetStencilRef {
+    std::uint32_t stencil_ref{0};
+    std::uint32_t reserved{0};
+};
+
+struct GuestCmdCopyBufferRegion {
+    std::uint64_t dst_resource_id{0};
+    std::uint64_t dst_offset{0};
+    std::uint64_t src_resource_id{0};
+    std::uint64_t src_offset{0};
+    std::uint64_t num_bytes{0};
+};
+
+struct GuestCmdCopyTextureRegion {
+    std::uint64_t dst_resource_id{0};
+    std::uint32_t dst_subresource{0};
+    std::uint32_t dst_x{0};
+    std::uint32_t dst_y{0};
+    std::uint32_t dst_z{0};
+    std::uint64_t src_resource_id{0};
+    std::uint32_t src_subresource{0};
+    std::uint32_t src_is_placed_footprint{0};  // 0 = subresource-to-subresource, 1 = buffer footprint -> texture
+    std::uint64_t src_footprint_offset{0};
+    std::uint32_t src_footprint_format{0};
+    std::uint32_t src_footprint_width{0};
+    std::uint32_t src_footprint_height{0};
+    std::uint32_t src_footprint_depth{1};
+    std::uint32_t src_footprint_row_pitch{0};
+    std::uint32_t reserved{0};
+};
+
+struct GuestCmdAliasingBarrier {
+    std::uint64_t before_resource_id{0};
+    std::uint64_t after_resource_id{0};
+};
+
 // Helper builder for constructing valid synthetic guest command packet byte streams.
 class GuestCommandStreamBuilder {
 public:
@@ -215,6 +288,28 @@ public:
     void append_begin_marker(std::string_view label);
     void append_end_marker();
 
+    // Milestone 8 builders (ADR-038)
+    void append_set_render_targets(
+        std::span<const CpuDescriptorHandle> rtvs,
+        std::optional<CpuDescriptorHandle> dsv = std::nullopt);
+    void append_clear_render_target(CpuDescriptorHandle rtv, const float rgba[4]);
+    void append_clear_depth_stencil(
+        CpuDescriptorHandle dsv,
+        bool clear_depth,
+        bool clear_stencil,
+        float depth,
+        std::uint8_t stencil);
+    void append_set_blend_factor(const float rgba[4]);
+    void append_set_stencil_ref(std::uint32_t stencil_ref);
+    void append_copy_buffer_region(
+        GpuResourceId dst_id,
+        std::uint64_t dst_offset,
+        GpuResourceId src_id,
+        std::uint64_t src_offset,
+        std::uint64_t num_bytes);
+    void append_copy_texture_region(const GuestCmdCopyTextureRegion& cmd);
+    void append_aliasing_barrier(GpuResourceId before_id, GpuResourceId after_id);
+
 private:
     void append_packet(GuestCommandOpcode op, const void* payload, std::uint32_t payload_bytes);
     std::vector<std::byte> bytes_{};
@@ -230,14 +325,20 @@ struct ValidatedCommand {
     ID3D12RootSignature* root_sig{nullptr};
     RootSignatureHandle bound_root_sig_handle{};
     ID3D12Resource* resource{nullptr};
+    ID3D12Resource* resource_b{nullptr};  // src resource for Copy*, after resource for AliasingBarrier
     std::uint64_t gpu_va{0};
     std::uint64_t u64_a{0};
     std::uint64_t u64_b{0};
+    std::uint64_t u64_c{0};
     std::uint32_t u32_a{0};
     std::uint32_t u32_b{0};
     std::uint32_t u32_c{0};
     std::uint32_t u32_d{0};
     std::int32_t i32_a{0};
+    std::array<float, 4> f32_vec{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<std::uint64_t, 8> cpu_desc_ptrs{};
+    std::uint64_t dsv_desc_ptr{0};
+    GuestCmdCopyTextureRegion copy_tex{};
     GuestCmdSetViewportScissor viewport{};
     IndirectExecutionDesc indirect_exec{};
     std::vector<std::uint32_t> constants{};
@@ -276,7 +377,8 @@ public:
         GpuQueueType target_queue,
         const PipelineCache& pipelines,
         const GpuMemoryManager& gpu_mem,
-        const IndirectExecutionManager* indirect_mgr = nullptr) const noexcept;
+        const IndirectExecutionManager* indirect_mgr = nullptr,
+        const DescriptorSystem* descriptors = nullptr) const noexcept;
 
     [[nodiscard]] core::Status execute_validated_stream(
         const ValidatedCommandStream& stream,
