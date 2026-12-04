@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <stdint.h>
 
 __declspec(dllimport) uint64_t pz_host_tls_get(uint32_t slot);

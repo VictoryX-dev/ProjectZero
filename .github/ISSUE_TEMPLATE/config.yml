@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & Technical Discussions
+    url: https://github.com/VictoryX-dev/ProjectZero/discussions
+    about: Ask build/setup questions or discuss systems architecture and design in GitHub Discussions.
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/VictoryX-dev/ProjectZero/blob/master/SECURITY.md
+    about: Read Project Zero's non-sandbox threat model and responsible vulnerability disclosure process (do not file public issues for security bugs).

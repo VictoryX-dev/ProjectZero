@@ -1,0 +1,74 @@
+name: Performance Report
+description: Report benchmark measurements, regressions, or profiling findings for Project Zero.
+title: "[Perf]: "
+labels: ["performance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to report **benchmark measurements or performance investigations** for Project Zero's benchmark suites.
+        Please collect latency and throughput numbers using `msvc-release` (unless explicitly investigating debug/instrumentation overhead).
+
+  - type: dropdown
+    id: benchmark_binary
+    attributes:
+      label: Benchmark Binary
+      description: Which benchmark executable was measured?
+      options:
+        - pz_benchmarks
+        - pz_memory_benchmarks
+        - pz_exec_benchmarks
+        - pz_kernel_benchmarks
+    validations:
+      required: true
+
+  - type: dropdown
+    id: build_config
+    attributes:
+      label: Build Configuration
+      description: CMake preset used for the measurement.
+      options:
+        - msvc-release
+        - msvc-relwithdebinfo
+        - msvc-debug
+        - msvc-asan
+        - clang-release
+        - clang-relwithdebinfo
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware_os
+    attributes:
+      label: Hardware & OS Environment
+      description: Provide full hardware and Windows configuration details affecting memory/CPU timing.
+      value: |
+        - **CPU Model:** (e.g., AMD Ryzen 9 7950X)
+        - **Cores / Threads:** (e.g., 16C / 32T)
+        - **RAM:** (e.g., 64 GiB DDR5-6000)
+        - **Windows Build:** (e.g., Windows 11 23H2 Build 22631)
+        - **VBS / HVCI Status:** (Enabled / Disabled)
+        - **Commit / Tag:** (e.g., v0.4.0-kernel-compatibility)
+    validations:
+      required: true
+
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Measurements
+      description: Report observed P50 / P99 / P99.9 latencies, throughput, and OS calls per operation.
+      placeholder: |
+        - Benchmark case:
+        - P50 / P99 / P99.9:
+        - Throughput (ops/sec or GiB/s):
+        - OS calls/op (if applicable):
+    validations:
+      required: true
+
+  - type: textarea
+    id: methodology
+    attributes:
+      label: Methodology & Profiler Notes
+      description: Describe run flags, thread counts, warm-up iterations, background load, and any ETW / WPA / VTune profiler findings.
+    validations:
+      required: true

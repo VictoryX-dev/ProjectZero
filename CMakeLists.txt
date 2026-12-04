@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 cmake_minimum_required(VERSION 3.28)
 
 project(ProjectZero VERSION 0.1.0 LANGUAGES C CXX)

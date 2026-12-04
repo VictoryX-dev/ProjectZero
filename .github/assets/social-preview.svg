@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" fill="none">
+  <title>Project Zero — Open Graph Social Preview</title>
+  <defs>
+    <pattern id="arch-grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0 H0 V40" fill="none" stroke="#18181B" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Near-Black Background & Architectural Grid -->
+  <rect width="1280" height="640" fill="#09090B"/>
+  <rect width="1280" height="640" fill="url(#arch-grid)"/>
+
+  <!-- Outer Technical Frame (80px safe margin on all edges) -->
+  <rect x="80" y="80" width="1120" height="480" stroke="#27272A" stroke-width="1.5"/>
+
+  <!-- Frame Midpoint Ticks -->
+  <g stroke="#3F3F46" stroke-width="1.5">
+    <line x1="640" y1="74" x2="640" y2="86"/>
+    <line x1="640" y1="554" x2="640" y2="566"/>
+    <line x1="74" y1="320" x2="86" y2="320"/>
+    <line x1="1194" y1="320" x2="1206" y2="320"/>
+  </g>
+
+  <!-- Corner Registration Marks -->
+  <g stroke="#8B5CF6" stroke-width="2.5" stroke-linecap="square">
+    <path d="M80 100 V80 H100"/>
+    <path d="M1180 80 H1200 V100"/>
+    <path d="M80 540 V560 H100"/>
+    <path d="M1180 560 H1200 V540"/>
+  </g>
+
+  <!-- Top Technical Micro Header -->
+  <rect x="136" y="122" width="8" height="8" fill="#8B5CF6"/>
+  <text x="156" y="131" fill="#A1A1AA" font-family="ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, monospace" font-size="13" font-weight="500" letter-spacing="2.2">SYSTEMS RUNTIME // ARCHITECTURAL PREVIEW</text>
+
+  <!-- Focal Lockup: Geometric Zero Symbol -->
+  <g transform="translate(208 240) scale(0.49)">
+    <path d="M82 -118 L60 -140 H-60 L-140 -60 V60 L-118 82 L-85.5 49.5 L-94 41 V-41 L-41 -94 H41 L49.5 -85.5 Z" fill="#FAFAFA"/>
+    <path d="M-82 118 L-60 140 H60 L140 60 V-60 L118 -82 L85.5 -49.5 L94 -41 V41 L41 94 H-41 L-49.5 85.5 Z" fill="#FAFAFA"/>
+    <path d="M-147 129 L129 -147 L147 -129 L-129 147 Z" fill="#8B5CF6"/>
+    <path d="M0 -25 L25 0 L0 25 L-25 0 Z" fill="#A78BFA"/>
+  </g>
+
+  <!-- Focal Lockup: Custom Vector PROJECT ZERO Wordmark -->
+  <g transform="translate(324 207) scale(1.3576)">
+    <!-- PROJECT -->
+    <g fill="#A1A1AA">
+      <path fill-rule="evenodd" d="M0 48 V0 H26 L34 8 V18 L26 26 H6 V48 Z M6 6 V20 H23.5 L28 15.5 V10.5 L23.5 6 Z"/>
+      <path fill-rule="evenodd" transform="translate(48 0)" d="M0 48 V0 H26 L34 8 V18 L26 26 H21 L34 48 H27 L14 26 H6 V48 Z M6 6 V20 H23.5 L28 15.5 V10.5 L23.5 6 Z"/>
+      <path fill-rule="evenodd" transform="translate(96 0)" d="M9 0 H27 L36 9 V39 L27 48 H9 L0 39 V9 Z M11.5 6 L6 11.5 V36.5 L11.5 42 H24.5 L30 36.5 V11.5 L24.5 6 Z"/>
+      <path transform="translate(146 0)" d="M24 0 H30 V40 L22 48 H8 L0 40 V32 H6 V37.5 L10.5 42 H19.5 L24 37.5 Z"/>
+      <path transform="translate(190 0)" d="M0 0 H32 V6 H6 V21 H26 V27 H6 V42 H32 V48 H0 Z"/>
+      <path transform="translate(236 0)" d="M9 0 H25 L34 9 V15 H28 V11.5 L22.5 6 H11.5 L6 11.5 V36.5 L11.5 42 H22.5 L28 36.5 V33 H34 V39 L25 48 H9 L0 39 V9 Z"/>
+      <path transform="translate(284 0)" d="M0 0 H34 V6 H20 V48 H14 V6 H0 Z"/>
+    </g>
+    <!-- ZERO -->
+    <g transform="translate(352 0)">
+      <path d="M0 0 H52 V10 L16 38 H52 V48 H0 V38 L36 10 H0 Z" fill="#FAFAFA"/>
+      <path transform="translate(68 0)" d="M0 0 H48 V10 H10 V19 H40 V29 H10 V38 H48 V48 H0 Z" fill="#FAFAFA"/>
+      <path fill-rule="evenodd" transform="translate(132 0)" d="M0 48 V0 H42 L52 10 V22 L42 32 H36 L52 48 H38 L22 32 H10 V48 Z M10 10 V22 H37.8 L42 17.8 V14.2 L37.8 10 Z" fill="#FAFAFA"/>
+      <g transform="translate(200 0)">
+        <path d="M15 0 H37 L40 3 L33 10 H19.1 L10 19.1 V28.9 L12.05 30.95 L5 38 L0 33 V15 Z" fill="#FAFAFA"/>
+        <path d="M37 48 H15 L12 45 L19 38 H32.9 L42 28.9 V19.1 L39.95 17.05 L47 10 L52 15 V33 Z" fill="#FAFAFA"/>
+        <path d="M2 45 L47 0 L50 3 L5 48 Z" fill="#8B5CF6"/>
+        <path d="M26 18.5 L31.5 24 L26 29.5 L20.5 24 Z" fill="#A78BFA"/>
+      </g>
+    </g>
+  </g>
+
+  <!-- Technical Divider Bar -->
+  <rect x="136" y="336" width="1008" height="2" fill="#27272A"/>
+  <rect x="136" y="335" width="128" height="4" fill="#8B5CF6"/>
+  <rect x="1132" y="335" width="12" height="4" fill="#A78BFA"/>
+
+  <!-- Taglines -->
+  <text x="136" y="390" fill="#FAFAFA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="28" font-weight="600" letter-spacing="-0.3">Built from zero. Engineered for native performance.</text>
+  <text x="136" y="428" fill="#A1A1AA" font-family="ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, monospace" font-size="17" font-weight="400" letter-spacing="0.2">Rethinking Xbox Series compatibility from the ground up.</text>
+
+  <!-- Bottom Technical Metadata Bar -->
+  <g transform="translate(136 472)" font-family="ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, monospace" font-size="13" font-weight="600" letter-spacing="1.4">
+    <!-- Pill 1: C++23 -->
+    <g>
+      <rect x="0" y="0" width="90" height="34" rx="4" fill="#18181B" stroke="#27272A" stroke-width="1"/>
+      <rect x="14" y="14" width="6" height="6" fill="#8B5CF6"/>
+      <text x="28" y="21" fill="#FAFAFA">C++23</text>
+    </g>
+    <!-- Pill 2: WINDOWS x86-64 -->
+    <g transform="translate(104 0)">
+      <rect x="0" y="0" width="184" height="34" rx="4" fill="#18181B" stroke="#27272A" stroke-width="1"/>
+      <rect x="14" y="14" width="6" height="6" fill="#A78BFA"/>
+      <text x="28" y="21" fill="#FAFAFA">WINDOWS x86-64</text>
+    </g>
+    <!-- Pill 3: NATIVE EXECUTION -->
+    <g transform="translate(302 0)">
+      <rect x="0" y="0" width="202" height="34" rx="4" fill="#18181B" stroke="#27272A" stroke-width="1"/>
+      <rect x="14" y="14" width="6" height="6" fill="#8B5CF6"/>
+      <text x="28" y="21" fill="#FAFAFA">NATIVE EXECUTION</text>
+    </g>
+    <!-- Pill 4: DIRECT3D 12 -->
+    <g transform="translate(518 0)">
+      <rect x="0" y="0" width="154" height="34" rx="4" fill="#18181B" stroke="#27272A" stroke-width="1"/>
+      <rect x="14" y="14" width="6" height="6" fill="#A78BFA"/>
+      <text x="28" y="21" fill="#FAFAFA">DIRECT3D 12</text>
+    </g>
+  </g>
+</svg>

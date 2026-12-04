@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <pz/exec/win64_abi.hpp>
 
 #include <algorithm>

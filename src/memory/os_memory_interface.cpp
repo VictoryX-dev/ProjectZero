@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "pz/memory/os_memory_interface.hpp"
 
 #ifndef _WIN32_WINNT

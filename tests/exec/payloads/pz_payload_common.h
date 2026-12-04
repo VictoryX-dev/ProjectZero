@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef PZ_TESTS_EXEC_PAYLOADS_COMMON_H
 #define PZ_TESTS_EXEC_PAYLOADS_COMMON_H
 

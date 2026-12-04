@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "pz/memory/guest_va_manager.hpp"
 
 #include <algorithm>

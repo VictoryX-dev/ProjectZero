@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <pz/core/checked_math.hpp>
 #include <pz/core/config.hpp>
 #include <pz/core/cpu_features.hpp>

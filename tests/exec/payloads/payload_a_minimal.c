@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <stdint.h>
 
 __declspec(dllexport) uint64_t pz_a_add_u64(uint64_t a, uint64_t b) {

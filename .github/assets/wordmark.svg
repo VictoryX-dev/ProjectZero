@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 180" width="840" height="180" fill="none">
+  <title>Project Zero Wordmark (Dark)</title>
+  <!-- Left Mark: Geometric Zero Symbol -->
+  <g transform="translate(99 88) scale(0.415)">
+    <path d="M82 -118 L60 -140 H-60 L-140 -60 V60 L-118 82 L-85.5 49.5 L-94 41 V-41 L-41 -94 H41 L49.5 -85.5 Z" fill="#FAFAFA"/>
+    <path d="M-82 118 L-60 140 H60 L140 60 V-60 L118 -82 L85.5 -49.5 L94 -41 V41 L41 94 H-41 L-49.5 85.5 Z" fill="#FAFAFA"/>
+    <path d="M-147 129 L129 -147 L147 -129 L-129 147 Z" fill="#8B5CF6"/>
+    <path d="M0 -25 L25 0 L0 25 L-25 0 Z" fill="#A78BFA"/>
+  </g>
+
+  <!-- Custom Vector Wordmark: PROJECT (lighter architectural weight, wide tracking) -->
+  <g transform="translate(197 51)" fill="#A1A1AA">
+    <!-- P (x=0..34) -->
+    <path fill-rule="evenodd" d="M0 48 V0 H26 L34 8 V18 L26 26 H6 V48 Z M6 6 V20 H23.5 L28 15.5 V10.5 L23.5 6 Z"/>
+    <!-- R (x=48..82) -->
+    <path fill-rule="evenodd" transform="translate(48 0)" d="M0 48 V0 H26 L34 8 V18 L26 26 H21 L34 48 H27 L14 26 H6 V48 Z M6 6 V20 H23.5 L28 15.5 V10.5 L23.5 6 Z"/>
+    <!-- O (x=96..132) -->
+    <path fill-rule="evenodd" transform="translate(96 0)" d="M9 0 H27 L36 9 V39 L27 48 H9 L0 39 V9 Z M11.5 6 L6 11.5 V36.5 L11.5 42 H24.5 L30 36.5 V11.5 L24.5 6 Z"/>
+    <!-- J (x=146..176) -->
+    <path transform="translate(146 0)" d="M24 0 H30 V40 L22 48 H8 L0 40 V32 H6 V37.5 L10.5 42 H19.5 L24 37.5 Z"/>
+    <!-- E (x=190..222) -->
+    <path transform="translate(190 0)" d="M0 0 H32 V6 H6 V21 H26 V27 H6 V42 H32 V48 H0 Z"/>
+    <!-- C (x=236..270) -->
+    <path transform="translate(236 0)" d="M9 0 H25 L34 9 V15 H28 V11.5 L22.5 6 H11.5 L6 11.5 V36.5 L11.5 42 H22.5 L28 36.5 V33 H34 V39 L25 48 H9 L0 39 V9 Z"/>
+    <!-- T (x=284..318) -->
+    <path transform="translate(284 0)" d="M0 0 H34 V6 H20 V48 H14 V6 H0 Z"/>
+  </g>
+
+  <!-- Custom Vector Wordmark: ZERO (bold architectural weight, Zero-slashed O) -->
+  <g transform="translate(549 51)">
+    <!-- Z (x=0..52) -->
+    <path d="M0 0 H52 V10 L16 38 H52 V48 H0 V38 L36 10 H0 Z" fill="#FAFAFA"/>
+    <!-- E (x=68..116) -->
+    <path transform="translate(68 0)" d="M0 0 H48 V10 H10 V19 H40 V29 H10 V38 H48 V48 H0 Z" fill="#FAFAFA"/>
+    <!-- R (x=132..184) -->
+    <path fill-rule="evenodd" transform="translate(132 0)" d="M0 48 V0 H42 L52 10 V22 L42 32 H36 L52 48 H38 L22 32 H10 V48 Z M10 10 V22 H37.8 L42 17.8 V14.2 L37.8 10 Z" fill="#FAFAFA"/>
+    <!-- O (x=200..252, echoing Zero slash) -->
+    <g transform="translate(200 0)">
+      <path d="M15 0 H37 L40 3 L33 10 H19.1 L10 19.1 V28.9 L12.05 30.95 L5 38 L0 33 V15 Z" fill="#FAFAFA"/>
+      <path d="M37 48 H15 L12 45 L19 38 H32.9 L42 28.9 V19.1 L39.95 17.05 L47 10 L52 15 V33 Z" fill="#FAFAFA"/>
+      <path d="M2 45 L47 0 L50 3 L5 48 Z" fill="#8B5CF6"/>
+      <path d="M26 18.5 L31.5 24 L26 29.5 L20.5 24 Z" fill="#A78BFA"/>
+    </g>
+  </g>
+
+  <!-- Technical Hairline & Indicator Bar -->
+  <rect x="197" y="123" width="604" height="2" fill="#27272A"/>
+  <rect x="197" y="122" width="96" height="4" fill="#8B5CF6"/>
+  <rect x="789" y="122" width="12" height="4" fill="#A78BFA"/>
+</svg>

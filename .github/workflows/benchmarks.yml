@@ -1,0 +1,135 @@
+name: Benchmarks — Manual Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Benchmark suite to execute
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - foundation
+          - memory
+          - exec
+          - kernel
+
+permissions:
+  contents: read
+
+jobs:
+  run-benchmarks:
+    name: Run Benchmarks (${{ inputs.suite }})
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Verify toolchain versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "ninja version: $(ninja --version)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Command cmake, ninja, cl, ml64 | Format-Table Name, Source -AutoSize
+
+      - name: Cache FetchContent GoogleTest (_deps)
+        uses: actions/cache@v4
+        with:
+          path: build/msvc-release/_deps
+          key: ${{ runner.os }}-deps-msvc-release-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json') }}
+          restore-keys: |
+            ${{ runner.os }}-deps-msvc-release-
+
+      - name: Configure (msvc-release)
+        shell: pwsh
+        run: cmake --preset msvc-release
+
+      - name: Build (msvc-release)
+        shell: pwsh
+        run: cmake --build --preset msvc-release
+
+      - name: Run selected benchmark suites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $suite = "${{ inputs.suite }}"
+          $resultsDir = "benchmark-results"
+          New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
+
+          $benchmarks = @(
+            @{ Key = "foundation"; Name = "pz_benchmarks";        Exe = "build/msvc-release/pz_benchmarks.exe" },
+            @{ Key = "memory";     Name = "pz_memory_benchmarks"; Exe = "build/msvc-release/pz_memory_benchmarks.exe" },
+            @{ Key = "exec";       Name = "pz_exec_benchmarks";   Exe = "build/msvc-release/pz_exec_benchmarks.exe" },
+            @{ Key = "kernel";     Name = "pz_kernel_benchmarks"; Exe = "build/msvc-release/pz_kernel_benchmarks.exe" }
+          )
+
+          $selected = if ($suite -eq "all") {
+            $benchmarks
+          } else {
+            $benchmarks | Where-Object { $_.Key -eq $suite }
+          }
+
+          $header = @'
+          # Project Zero — Manual Benchmark Results (`msvc-release`, suite: `__SUITE__`)
+
+          > [!WARNING]
+          > **Virtualization Jitter Notice:** These measurements were collected on a shared GitHub-hosted `windows-latest` virtualized runner.
+          > Shared VM hypervisor scheduling, CPU throttling, and noisy neighbors introduce significant latency and multi-thread scaling jitter.
+          > **Do NOT compare these runner numbers directly against bare-metal reference hardware reports** (such as the Ryzen 9 9950X3D reports in `docs/benchmarks/`).
+
+          - **Commit:** `__SHA__`
+          - **Ref:** `__REF__`
+          - **Preset:** `msvc-release`
+          '@
+          $header = $header.Replace('__SUITE__', $suite).
+            Replace('__SHA__', '${{ github.sha }}').
+            Replace('__REF__', '${{ github.ref }}')
+          $header | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+          foreach ($bench in $selected) {
+            if (-not (Test-Path $bench.Exe)) {
+              Write-Error "Expected benchmark binary not found: $($bench.Exe)"
+              exit 1
+            }
+
+            $outFile = Join-Path $resultsDir "$($bench.Name).txt"
+            Write-Host "=== Running $($bench.Name) ($($bench.Exe)) ==="
+            $prevErrorAction = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            & $bench.Exe 2>&1 | Tee-Object -FilePath $outFile
+            $exitCode = $LASTEXITCODE
+            $ErrorActionPreference = $prevErrorAction
+            if ($exitCode -ne 0) {
+              Write-Error "$($bench.Name) exited with code $exitCode"
+              exit $exitCode
+            }
+
+            $rawOutput = Get-Content -Path $outFile -Raw
+            @(
+              ""
+              "## $($bench.Name)"
+              ""
+              '```text'
+              $rawOutput.TrimEnd()
+              '```'
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+
+      - name: Upload benchmark results artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-results-${{ inputs.suite }}
+          path: benchmark-results
+          if-no-files-found: warn
+          retention-days: 14

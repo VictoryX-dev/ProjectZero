@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "pz/memory/retirement_manager.hpp"
 
 #include <cstddef>

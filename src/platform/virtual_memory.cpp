@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "pz/platform/virtual_memory.hpp"
 
 #ifndef _WIN32_WINNT

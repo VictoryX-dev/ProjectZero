@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <stdint.h>
 
 /* Minimal PE32+ static TLS layout for /NODEFAULTLIB so link.exe emits IMAGE_DIRECTORY_ENTRY_TLS.

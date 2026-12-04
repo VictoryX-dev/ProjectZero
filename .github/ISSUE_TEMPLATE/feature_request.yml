@@ -1,0 +1,58 @@
+name: Feature Request
+description: Propose an architectural or systems engineering improvement aligned with Project Zero's roadmap.
+title: "[Proposal]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for **architectural and engineering proposals**. Before submitting, review `docs/architecture/` (especially `decisions.md` and `subsystem-boundaries.md`).
+        Note: Project Zero is an early-stage clean-room runtime with no retail application compatibility, and software licensing is pending maintainer approval.
+
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Subsystem
+      description: Primary subsystem targeted by this proposal.
+      options:
+        - Core / Foundation
+        - Memory
+        - Native Execution / ABI
+        - Kernel
+        - Graphics / D3D12
+        - Build / CI
+        - Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What engineering problem, architectural gap, or limitation does this proposal address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Design & Trade-Offs
+      description: Outline the proposed design, affected subsystem boundaries, lock hierarchy/concurrency implications, and rejected alternatives.
+    validations:
+      required: true
+
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification & Testing Strategy
+      description: How will correctness, determinism, W^X/ABI invariants, and ASan cleanliness be verified via GoogleTest/CTest or benchmarks?
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: compliance
+    attributes:
+      label: Clean-Room Confirmation
+      options:
+        - label: I confirm this proposal relies strictly on clean-room design and contains NO proprietary SDKs, retail binaries, or copyrighted material.
+          required: true

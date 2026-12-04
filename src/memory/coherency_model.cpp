@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "pz/memory/coherency_model.hpp"
 
 #ifndef _WIN32_WINNT

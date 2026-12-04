@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <stdint.h>
 
 static uint64_t fib_inner(uint32_t n, uint64_t salt) {

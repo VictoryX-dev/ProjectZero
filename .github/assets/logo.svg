@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <title>Project Zero Logo</title>
+  <!-- Architectural Square Badge -->
+  <rect x="0" y="0" width="512" height="512" rx="96" fill="#09090B"/>
+  <!-- Inner Concentric Hairline Frame -->
+  <rect x="16" y="16" width="480" height="480" rx="80" stroke="#27272A" stroke-width="2"/>
+  <!-- Precision Corner Registration Ticks -->
+  <g stroke="#3F3F46" stroke-width="2" stroke-linecap="square">
+    <path d="M52 68 V52 H68"/>
+    <path d="M444 52 H460 V68"/>
+    <path d="M52 444 V460 H68"/>
+    <path d="M444 460 H460 V444"/>
+  </g>
+  <!-- Subtle Crosshair Axis Reference Dots -->
+  <g fill="#27272A">
+    <rect x="254" y="48" width="4" height="10"/>
+    <rect x="254" y="454" width="4" height="10"/>
+    <rect x="48" y="254" width="10" height="4"/>
+    <rect x="454" y="254" width="10" height="4"/>
+  </g>
+  <!-- Centerpiece: Geometric Zero Symbol -->
+  <g transform="translate(256 256) scale(1.06)">
+    <!-- Upper-Left Chamfered Octagonal Arc -->
+    <path d="M82 -118 L60 -140 H-60 L-140 -60 V60 L-118 82 L-85.5 49.5 L-94 41 V-41 L-41 -94 H41 L49.5 -85.5 Z" fill="#FAFAFA"/>
+    <!-- Lower-Right Chamfered Octagonal Arc -->
+    <path d="M-82 118 L-60 140 H60 L140 60 V-60 L118 -82 L85.5 -49.5 L94 -41 V41 L41 94 H-41 L-49.5 85.5 Z" fill="#FAFAFA"/>
+    <!-- 45-Degree Engineered Diagonal Slash -->
+    <path d="M-147 129 L129 -147 L147 -129 L-129 147 Z" fill="#8B5CF6"/>
+    <!-- Core Accent Node -->
+    <path d="M0 -25 L25 0 L0 25 L-25 0 Z" fill="#A78BFA"/>
+  </g>
+</svg>

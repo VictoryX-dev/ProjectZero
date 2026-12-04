@@ -1,0 +1,78 @@
+name: Bug Report
+description: Report a reproducible runtime, build, or CTest failure in Project Zero.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for reproducible **runtime, build, or test suite bugs** in Project Zero (`v0.3.0-native-execution`, Windows x86-64).
+        **Do NOT use this form for retail game or commercial application compatibility reports** — Project Zero has no retail application compatibility yet.
+        For security vulnerabilities, see `SECURITY.md` instead of opening a public issue.
+
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Subsystem
+      description: Which subsystem or area is affected?
+      options:
+        - Core / Foundation
+        - Memory
+        - Native Execution / ABI
+        - Kernel
+        - Graphics / D3D12
+        - Build / CI
+        - Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Specify your Windows build, CPU, compiler/toolchain, and CMake preset.
+      value: |
+        - **Windows Build:** (e.g., Windows 11 23H2 Build 22631)
+        - **CPU:** (e.g., AMD Ryzen 9 7950X / Intel Core i9-13900K)
+        - **Compiler / Toolchain:** (e.g., MSVC 2022 17.x, Ninja, CMake 3.28+)
+        - **CMake Preset:** (e.g., msvc-debug / msvc-release / msvc-asan)
+        - **Commit / Tag:** (e.g., v0.4.0-kernel-compatibility)
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction Steps
+      description: Minimal, deterministic steps or synthetic test command to reproduce the issue.
+      placeholder: |
+        1. cmake --preset msvc-debug
+        2. cmake --build --preset msvc-debug
+        3. ctest --preset msvc-debug -R <test_name>
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs Actual Behavior
+      description: Describe what you expected to happen and what actually occurred.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / CTest Output
+      description: Paste relevant compiler diagnostics, ASan output, or CTest failure logs.
+      render: text
+
+  - type: checkboxes
+    id: compliance
+    attributes:
+      label: Scope & Clean-Room Compliance
+      options:
+        - label: I confirm this is NOT a retail game or commercial application compatibility report.
+          required: true
+        - label: I confirm this report contains NO retail binaries, firmware, proprietary SDKs, or copyrighted material.
+          required: true

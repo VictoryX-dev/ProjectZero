@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "pz_payload_common.h"
 
 uint64_t pz_ref_a_add_u64(uint64_t a, uint64_t b) {

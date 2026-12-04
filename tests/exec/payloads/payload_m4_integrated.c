@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <stdint.h>
 
 __declspec(dllimport) int32_t pz_k_event_set(uint64_t handle);

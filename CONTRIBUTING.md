@@ -1,0 +1,106 @@
+# Contributing to Project Zero
+
+Thank you for your interest in contributing to **Project Zero**. Project Zero is an experimental, clean-room systems runtime research project built from first principles on **Windows x86-64** (`v0.4.0-kernel-compatibility`).
+
+> [!IMPORTANT]
+> **Licensing (`GPL-3.0-or-later`):** Project Zero is licensed under the **GNU General Public License v3.0 or later** (`SPDX-License-Identifier: GPL-3.0-or-later`; see [`LICENSE`](LICENSE)). All contributions are accepted under `GPL-3.0-or-later`, and all existing third-party notices and license headers must be preserved. Do not incorporate incompatible or proprietary dependencies without prior maintainer review.
+
+---
+
+## Engineering Standards
+
+Every contribution to Project Zero is held to strict systems-engineering standards:
+
+- **First-Principles Systems Engineering:** Designs must reflect measured OS, hardware, and ABI realities rather than assumptions. Follow the evidence taxonomy (`[VERIFIED]`, `[INFERRED]`, `[UNKNOWN]`) documented in [decisions.md](docs/architecture/decisions.md) (`ADR-007`).
+- **Modern C++23 (`MSVC 2022`):** Target C++23 on Windows x86-64 with warnings treated as errors (`/W4 /WX` via `PZ_WARNINGS_AS_ERRORS=ON`).
+- **Zero Undefined Behavior:** Code must pass cleanly under Debug, Release, and AddressSanitizer (`msvc-asan`) builds with zero compiler warnings or sanitizer findings.
+- **Explicit Ownership & Error Handling:** Use explicit resource lifetimes and `std::expected`-based error propagation at runtime boundaries (`ADR-006`). Avoid hidden global state, speculative lock-free structures (`ADR-004`), and violations of the global lock hierarchy (`ADR-010`, `ADR-017`).
+- **W^X & Security Discipline:** Never map persistent or transient `RWX` (`PAGE_EXECUTE_READWRITE`) memory (`ADR-014`). Note that `pz_exec` is an experimental native execution harness and **not** a security sandbox—see [SECURITY.md](SECURITY.md).
+- **Deterministic Tests:** Every change must be backed by deterministic unit and/or regression tests using GoogleTest and CTest. Avoid flaky timing-based assertions or external network dependencies.
+
+---
+
+## Architecture Documentation
+
+Before proposing or implementing changes, review the architecture specifications and Architecture Decision Records (ADRs) in [`docs/architecture/`](docs/architecture/):
+
+- [overview.md](docs/architecture/overview.md) — Project scope, system overview, and subsystem map
+- [decisions.md](docs/architecture/decisions.md) — Accepted ADRs (`ADR-001` through the current milestone)
+- [subsystem-boundaries.md](docs/architecture/subsystem-boundaries.md) — Explicit subsystem ownership and dependency boundaries
+- [memory-model.md](docs/architecture/memory-model.md) — Virtual/physical memory model, aliasing, and coherency
+- [concurrency-model.md](docs/architecture/concurrency-model.md) — Lock hierarchy and thread-safety invariants
+- [graphics-model.md](docs/architecture/graphics-model.md) — Graphics command architecture blueprint
+- [development-roadmap.md](docs/architecture/development-roadmap.md) — Milestone progression
+
+---
+
+## Building & Running the Test Suite
+
+### Prerequisites
+
+- **OS:** Windows 10 / 11 (x86-64)
+- **Toolchain:** Visual Studio 2022 (MSVC `cl.exe` and MASM64 `ml64.exe`)
+- **Build System:** CMake **3.28+** and **Ninja**
+- **Test Framework:** GoogleTest & CTest (configured automatically via CMake)
+
+Run commands from an **x64 Native Tools Command Prompt for VS 2022** (or a shell initialized with `vcvars64.bat`).
+
+### Configure, Build, and Test Presets
+
+Project Zero defines standard presets in [`CMakePresets.json`](CMakePresets.json). All pull requests are expected to pass the full test suite (**68 CTest cases** as of `v0.4.0-kernel-compatibility`) across Debug, Release, and ASan presets:
+
+#### MSVC Debug (`msvc-debug`)
+
+```powershell
+cmake --preset msvc-debug
+cmake --build --preset msvc-debug
+ctest --preset msvc-debug
+```
+
+#### MSVC Release (`msvc-release`)
+
+```powershell
+cmake --preset msvc-release
+cmake --build --preset msvc-release
+ctest --preset msvc-release
+```
+
+#### MSVC AddressSanitizer (`msvc-asan`)
+
+```powershell
+cmake --preset msvc-asan
+cmake --build --preset msvc-asan
+ctest --preset msvc-asan
+```
+
+### Determinism & Stress Verification
+
+To verify that tests are deterministic and free of race conditions or flaky state, run repeated CTest passes:
+
+```powershell
+ctest --preset msvc-debug --repeat until-fail:5
+ctest --preset msvc-release --repeat until-fail:5
+ctest --preset msvc-asan --repeat until-fail:5
+```
+
+---
+
+## Pull Request Expectations
+
+1. **Focused Diffs:** Keep pull requests tightly scoped to a single subsystem, bug fix, or architectural change. Avoid unrelated formatting churn.
+2. **Tests Required:** Include unit and regression tests for all new functionality and bug fixes. Bug fixes should include a regression test that fails prior to the fix.
+3. **Zero Warnings & Clean Sanitizer Runs:** Verify clean builds and passing tests under `msvc-debug`, `msvc-release`, and `msvc-asan` with `/W4 /WX` enabled.
+4. **Architecture Alignment:** Respect subsystem boundaries and lock hierarchy rules. If your change introduces or alters an architectural invariant, document it alongside the relevant ADR in `docs/architecture/decisions.md`.
+5. **Complete the PR Template:** Fill out all sections and checklists in [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md).
+
+---
+
+## Clean-Room & Legal Policy
+
+Project Zero is strictly **clean-room**:
+
+- **Never** submit, reference, or incorporate retail game binaries, ISOs, console firmware, decryption keys, or copyrighted game assets.
+- **Never** submit or depend on proprietary console SDKs, leaked headers, or decompiled/disassembled commercial code.
+- **All** synthetic test payloads, PE32+ fixtures, and benchmarks must be original and self-authored.
+
+Submissions violating this policy will be rejected and removed immediately.

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Freestanding synthetic guest payloads (never instrumented with ASan or /RTC1)
 if(MSVC)
     foreach(cfg_var

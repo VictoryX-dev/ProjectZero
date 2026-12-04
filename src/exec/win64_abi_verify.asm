@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ============================================================================
 ; Project Zero — Win64 ABI Canary Verification Boundary (MASM64 / ml64.exe)
 ; ============================================================================

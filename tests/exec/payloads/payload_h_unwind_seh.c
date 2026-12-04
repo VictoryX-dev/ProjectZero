@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include <stdint.h>
 
 __declspec(noinline) static uint64_t nested_fault_frame(uint32_t depth, volatile uint64_t* target) {
