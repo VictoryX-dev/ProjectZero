@@ -130,12 +130,37 @@ constexpr auto kD3d12FeatureOptions16 = static_cast<D3D12_FEATURE>(45);
         caps.is_cache_coherent_uma = (arch.CacheCoherentUMA == TRUE);
     }
 
-    // Options (ResourceBindingTier, ResourceHeapTier)
+    // Options (ResourceBindingTier, ResourceHeapTier, TiledResourcesTier)
     D3D12_FEATURE_DATA_D3D12_OPTIONS opts{};
     if (SUCCEEDED(device->CheckFeatureSupport(
             D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts)))) {
         caps.resource_binding_tier = static_cast<std::uint32_t>(opts.ResourceBindingTier);
         caps.resource_heap_tier = static_cast<std::uint32_t>(opts.ResourceHeapTier);
+        caps.tiled_resources_tier = static_cast<std::uint32_t>(opts.TiledResourcesTier);
+    }
+
+    // Options5 (RaytracingTier: 0 = None, 10 = Tier_1_0, 11 = Tier_1_1)
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
+    if (SUCCEEDED(device->CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5)))) {
+        caps.raytracing_tier = static_cast<std::uint32_t>(opts5.RaytracingTier);
+    }
+
+    // Options6 (VariableShadingRateTier & ShadingRateImageTileSize)
+    D3D12_FEATURE_DATA_D3D12_OPTIONS6 opts6{};
+    if (SUCCEEDED(device->CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS6, &opts6, sizeof(opts6)))) {
+        caps.variable_shading_rate_tier =
+            static_cast<std::uint32_t>(opts6.VariableShadingRateTier);
+        caps.shading_rate_image_tile_size = opts6.ShadingRateImageTileSize;
+    }
+
+    // Options7 (MeshShaderTier: 0/10, SamplerFeedbackTier: 0/90/100)
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 opts7{};
+    if (SUCCEEDED(device->CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS7, &opts7, sizeof(opts7)))) {
+        caps.mesh_shader_tier = static_cast<std::uint32_t>(opts7.MeshShaderTier);
+        caps.sampler_feedback_tier = static_cast<std::uint32_t>(opts7.SamplerFeedbackTier);
     }
 
     // Options12 (Enhanced Barriers)
@@ -213,6 +238,9 @@ struct D3d12DeviceContext::Impl {
     ComPtr<IDXGIFactory6> factory{};
     ComPtr<IDXGIAdapter3> adapter{};
     ComPtr<ID3D12Device> device{};
+    ComPtr<ID3D12Device2> device2{};
+    ComPtr<ID3D12Device5> device5{};
+    ComPtr<ID3D12Device8> device8{};
     ComPtr<ID3D12DebugDevice> debug_device{};
     ComPtr<ID3D12InfoQueue> info_queue{};
 
@@ -229,6 +257,9 @@ struct D3d12DeviceContext::Impl {
         // Release in clean reverse dependency order.
         info_queue.Reset();
         debug_device.Reset();
+        device8.Reset();
+        device5.Reset();
+        device2.Reset();
         device.Reset();
         adapter.Reset();
         factory.Reset();
@@ -439,6 +470,9 @@ core::Result<std::unique_ptr<D3d12DeviceContext>> D3d12DeviceContext::create(
             static_cast<std::uint32_t>(a3hr)));
     }
     impl->device = std::move(created_device);
+    (void)impl->device.As(&impl->device2);
+    (void)impl->device.As(&impl->device5);
+    (void)impl->device.As(&impl->device8);
     impl->caps = probe_adapter_capabilities(chosen_adapter.Get(), impl->device.Get());
 
     // 5. Attach ID3D12InfoQueue & ID3D12DebugDevice when Debug Layer is active.
@@ -691,6 +725,18 @@ std::uint64_t D3d12DeviceContext::report_live_device_objects_summary() const noe
 
 ID3D12Device* D3d12DeviceContext::native_device() const noexcept {
     return impl_ ? impl_->device.Get() : nullptr;
+}
+
+ID3D12Device2* D3d12DeviceContext::native_device2() const noexcept {
+    return impl_ ? impl_->device2.Get() : nullptr;
+}
+
+ID3D12Device5* D3d12DeviceContext::native_device5() const noexcept {
+    return impl_ ? impl_->device5.Get() : nullptr;
+}
+
+ID3D12Device8* D3d12DeviceContext::native_device8() const noexcept {
+    return impl_ ? impl_->device8.Get() : nullptr;
 }
 
 IDXGIAdapter3* D3d12DeviceContext::native_adapter() const noexcept {

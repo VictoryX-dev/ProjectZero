@@ -10,16 +10,25 @@
 
 // Forward-declare Win32/D3D12/DXGI COM interfaces so public headers stay free of <Windows.h>.
 struct ID3D12Device;
+struct ID3D12Device2;
+struct ID3D12Device5;
+struct ID3D12Device8;
 struct ID3D12Resource;
 struct ID3D12Heap;
 struct ID3D12CommandQueue;
 struct ID3D12CommandList;
 struct ID3D12GraphicsCommandList;
+struct ID3D12GraphicsCommandList4;
+struct ID3D12GraphicsCommandList5;
+struct ID3D12GraphicsCommandList6;
+struct ID3D12GraphicsCommandList7;
 struct ID3D12CommandAllocator;
 struct ID3D12Fence;
 struct ID3D12DescriptorHeap;
 struct ID3D12PipelineState;
 struct ID3D12PipelineLibrary1;
+struct ID3D12StateObject;
+struct ID3D12StateObjectProperties;
 struct ID3D12RootSignature;
 struct ID3D12CommandSignature;
 struct ID3D12QueryHeap;
@@ -46,8 +55,11 @@ using IndirectSignatureHandle = core::StrongId<IndirectSignatureTag, std::uint64
 enum class PipelineKind : std::uint8_t {
     Graphics = 0,
     Compute = 1,
-    // Production DXR is explicitly deferred to Milestone 10 (ADR-027); seam only.
+    // Retained for M6 backwards-compatibility tests (ADR-027).
     RaytracingUnsupportedInM6 = 2,
+    // Milestone 10 production DXR & Mesh pipelines (ADR-049, ADR-050).
+    Raytracing = 3,
+    Mesh = 4,
 };
 
 struct CpuDescriptorTag {};
@@ -148,6 +160,8 @@ enum class GpuResourceState : std::uint32_t {
     CopyDest = 0x400u,
     CopySource = 0x800u,
     GenericRead = 0x1u | 0x2u | 0x40u | 0x80u | 0x200u | 0x800u,
+    RaytracingAccelerationStructure = 0x400000u,
+    ShadingRateSource = 0x1000000u,
 };
 
 struct AdapterCapabilities {
@@ -170,6 +184,18 @@ struct AdapterCapabilities {
     std::uint32_t resource_binding_tier{0};
     std::uint32_t resource_heap_tier{0};
     bool enhanced_barriers_supported{false};
+    // Milestone 10 advanced GPU capability tiers (ADR-049, ADR-050):
+    // raytracing_tier: 0 = None, 10 = Tier_1_0, 11 = Tier_1_1
+    std::uint32_t raytracing_tier{0};
+    // mesh_shader_tier: 0 = None, 10 = Tier_1
+    std::uint32_t mesh_shader_tier{0};
+    // variable_shading_rate_tier: 0 = None, 1 = Tier_1, 2 = Tier_2
+    std::uint32_t variable_shading_rate_tier{0};
+    std::uint32_t shading_rate_image_tile_size{0};
+    // sampler_feedback_tier: 0 = None, 90 = Tier_0_9, 100 = Tier_1_0
+    std::uint32_t sampler_feedback_tier{0};
+    // tiled_resources_tier: 0 = NotSupported, 1..4
+    std::uint32_t tiled_resources_tier{0};
 };
 
 struct DxgiMemoryBudgetInfo {

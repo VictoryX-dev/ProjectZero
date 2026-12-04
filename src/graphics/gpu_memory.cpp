@@ -578,6 +578,12 @@ core::Result<GpuResourceId> GpuMemoryManager::create_buffer(const GpuBufferDesc&
         return std::unexpected(core::Error::make(
             core::ErrorCategory::InvalidArgument, "buffer size must be non-zero"));
     }
+    if (desc.initial_raytracing_as_state &&
+        desc.domain != GpuHeapDomain::DefaultDeviceLocal) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "initial_raytracing_as_state requires GpuHeapDomain::DefaultDeviceLocal"));
+    }
     if (desc.allow_uav &&
         (desc.domain == GpuHeapDomain::Upload || desc.domain == GpuHeapDomain::Readback)) {
         return std::unexpected(core::Error::make(
@@ -592,19 +598,30 @@ core::Result<GpuResourceId> GpuMemoryManager::create_buffer(const GpuBufferDesc&
             "D3D12_HEAP_TYPE_GPU_UPLOAD is not supported by this adapter/runtime"));
     }
 
+    std::uint64_t effective_width = desc.size.value();
+    if (desc.initial_raytracing_as_state) {
+        const auto as_aligned = core::align_up(effective_width, 256ULL);
+        if (!as_aligned.has_value()) {
+            return std::unexpected(as_aligned.error());
+        }
+        effective_width = as_aligned.value();
+    }
+
     D3D12_RESOURCE_DESC rd{};
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     rd.Alignment = 0;
-    rd.Width = desc.size.value();
+    rd.Width = effective_width;
     rd.Height = 1;
     rd.DepthOrArraySize = 1;
     rd.MipLevels = 1;
     rd.Format = DXGI_FORMAT_UNKNOWN;
     rd.SampleDesc = {1, 0};
     rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    rd.Flags = desc.allow_uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+    rd.Flags = (desc.allow_uav || desc.initial_raytracing_as_state)
+                   ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                   : D3D12_RESOURCE_FLAG_NONE;
 
-    const auto aligned_sz = core::align_up(desc.size.value(), kPlacedAlignment);
+    const auto aligned_sz = core::align_up(effective_width, kPlacedAlignment);
     if (!aligned_sz.has_value()) {
         return std::unexpected(aligned_sz.error());
     }
@@ -612,13 +629,14 @@ core::Result<GpuResourceId> GpuMemoryManager::create_buffer(const GpuBufferDesc&
     Impl::ResourceRecord rec{};
     rec.id = GpuResourceId{impl_->next_resource_id.fetch_add(1, std::memory_order_relaxed)};
     rec.domain = desc.domain;
-    rec.size_bytes = desc.size.value();
+    rec.size_bytes = effective_width;
     rec.aligned_size_bytes = aligned_sz.value();
     rec.is_texture = false;
 
     const bool can_place =
         desc.use_placed_suballocation &&
-        desc.domain == GpuHeapDomain::DefaultDeviceLocal;
+        desc.domain == GpuHeapDomain::DefaultDeviceLocal &&
+        !desc.initial_raytracing_as_state;
 
     if (can_place) {
         std::unique_lock lock{impl_->mutex};
@@ -673,8 +691,13 @@ core::Result<GpuResourceId> GpuMemoryManager::create_buffer(const GpuBufferDesc&
     switch (desc.domain) {
         case GpuHeapDomain::DefaultDeviceLocal:
             hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-            init_state = D3D12_RESOURCE_STATE_COMMON;
-            rec.initial_state = GpuResourceState::Common;
+            if (desc.initial_raytracing_as_state) {
+                init_state = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+                rec.initial_state = GpuResourceState::RaytracingAccelerationStructure;
+            } else {
+                init_state = D3D12_RESOURCE_STATE_COMMON;
+                rec.initial_state = GpuResourceState::Common;
+            }
             break;
         case GpuHeapDomain::Upload:
             hp.Type = D3D12_HEAP_TYPE_UPLOAD;

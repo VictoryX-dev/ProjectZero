@@ -11,7 +11,10 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include <unknwn.h>
+#include <oleauto.h>
 #include <d3d12.h>
+#include <dxcapi.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -21,6 +24,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -2334,6 +2338,1106 @@ core::Result<DifferentialSuiteReport> DifferentialRenderValidator::run_m9_bindle
         return std::unexpected(core::Error::make(
             core::ErrorCategory::OutOfMemory,
             "exception in DifferentialRenderValidator::run_m9_bindless_and_tiled_suite"));
+    }
+}
+
+namespace {
+
+// Helper to compile SM 6.x HLSL (including lib_6_5, cs_6_5, as_6_5, ms_6_5, ps_6_5) via Windows SDK dxcompiler.dll
+// when offline .dxil files are not present in external_shader_dir.
+[[nodiscard]] core::Result<std::vector<std::byte>> compile_m10_hlsl_profile(
+    std::string_view hlsl_source,
+    std::wstring_view profile,
+    std::wstring_view entry_point) noexcept {
+    static constexpr const wchar_t* kDirs[] = {
+        nullptr,
+        L"C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.22621.0\\x64\\",
+        L"C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\x64\\",
+    };
+    HMODULE hm_dxil = nullptr;
+    HMODULE hm_comp = nullptr;
+    DxcCreateInstanceProc fn_comp = nullptr;
+    for (const wchar_t* dir : kDirs) {
+        const DWORD flags = dir ? (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) : 0u;
+        std::wstring p_dxil = dir ? (std::wstring(dir) + L"dxil.dll") : L"dxil.dll";
+        std::wstring p_comp = dir ? (std::wstring(dir) + L"dxcompiler.dll") : L"dxcompiler.dll";
+        hm_dxil = LoadLibraryExW(p_dxil.c_str(), nullptr, flags);
+        if (!hm_dxil) continue;
+        hm_comp = LoadLibraryExW(p_comp.c_str(), nullptr, flags);
+        if (!hm_comp) continue;
+        fn_comp = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(hm_comp, "DxcCreateInstance"));
+        if (fn_comp != nullptr) break;
+    }
+    if (fn_comp == nullptr) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::UnsupportedFeature,
+            "dxcompiler.dll unavailable for M10 shader fallback compile"));
+    }
+
+    try {
+        ComPtr<IDxcCompiler3> compiler;
+        if (FAILED(fn_comp(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) || !compiler) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::PlatformWin32, "DxcCreateInstance(CLSID_DxcCompiler) failed"));
+        }
+        std::wstring prof_s(profile);
+        std::wstring entry_s(entry_point);
+        std::vector<LPCWSTR> args = {L"-T", prof_s.c_str(), L"-WX", L"-Ges", L"-O3"};
+        if (!entry_s.empty()) {
+            args.push_back(L"-E");
+            args.push_back(entry_s.c_str());
+        }
+        DxcBuffer src{hlsl_source.data(), hlsl_source.size(), DXC_CP_UTF8};
+        ComPtr<IDxcResult> res;
+        if (FAILED(compiler->Compile(&src, args.data(), static_cast<UINT32>(args.size()), nullptr, IID_PPV_ARGS(&res))) || !res) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::PlatformWin32, "IDxcCompiler3::Compile failed for M10 shader"));
+        }
+        HRESULT st = E_FAIL;
+        (void)res->GetStatus(&st);
+        if (FAILED(st)) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument,
+                "M10 HLSL compilation returned error status",
+                static_cast<std::uint32_t>(st)));
+        }
+        ComPtr<IDxcBlob> obj;
+        if (FAILED(res->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&obj), nullptr)) || !obj || obj->GetBufferSize() == 0) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::PlatformWin32, "M10 DXC compile produced empty object"));
+        }
+        std::vector<std::byte> bytes(obj->GetBufferSize());
+        std::memcpy(bytes.data(), obj->GetBufferPointer(), bytes.size());
+        return bytes;
+    } catch (...) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory, "exception compiling M10 HLSL"));
+    }
+}
+
+[[nodiscard]] core::Result<std::string> read_text_file_if_exists(const std::filesystem::path& p) noexcept {
+    try {
+        std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) {
+            return std::unexpected(core::Error::make(core::ErrorCategory::InvalidArgument, "shader file not found"));
+        }
+        const auto sz = ifs.tellg();
+        if (sz <= 0) {
+            return std::unexpected(core::Error::make(core::ErrorCategory::InvalidArgument, "shader file empty"));
+        }
+        std::string s(static_cast<std::size_t>(sz), '\0');
+        ifs.seekg(0);
+        ifs.read(s.data(), sz);
+        return s;
+    } catch (...) {
+        return std::unexpected(core::Error::make(core::ErrorCategory::OutOfMemory, "failed to read shader file"));
+    }
+}
+
+constexpr std::string_view kM10VrsEnhancedHlsl = R"(
+cbuffer VrsParams : register(b0) {
+    uint g_width;
+    uint g_height;
+    float g_phase;
+    uint g_mode;
+};
+Texture2D<float4> g_src_tex : register(t0);
+RWTexture2D<float4> g_dst_tex : register(u0);
+struct VsOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+VsOut vs_vrs(uint vid : SV_VertexID) {
+    VsOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.5f, 1.0f);
+    o.uv = uv;
+    return o;
+}
+float4 ps_vrs(VsOut i) : SV_Target0 {
+    float2 p = i.uv * 2.0f - 1.0f;
+    float r = length(p);
+    float ring = sin(r * 38.0f + g_phase) * 0.5f + 0.5f;
+    float grid = sin(i.uv.x * 64.0f) * sin(i.uv.y * 64.0f) * 0.5f + 0.5f;
+    float3 col = float3(
+        saturate(0.18f + 0.72f * ring),
+        saturate(0.22f + 0.65f * grid),
+        saturate(0.88f - 0.55f * r));
+    return float4(col, 1.0f);
+}
+[numthreads(8, 8, 1)]
+void cs_enhanced_post(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_width || tid.y >= g_height) return;
+    float4 s = g_src_tex.Load(int3(tid.xy, 0));
+    float3 out_rgb = saturate(s.rgb * float3(0.96f, 1.02f, 0.98f) + float3(0.02f, 0.01f, 0.02f));
+    g_dst_tex[tid.xy] = float4(out_rgb, 1.0f);
+}
+)";
+
+// Enhanced-barrier-only readback helper (NEVER mixes legacy ResourceBarrier transitions on EB textures!)
+[[nodiscard]] core::Result<std::vector<std::uint8_t>> readback_rgba8_enhanced_barrier(
+    GraphicsRuntime& rt,
+    ID3D12Resource* tex,
+    std::uint32_t width,
+    std::uint32_t height,
+    D3D12_BARRIER_LAYOUT current_layout,
+    D3D12_BARRIER_SYNC current_sync,
+    D3D12_BARRIER_ACCESS current_access) noexcept {
+    const std::uint32_t row_pitch = (width * 4u + 255u) & ~255u;
+    const std::uint64_t rb_bytes = static_cast<std::uint64_t>(row_pitch) * height;
+    auto rb_r = rt.gpu_memory().create_buffer(GpuBufferDesc{
+        .size = ByteSize{rb_bytes},
+        .domain = GpuHeapDomain::Readback,
+        .use_placed_suballocation = false,
+    });
+    if (!rb_r.has_value()) return std::unexpected(rb_r.error());
+    auto rb_guard = core::make_scope_exit([&]() noexcept {
+        (void)rt.gpu_memory().retire_resource(*rb_r, {});
+        (void)rt.poll_and_reclaim();
+    });
+    auto rb_info = rt.gpu_memory().query_resource(*rb_r);
+    if (!rb_info.has_value()) return std::unexpected(rb_info.error());
+
+    auto lease = rt.command_pool().acquire_context(GpuQueueType::Direct, false, false);
+    if (!lease.has_value()) return std::unexpected(lease.error());
+
+    D3D12_TEXTURE_BARRIER to_copy{};
+    to_copy.SyncBefore = current_sync;
+    to_copy.SyncAfter = D3D12_BARRIER_SYNC_COPY;
+    to_copy.AccessBefore = current_access;
+    to_copy.AccessAfter = D3D12_BARRIER_ACCESS_COPY_SOURCE;
+    to_copy.LayoutBefore = current_layout;
+    to_copy.LayoutAfter = D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+    to_copy.pResource = tex;
+    to_copy.Subresources = {0xFFFFFFFFu, 0, 0, 0, 0, 0};
+    to_copy.Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE;
+    lease->recorder().enhanced_texture_barrier(to_copy);
+
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = rb_info->resource;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint.Offset = 0;
+    dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    dst.PlacedFootprint.Footprint.Width = width;
+    dst.PlacedFootprint.Footprint.Height = height;
+    dst.PlacedFootprint.Footprint.Depth = 1;
+    dst.PlacedFootprint.Footprint.RowPitch = row_pitch;
+
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = tex;
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.SubresourceIndex = 0;
+    lease->recorder().copy_texture_region(dst, 0, 0, 0, src, nullptr);
+
+    D3D12_TEXTURE_BARRIER back{};
+    back.SyncBefore = D3D12_BARRIER_SYNC_COPY;
+    back.SyncAfter = current_sync;
+    back.AccessBefore = D3D12_BARRIER_ACCESS_COPY_SOURCE;
+    back.AccessAfter = current_access;
+    back.LayoutBefore = D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+    back.LayoutAfter = current_layout;
+    back.pResource = tex;
+    back.Subresources = {0xFFFFFFFFu, 0, 0, 0, 0, 0};
+    back.Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE;
+    lease->recorder().enhanced_texture_barrier(back);
+
+    auto tk = rt.command_pool().submit_and_recycle(std::move(*lease), rt.direct_queue());
+    if (!tk.has_value()) return std::unexpected(tk.error());
+    if (auto w = rt.direct_queue().wait_for_epoch_cpu(tk->epoch); !w.has_value()) {
+        return std::unexpected(w.error());
+    }
+
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(width) * height * 4u);
+    const auto* mapped = reinterpret_cast<const std::uint8_t*>(rb_info->mapped_cpu_ptr);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        std::memcpy(
+            out.data() + static_cast<std::size_t>(y) * width * 4u,
+            mapped + static_cast<std::size_t>(y) * row_pitch,
+            static_cast<std::size_t>(width) * 4u);
+    }
+    return out;
+}
+
+}  // namespace
+
+core::Result<DifferentialSuiteReport> DifferentialRenderValidator::run_m10_dxr_and_advanced_suite(
+    GraphicsRuntime& rt,
+    RaytracingManager& rt_mgr,
+    AdvancedGraphicsManager& adv_mgr,
+    ExternalDxilIngestor& ingestor,
+    std::string_view external_shader_dir,
+    std::uint32_t width,
+    std::uint32_t height,
+    bool test_command_ir) noexcept {
+    if (width < 64u || height < 64u || (width % 16u) != 0u || (height % 16u) != 0u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "run_m10_dxr_and_advanced_suite requires width/height >= 64 and multiples of 16"));
+    }
+    ID3D12Device* dev = rt.device().native_device();
+    ID3D12Device5* dev5 = rt.device().native_device5();
+    if (dev == nullptr || dev5 == nullptr || !rt_mgr.is_raytracing_supported() ||
+        !rt_mgr.is_inline_rayquery_supported()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::UnsupportedFeature,
+            "DXR 1.1 hardware support required for run_m10_dxr_and_advanced_suite"));
+    }
+
+    try {
+        auto pso_cache_r = PipelineCache::create(rt.device(), rt.retirement(), 1);
+        if (!pso_cache_r.has_value()) return std::unexpected(pso_cache_r.error());
+        PipelineCache& pso_cache = **pso_cache_r;
+        pso_cache.set_fallback_policy(PipelineFallbackPolicy::StrictExactOnly);
+
+        std::vector<GpuResourceId> gpu_resources;
+        std::vector<BlasHandle> blas_handles;
+        std::vector<TlasHandle> tlas_handles;
+        std::vector<RtPipelineHandle> rtpso_handles;
+        std::vector<SbtHandle> sbt_handles;
+        std::vector<MeshPipelineHandle> mesh_handles;
+        std::vector<RootSignatureHandle> adv_rs_handles;
+        std::vector<CpuDescriptorHandle> cpu_descs;
+        std::vector<std::pair<DescriptorHeapKind, GpuDescriptorTableHandle>> gpu_descs;
+
+        auto cleanup = core::make_scope_exit([&]() noexcept {
+            (void)rt.wait_for_gpu_idle();
+            for (const auto h : sbt_handles) (void)rt_mgr.retire_sbt(h, {});
+            for (const auto h : rtpso_handles) (void)rt_mgr.retire_state_object(h, {});
+            for (const auto h : tlas_handles) (void)rt_mgr.retire_tlas(h, {});
+            for (const auto h : blas_handles) (void)rt_mgr.retire_blas(h, {});
+            for (const auto h : mesh_handles) (void)adv_mgr.retire_mesh_pipeline(h, {});
+            for (const auto h : adv_rs_handles) (void)adv_mgr.pipeline_cache().retire_root_signature(h, {});
+            for (const auto& [k, h] : gpu_descs) (void)rt.descriptors().retire_persistent_gpu_range(k, h, {});
+            for (const auto h : cpu_descs) (void)rt.descriptors().free_cpu_descriptor(h);
+            for (const auto id : gpu_resources) (void)rt.gpu_memory().retire_resource(id, {});
+            (void)rt.poll_and_reclaim();
+            pso_cache.shutdown();
+        });
+
+#define PZ_M10_TRY(name, expr)                       \
+    auto name##_res = (expr);                        \
+    if (!name##_res.has_value()) {                   \
+        return std::unexpected(name##_res.error());  \
+    }                                                \
+    auto name = std::move(*name##_res)
+
+        auto track_buf = [&](const GpuBufferDesc& d) -> core::Result<GpuResourceId> {
+            auto r = rt.gpu_memory().create_buffer(d);
+            if (r.has_value()) gpu_resources.push_back(*r);
+            return r;
+        };
+        auto track_tex = [&](const GpuTexture2DDesc& d) -> core::Result<GpuResourceId> {
+            auto r = rt.gpu_memory().create_texture_2d(d);
+            if (r.has_value()) gpu_resources.push_back(*r);
+            return r;
+        };
+        auto track_cpu = [&](DescriptorHeapKind k) -> core::Result<CpuDescriptorHandle> {
+            auto r = rt.descriptors().allocate_cpu_descriptor(k);
+            if (r.has_value()) cpu_descs.push_back(*r);
+            return r;
+        };
+        auto track_gpu = [&](DescriptorHeapKind k, std::uint32_t cnt) -> core::Result<GpuDescriptorTableHandle> {
+            auto r = rt.descriptors().allocate_persistent_gpu_range(k, cnt);
+            if (r.has_value()) gpu_descs.emplace_back(k, *r);
+            return r;
+        };
+
+        // 1. Load & Validate M10 Shaders (from external_shader_dir if compiled offline, else in-process DXC)
+        auto load_or_compile_dxil = [&](const char* dxil_file, const char* hlsl_rel_path,
+                                        std::wstring_view profile, std::wstring_view entry,
+                                        std::string_view fallback_src = {}) -> core::Result<IngestedDxilArtifact> {
+            if (!external_shader_dir.empty()) {
+                const auto p = std::filesystem::path(external_shader_dir) / dxil_file;
+                if (std::filesystem::exists(p)) {
+                    return ingestor.ingest_dxil_file(p.string());
+                }
+            }
+            std::string src_owned;
+            std::string_view src = fallback_src;
+            if (hlsl_rel_path != nullptr && std::filesystem::exists(hlsl_rel_path)) {
+                if (auto rf = read_text_file_if_exists(hlsl_rel_path); rf.has_value()) {
+                    src_owned = std::move(*rf);
+                    src = src_owned;
+                }
+            }
+            if (src.empty()) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::InvalidArgument,
+                    "M10 DXIL asset missing and shader source unavailable"));
+            }
+            auto compiled = compile_m10_hlsl_profile(src, profile, entry);
+            if (!compiled.has_value()) return std::unexpected(compiled.error());
+            return ingestor.ingest_dxil_bytes(*compiled, dxil_file);
+        };
+
+        PZ_M10_TRY(dxr_lib, load_or_compile_dxil(
+            "m10_dxr_reflections_lib.dxil", "shaders/m10_dxr_reflections_lib.hlsl", L"lib_6_5", L""));
+        PZ_M10_TRY(rq_cs, load_or_compile_dxil(
+            "m10_rayquery_shadows_cs.dxil", "shaders/m10_rayquery_shadows_cs.hlsl", L"cs_6_5", L"cs_main"));
+        PZ_M10_TRY(mesh_as, load_or_compile_dxil(
+            "m10_meshlet_cull_as.dxil", "shaders/m10_meshlet_cull_as_ms_ps.hlsl", L"as_6_5", L"as_main"));
+        PZ_M10_TRY(mesh_ms, load_or_compile_dxil(
+            "m10_meshlet_cull_ms.dxil", "shaders/m10_meshlet_cull_as_ms_ps.hlsl", L"ms_6_5", L"ms_main"));
+        PZ_M10_TRY(mesh_ps, load_or_compile_dxil(
+            "m10_meshlet_cull_ps.dxil", "shaders/m10_meshlet_cull_as_ms_ps.hlsl", L"ps_6_5", L"ps_main"));
+        PZ_M10_TRY(vrs_vs, load_or_compile_dxil(
+            "m10_vrs_vs.dxil", "shaders/m10_native_ref_dxr_mesh.hlsl", L"vs_6_0", L"vs_vrs", kM10VrsEnhancedHlsl));
+        PZ_M10_TRY(vrs_ps, load_or_compile_dxil(
+            "m10_vrs_ps.dxil", "shaders/m10_native_ref_dxr_mesh.hlsl", L"ps_6_0", L"ps_vrs", kM10VrsEnhancedHlsl));
+        PZ_M10_TRY(eb_cs, load_or_compile_dxil(
+            "m10_eb_cs.dxil", "shaders/m10_native_ref_dxr_mesh.hlsl", L"cs_6_0", L"cs_enhanced_post", kM10VrsEnhancedHlsl));
+
+        // 2. Build 3D Geometry Buffers (Ground Quad + Hero Pyramid) & Compacted BLAS + Dynamic TLAS
+        const float ground_verts[] = {
+            -4.0f, -0.65f, -4.0f,
+            -4.0f, -0.65f,  6.0f,
+             4.0f, -0.65f,  6.0f,
+            -4.0f, -0.65f, -4.0f,
+             4.0f, -0.65f,  6.0f,
+             4.0f, -0.65f, -4.0f,
+        };
+        const float prism_verts[] = {
+             0.0f,  0.85f,  0.0f,
+            -0.65f, -0.60f, -0.55f,
+             0.65f, -0.60f, -0.55f,
+             0.0f, -0.60f,  0.75f,
+        };
+        const std::uint32_t prism_indices[] = {
+            0, 1, 2,
+            0, 2, 3,
+            0, 3, 1,
+            1, 3, 2,
+        };
+
+        PZ_M10_TRY(ground_vb, track_buf(GpuBufferDesc{.size = ByteSize{sizeof(ground_verts)}, .domain = GpuHeapDomain::Upload, .use_placed_suballocation = false}));
+        PZ_M10_TRY(prism_vb, track_buf(GpuBufferDesc{.size = ByteSize{sizeof(prism_verts)}, .domain = GpuHeapDomain::Upload, .use_placed_suballocation = false}));
+        PZ_M10_TRY(prism_ib, track_buf(GpuBufferDesc{.size = ByteSize{sizeof(prism_indices)}, .domain = GpuHeapDomain::Upload, .use_placed_suballocation = false}));
+        PZ_M10_TRY(gvb_info, rt.gpu_memory().query_resource(ground_vb));
+        PZ_M10_TRY(pvb_info, rt.gpu_memory().query_resource(prism_vb));
+        PZ_M10_TRY(pib_info, rt.gpu_memory().query_resource(prism_ib));
+        std::memcpy(gvb_info.mapped_cpu_ptr, ground_verts, sizeof(ground_verts));
+        std::memcpy(pvb_info.mapped_cpu_ptr, prism_verts, sizeof(prism_verts));
+        std::memcpy(pib_info.mapped_cpu_ptr, prism_indices, sizeof(prism_indices));
+
+        BlasHandle ground_blas{};
+        BlasHandle prism_blas{};
+        CompactionQueryHandle comp_q{};
+        {
+            PZ_M10_TRY(lease, rt.command_pool().acquire_context(GpuQueueType::Direct, false, false));
+
+            BlasBuildDesc g_desc{};
+            g_desc.geometries.push_back(BlasTriangleGeometryDesc{
+                .vertex_buffer_gpu_va = gvb_info.gpu_va,
+                .vertex_count = 6u,
+                .vertex_stride_bytes = 12u,
+                .vertex_dxgi_format = 6u,
+                .opaque = true,
+            });
+            g_desc.allow_compaction = true;
+            g_desc.prefer_fast_trace = true;
+            g_desc.debug_name = "M10_Diff_GroundBLAS";
+            PZ_M10_TRY(gb_res, rt_mgr.build_blas(lease.native_command_list(), g_desc));
+            ground_blas = gb_res.handle;
+
+            BlasBuildDesc p_desc{};
+            p_desc.geometries.push_back(BlasTriangleGeometryDesc{
+                .vertex_buffer_gpu_va = pvb_info.gpu_va,
+                .vertex_count = 4u,
+                .vertex_stride_bytes = 12u,
+                .vertex_dxgi_format = 6u,
+                .index_buffer_gpu_va = pib_info.gpu_va,
+                .index_count = 12u,
+                .index_dxgi_format = 42u,
+                .opaque = true,
+            });
+            p_desc.allow_update = true;
+            p_desc.allow_compaction = true;
+            p_desc.prefer_fast_trace = true;
+            p_desc.debug_name = "M10_Diff_PrismBLAS";
+            PZ_M10_TRY(pb_res, rt_mgr.build_blas(lease.native_command_list(), p_desc));
+            prism_blas = pb_res.handle;
+            blas_handles.push_back(prism_blas);
+
+            PZ_M10_TRY(cq, rt_mgr.record_blas_compaction_query(lease.native_command_list(), ground_blas));
+            comp_q = cq;
+
+            PZ_M10_TRY(tk, rt.command_pool().submit_and_recycle(std::move(lease), rt.direct_queue()));
+            const FenceDependency dep{rt.direct_queue().domain_id(), tk.epoch};
+            if (auto s = rt_mgr.seal_compaction_query(comp_q, dep); !s.has_value()) return std::unexpected(s.error());
+            if (auto s = rt_mgr.seal_pending_submissions(std::span(&dep, 1)); !s.has_value()) return std::unexpected(s.error());
+            if (auto w = rt.direct_queue().wait_for_epoch_cpu(tk.epoch); !w.has_value()) return std::unexpected(w.error());
+            (void)rt.poll_and_reclaim();
+        }
+
+        // Complete Phase B Fence-Gated Compaction on ground_blas!
+        {
+            PZ_M10_TRY(lease, rt.command_pool().acquire_context(GpuQueueType::Direct, false, false));
+            PZ_M10_TRY(cres, rt_mgr.compact_blas_after_fence(lease.native_command_list(), comp_q));
+            ground_blas = cres.compacted_blas;
+            blas_handles.push_back(ground_blas);
+            PZ_M10_TRY(tk, rt.command_pool().submit_and_recycle(std::move(lease), rt.direct_queue()));
+            const FenceDependency dep{rt.direct_queue().domain_id(), tk.epoch};
+            if (auto s = rt_mgr.seal_pending_submissions(std::span(&dep, 1)); !s.has_value()) return std::unexpected(s.error());
+            if (auto w = rt.direct_queue().wait_for_epoch_cpu(tk.epoch); !w.has_value()) return std::unexpected(w.error());
+            (void)rt.poll_and_reclaim();
+        }
+
+        auto make_inst = [](BlasHandle blas, std::uint32_t id, float tx, float ty, float tz, float sc = 1.0f) {
+            TlasInstanceDesc inst{};
+            inst.transform[0][0] = sc; inst.transform[0][3] = tx;
+            inst.transform[1][1] = sc; inst.transform[1][3] = ty;
+            inst.transform[2][2] = sc; inst.transform[2][3] = tz;
+            inst.instance_id = id;
+            inst.instance_mask = 0xFFu;
+            inst.blas = blas;
+            return inst;
+        };
+
+        TlasHandle tlas{};
+        {
+            PZ_M10_TRY(lease, rt.command_pool().acquire_context(GpuQueueType::Direct, false, false));
+            TlasBuildDesc tdesc{};
+            tdesc.instances = {
+                make_inst(ground_blas, 0u, 0.0f, 0.0f, 0.0f, 1.0f),
+                make_inst(prism_blas,  1u, -0.95f, 0.0f, 0.55f, 0.90f),
+                make_inst(prism_blas,  2u,  0.00f, 0.05f, 0.85f, 1.05f),
+                make_inst(prism_blas,  3u,  0.98f, 0.0f, 0.45f, 0.85f),
+            };
+            tdesc.max_instance_capacity = 8u;
+            tdesc.allow_update = true;
+            tdesc.prefer_fast_trace = true;
+            tdesc.debug_name = "M10_Diff_SceneTLAS";
+            PZ_M10_TRY(tres, rt_mgr.build_tlas(lease.native_command_list(), tdesc));
+            tlas = tres.handle;
+            tlas_handles.push_back(tlas);
+
+            PZ_M10_TRY(tk, rt.command_pool().submit_and_recycle(std::move(lease), rt.direct_queue()));
+            const FenceDependency dep{rt.direct_queue().domain_id(), tk.epoch};
+            if (auto s = rt_mgr.seal_pending_submissions(std::span(&dep, 1)); !s.has_value()) return std::unexpected(s.error());
+            if (auto w = rt.direct_queue().wait_for_epoch_cpu(tk.epoch); !w.has_value()) return std::unexpected(w.error());
+            (void)rt.poll_and_reclaim();
+        }
+
+        // Common Output Textures & Descriptors
+        PZ_M10_TRY(uav_tex_id, track_tex(GpuTexture2DDesc{
+            .width = width, .height = height, .dxgi_format = 28u,
+            .allow_uav = true, .debug_name = "M10_Diff_UavTex",
+        }));
+        PZ_M10_TRY(rt_tex_id, track_tex(GpuTexture2DDesc{
+            .width = width, .height = height, .dxgi_format = 28u,
+            .allow_render_target = true, .debug_name = "M10_Diff_RtTex",
+        }));
+        {
+            PZ_M10_TRY(lease, rt.command_pool().acquire_context(GpuQueueType::Direct, false, false));
+            // Note: rt_tex_id (allow_render_target=true) is already created in RENDER_TARGET state!
+            lease.recorder().transition_resource(rt.gpu_memory().native_resource(uav_tex_id), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            PZ_M10_TRY(tk, rt.command_pool().submit_and_recycle(std::move(lease), rt.direct_queue()));
+            if (auto w = rt.direct_queue().wait_for_epoch_cpu(tk.epoch); !w.has_value()) return std::unexpected(w.error());
+        }
+
+        PZ_M10_TRY(rt_cpu, track_cpu(DescriptorHeapKind::Rtv));
+        if (auto st = rt.descriptors().create_rtv(rt_cpu, rt.gpu_memory().native_resource(rt_tex_id), nullptr); !st.has_value()) return std::unexpected(st.error());
+        PZ_M10_TRY(rt_d3d, rt.descriptors().resolve_cpu_handle(rt_cpu));
+
+        PZ_M10_TRY(uav_cpu, track_cpu(DescriptorHeapKind::CbvSrvUav));
+        {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+            uav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            if (auto st = rt.descriptors().create_buffer_uav(uav_cpu, rt.gpu_memory().native_resource(uav_tex_id), uav); !st.has_value()) {
+                return std::unexpected(st.error());
+            }
+        }
+        PZ_M10_TRY(uav_gpu, track_gpu(DescriptorHeapKind::CbvSrvUav, 1u));
+        if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, uav_gpu, 0u, uav_cpu); !st.has_value()) {
+            return std::unexpected(st.error());
+        }
+
+        auto exec_native_raw = [&](auto&& record_fn) -> core::Status {
+            ComPtr<ID3D12CommandAllocator> alloc;
+            ComPtr<ID3D12GraphicsCommandList> cmd;
+            if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
+                FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmd)))) {
+                return std::unexpected(core::Error::make(core::ErrorCategory::PlatformWin32, "M10 native cmd list create failed"));
+            }
+            ID3D12DescriptorHeap* heaps[1] = {rt.descriptors().native_shader_visible_cbv_srv_uav_heap()};
+            cmd->SetDescriptorHeaps(1, heaps);
+            record_fn(cmd.Get());
+            if (FAILED(cmd->Close())) {
+                return std::unexpected(core::Error::make(core::ErrorCategory::PlatformWin32, "M10 native cmd list Close failed"));
+            }
+            ID3D12CommandList* raw[1] = {cmd.Get()};
+            auto tk = rt.direct_queue().submit_ticket(raw);
+            if (!tk.has_value()) return std::unexpected(tk.error());
+            return rt.direct_queue().wait_for_epoch_cpu(tk->epoch);
+        };
+
+        DifferentialSuiteReport report{};
+        report.image_width = width * 2u;
+        report.image_height = height * 2u;
+        report.guest_rgba_image.assign(static_cast<std::size_t>(report.image_width) * report.image_height * 4u, 0u);
+        report.native_rgba_image.assign(static_cast<std::size_t>(report.image_width) * report.image_height * 4u, 0u);
+        report.diff_heatmap_rgba.assign(static_cast<std::size_t>(report.image_width) * report.image_height * 4u, 0u);
+
+        const std::vector<bool> ir_modes = test_command_ir ? std::vector<bool>{false, true} : std::vector<bool>{false};
+
+        auto record_pass = [&](const std::string& name, std::uint32_t tx, std::uint32_t ty,
+                               const std::vector<std::uint8_t>& g_img, const std::vector<std::uint8_t>& n_img,
+                               bool use_ir) {
+            const auto pm = pso_cache.metrics();
+            auto res = compare_rgba8_images(
+                use_ir ? (name + " [CmdIR]") : (name + " [Direct]"),
+                width, height, g_img, n_img, pm.fallback_substitutions, use_ir);
+            report.passes.push_back(res);
+            if (!use_ir) {
+                blit_tile(report.guest_rgba_image, report.image_width, tx, ty, width, height, g_img);
+                blit_tile(report.native_rgba_image, report.image_width, tx, ty, width, height, n_img);
+                std::vector<std::uint8_t> heat(g_img.size(), 0u);
+                for (std::size_t p = 0; p < static_cast<std::size_t>(width) * height; ++p) {
+                    std::uint32_t mx = 0;
+                    for (std::size_t c = 0; c < 4u; ++c) {
+                        const std::uint32_t d = g_img[p * 4 + c] >= n_img[p * 4 + c]
+                                                    ? (g_img[p * 4 + c] - n_img[p * 4 + c])
+                                                    : (n_img[p * 4 + c] - g_img[p * 4 + c]);
+                        mx = (std::max)(mx, d);
+                    }
+                    heat[p * 4 + 0] = static_cast<std::uint8_t>((std::min)(255u, mx * 32u));
+                    heat[p * 4 + 1] = static_cast<std::uint8_t>(mx <= 1u ? 32u : 0u);
+                    heat[p * 4 + 2] = 16u;
+                    heat[p * 4 + 3] = 255u;
+                }
+                blit_tile(report.diff_heatmap_rgba, report.image_width, tx, ty, width, height, heat);
+            }
+        };
+
+        // ---------------------------------------------------------------------
+        // Pass 1: DXR 1.0 DispatchRays Reflections (Compacted BLAS + TLAS + SBT)
+        // ---------------------------------------------------------------------
+        {
+            RootSignatureDesc dxr_rs_d{};
+            dxr_rs_d.allow_input_assembler = false;
+            dxr_rs_d.params = {
+                RootParamDesc{RootParamKind::Constants32Bit, 0u, 0u, 4u, ShaderVisibility::All},
+                RootParamDesc{RootParamKind::Srv, 0u, 0u, 1u, ShaderVisibility::All},
+                RootParamDesc{RootParamKind::DescriptorTableUav, 0u, 0u, 1u, ShaderVisibility::All},
+            };
+            PZ_M10_TRY(dxr_rs_h, pso_cache.create_root_signature(dxr_rs_d));
+            ID3D12RootSignature* dxr_rs = pso_cache.native_root_signature(dxr_rs_h);
+
+            RtStateObjectDesc rtd{};
+            rtd.dxil_library_bytes = dxr_lib.dxil_bytes;
+            rtd.export_names = {L"RayGen", L"ClosestHit", L"Miss"};
+            rtd.hit_groups = {RtHitGroupDesc{.name = L"HitGroup0", .closest_hit_export = L"ClosestHit"}};
+            rtd.global_root_signature = dxr_rs;
+            rtd.max_payload_bytes = 16u;
+            rtd.max_attribute_bytes = 8u;
+            rtd.max_recursion_depth = 2u;
+            rtd.debug_name = "M10_Diff_RTPSO";
+            PZ_M10_TRY(rtpso, rt_mgr.create_state_object(rtd));
+            rtpso_handles.push_back(rtpso);
+
+            SbtBuildDesc sbtd{};
+            sbtd.pipeline = rtpso;
+            sbtd.raygen_record = {L"RayGen", {}};
+            sbtd.miss_records = {{L"Miss", {}}};
+            sbtd.hit_group_records = {{L"HitGroup0", {}}};
+            sbtd.debug_name = "M10_Diff_SBT";
+            PZ_M10_TRY(sbt, rt_mgr.build_shader_binding_table(sbtd));
+            sbt_handles.push_back(sbt.handle);
+
+            // Standalone raw ID3D12Device5 RTPSO & SBT for Path B
+            D3D12_DXIL_LIBRARY_DESC lib_d{};
+            lib_d.DXILLibrary = {dxr_lib.dxil_bytes.data(), dxr_lib.dxil_bytes.size()};
+            D3D12_HIT_GROUP_DESC hg_d{};
+            hg_d.HitGroupExport = L"HitGroup0";
+            hg_d.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+            hg_d.ClosestHitShaderImport = L"ClosestHit";
+            D3D12_RAYTRACING_SHADER_CONFIG scfg{16u, 8u};
+            D3D12_GLOBAL_ROOT_SIGNATURE grs{dxr_rs};
+            D3D12_RAYTRACING_PIPELINE_CONFIG pcfg{2u};
+            D3D12_STATE_SUBOBJECT subs[5] = {
+                {D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_d},
+                {D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg_d},
+                {D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg},
+                {D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE, &grs},
+                {D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg},
+            };
+            D3D12_STATE_OBJECT_DESC sod{D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 5u, subs};
+            ComPtr<ID3D12StateObject> raw_rtpso;
+            ComPtr<ID3D12StateObjectProperties> raw_props;
+            if (FAILED(dev5->CreateStateObject(&sod, IID_PPV_ARGS(&raw_rtpso))) ||
+                FAILED(raw_rtpso.As(&raw_props))) {
+                return std::unexpected(core::Error::make(core::ErrorCategory::PlatformWin32, "raw RTPSO creation failed"));
+            }
+            PZ_M10_TRY(raw_sbt_buf, track_buf(GpuBufferDesc{.size = ByteSize{256u}, .domain = GpuHeapDomain::Upload, .use_placed_suballocation = false}));
+            PZ_M10_TRY(raw_sbt_info, rt.gpu_memory().query_resource(raw_sbt_buf));
+            std::memset(raw_sbt_info.mapped_cpu_ptr, 0, 256u);
+            std::memcpy(raw_sbt_info.mapped_cpu_ptr + 0, raw_props->GetShaderIdentifier(L"RayGen"), 32u);
+            std::memcpy(raw_sbt_info.mapped_cpu_ptr + 64, raw_props->GetShaderIdentifier(L"Miss"), 32u);
+            std::memcpy(raw_sbt_info.mapped_cpu_ptr + 128, raw_props->GetShaderIdentifier(L"HitGroup0"), 32u);
+
+            const float zero_f = 0.0f;
+            std::uint32_t zero_u = 0;
+            std::memcpy(&zero_u, &zero_f, 4);
+            const std::array<std::uint32_t, 4> c0 = {width, height, zero_u, 0u};
+            const std::uint64_t tlas_va = rt_mgr.get_tlas_gpu_va(tlas);
+
+            if (auto ns = exec_native_raw([&](ID3D12GraphicsCommandList* cmd) {
+                ComPtr<ID3D12GraphicsCommandList4> cmd4;
+                if (SUCCEEDED(cmd->QueryInterface(IID_PPV_ARGS(&cmd4)))) {
+                    cmd4->SetComputeRootSignature(dxr_rs);
+                    cmd4->SetComputeRoot32BitConstants(0, 4, c0.data(), 0);
+                    cmd4->SetComputeRootShaderResourceView(1, tlas_va);
+                    cmd4->SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE{uav_gpu.gpu_handle_ptr});
+                    cmd4->SetPipelineState1(raw_rtpso.Get());
+                    D3D12_DISPATCH_RAYS_DESC dr{};
+                    dr.RayGenerationShaderRecord = {raw_sbt_info.gpu_va + 0, 32};
+                    dr.MissShaderTable = {raw_sbt_info.gpu_va + 64, 32, 32};
+                    dr.HitGroupTable = {raw_sbt_info.gpu_va + 128, 32, 32};
+                    dr.Width = width;
+                    dr.Height = height;
+                    dr.Depth = 1;
+                    cmd4->DispatchRays(&dr);
+                }
+            }); !ns.has_value()) return std::unexpected(ns.error());
+            PZ_M10_TRY(n_img, readback_rgba8_texture(rt, rt.gpu_memory().native_resource(uav_tex_id), width, height, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+
+            // Path A via RaytracingManager::record_dispatch_rays
+            PZ_M10_TRY(lease, rt.command_pool().acquire_context(GpuQueueType::Direct, false, false));
+            ID3D12DescriptorHeap* heaps[1] = {rt.descriptors().native_shader_visible_cbv_srv_uav_heap()};
+            lease.recorder().set_descriptor_heaps(heaps);
+            lease.recorder().set_compute_pipeline(dxr_rs, nullptr);
+            lease.recorder().set_compute_root_32bit_constants(0, 4, c0.data(), 0);
+            lease.recorder().set_compute_root_srv(1, tlas_va);
+            lease.recorder().set_compute_root_descriptor_table(2, D3D12_GPU_DESCRIPTOR_HANDLE{uav_gpu.gpu_handle_ptr});
+            lease.recorder().flush_barriers();
+            if (auto ds = rt_mgr.record_dispatch_rays(lease.native_command_list(), rtpso, sbt.handle, width, height, 1u); !ds.has_value()) {
+                return std::unexpected(ds.error());
+            }
+            PZ_M10_TRY(tk, rt.command_pool().submit_and_recycle(std::move(lease), rt.direct_queue()));
+            if (auto w = rt.direct_queue().wait_for_epoch_cpu(tk.epoch); !w.has_value()) return std::unexpected(w.error());
+            PZ_M10_TRY(g_img, readback_rgba8_texture(rt, rt.gpu_memory().native_resource(uav_tex_id), width, height, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            record_pass("1_DXR_1_0_DispatchRays_Reflections", 0u, 0u, g_img, n_img, false);
+        }
+
+        // ---------------------------------------------------------------------
+        // Pass 2: DXR 1.1 Inline RayQuery Hard Shadows + Dynamic update_tlas
+        // ---------------------------------------------------------------------
+        {
+            // Perform a live dynamic PERFORM_UPDATE TLAS transform move before tracing!
+            {
+                PZ_M10_TRY(lease, rt.command_pool().acquire_context(GpuQueueType::Direct, false, false));
+                const std::array<TlasInstanceDesc, 4> moved = {
+                    make_inst(ground_blas, 0u, 0.0f, 0.0f, 0.0f, 1.0f),
+                    make_inst(prism_blas,  1u, -0.75f, 0.10f, 0.50f, 0.90f),
+                    make_inst(prism_blas,  2u,  0.15f, 0.15f, 0.80f, 1.05f),
+                    make_inst(prism_blas,  3u,  1.05f, 0.05f, 0.40f, 0.85f),
+                };
+                PZ_M10_TRY(utok, rt_mgr.update_tlas(lease.native_command_list(), tlas, moved));
+                (void)utok;
+                PZ_M10_TRY(tk, rt.command_pool().submit_and_recycle(std::move(lease), rt.direct_queue()));
+                const FenceDependency dep{rt.direct_queue().domain_id(), tk.epoch};
+                if (auto s = rt_mgr.seal_pending_submissions(std::span(&dep, 1)); !s.has_value()) return std::unexpected(s.error());
+                if (auto w = rt.direct_queue().wait_for_epoch_cpu(tk.epoch); !w.has_value()) return std::unexpected(w.error());
+                (void)rt.poll_and_reclaim();
+            }
+
+            RootSignatureDesc rq_rs_d{};
+            rq_rs_d.allow_input_assembler = false;
+            rq_rs_d.params = {
+                RootParamDesc{RootParamKind::Constants32Bit, 0u, 0u, 8u, ShaderVisibility::All},
+                RootParamDesc{RootParamKind::Srv, 0u, 0u, 1u, ShaderVisibility::All},
+                RootParamDesc{RootParamKind::DescriptorTableUav, 0u, 0u, 1u, ShaderVisibility::All},
+            };
+            PZ_M10_TRY(rq_rs_h, pso_cache.create_root_signature(rq_rs_d));
+            ID3D12RootSignature* rq_rs = pso_cache.native_root_signature(rq_rs_h);
+            ComputePipelineDesc rq_pso_d{PipelineKind::Compute, rq_rs_h, rq_cs.dxil_bytes, "M10_Diff_RayQueryCS"};
+            PZ_M10_TRY(rq_pso_h, pso_cache.get_or_create_compute(rq_pso_d));
+
+            D3D12_COMPUTE_PIPELINE_STATE_DESC n_rq_d{rq_rs, {rq_cs.dxil_bytes.data(), rq_cs.dxil_bytes.size()}, 0, {}, D3D12_PIPELINE_STATE_FLAG_NONE};
+            ComPtr<ID3D12PipelineState> n_rq_pso;
+            if (FAILED(dev->CreateComputePipelineState(&n_rq_d, IID_PPV_ARGS(&n_rq_pso)))) {
+                return std::unexpected(core::Error::make(core::ErrorCategory::PlatformWin32, "native RayQuery PSO failed"));
+            }
+
+            auto f_bits = [](float v) { std::uint32_t u = 0; std::memcpy(&u, &v, 4); return u; };
+            const std::array<std::uint32_t, 8> rq_c = {
+                width, height, f_bits(0.55f), f_bits(0.75f), f_bits(-0.35f), f_bits(0.25f), 0u, 0u};
+            const std::uint64_t tlas_va = rt_mgr.get_tlas_gpu_va(tlas);
+
+            if (auto ns = exec_native_raw([&](ID3D12GraphicsCommandList* cmd) {
+                cmd->SetComputeRootSignature(rq_rs);
+                cmd->SetPipelineState(n_rq_pso.Get());
+                cmd->SetComputeRoot32BitConstants(0, 8, rq_c.data(), 0);
+                cmd->SetComputeRootShaderResourceView(1, tlas_va);
+                cmd->SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE{uav_gpu.gpu_handle_ptr});
+                cmd->Dispatch(width / 8u, height / 8u, 1u);
+            }); !ns.has_value()) return std::unexpected(ns.error());
+            PZ_M10_TRY(n_img, readback_rgba8_texture(rt, rt.gpu_memory().native_resource(uav_tex_id), width, height, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+
+            for (bool ir : ir_modes) {
+                PZ_M10_TRY(lease, rt.command_pool().acquire_context(GpuQueueType::Direct, ir, false));
+                ID3D12DescriptorHeap* heaps[1] = {rt.descriptors().native_shader_visible_cbv_srv_uav_heap()};
+                lease.recorder().set_descriptor_heaps(heaps);
+                lease.recorder().set_compute_pipeline(rq_rs, pso_cache.native_pipeline(rq_pso_h));
+                lease.recorder().set_compute_root_32bit_constants(0, 8, rq_c.data(), 0);
+                lease.recorder().set_compute_root_srv(1, tlas_va);
+                lease.recorder().set_compute_root_descriptor_table(2, D3D12_GPU_DESCRIPTOR_HANDLE{uav_gpu.gpu_handle_ptr});
+                lease.recorder().dispatch(width / 8u, height / 8u, 1u);
+                PZ_M10_TRY(tk, rt.command_pool().submit_and_recycle(std::move(lease), rt.direct_queue()));
+                if (auto w = rt.direct_queue().wait_for_epoch_cpu(tk.epoch); !w.has_value()) return std::unexpected(w.error());
+                PZ_M10_TRY(g_img, readback_rgba8_texture(rt, rt.gpu_memory().native_resource(uav_tex_id), width, height, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                record_pass("2_DXR_1_1_Inline_RayQuery_DynamicTlas", 1u, 0u, g_img, n_img, ir);
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Pass 3: Amplification + Mesh Shader Meshlet Culling (DispatchMesh)
+        // ---------------------------------------------------------------------
+        {
+            RootSignatureDesc mesh_rs_d{};
+            mesh_rs_d.allow_input_assembler = false;
+            mesh_rs_d.params = {
+                RootParamDesc{RootParamKind::Constants32Bit, 0u, 0u, 4u, ShaderVisibility::All},
+            };
+            PZ_M10_TRY(mesh_rs_h, adv_mgr.pipeline_cache().create_root_signature(mesh_rs_d));
+            adv_rs_handles.push_back(mesh_rs_h);
+            ID3D12RootSignature* mesh_rs = adv_mgr.pipeline_cache().native_root_signature(mesh_rs_h);
+
+            MeshPipelineDesc mp{};
+            mp.root_signature = mesh_rs_h;
+            mp.as_dxil = mesh_as.dxil_bytes;
+            mp.ms_dxil = mesh_ms.dxil_bytes;
+            mp.ps_dxil = mesh_ps.dxil_bytes;
+            mp.num_render_targets = 1u;
+            mp.rtv_formats[0] = 28u;
+            mp.cull_mode = 1u;
+            mp.debug_name = "M10_Diff_MeshPSO";
+            PZ_M10_TRY(mesh_pso_h, adv_mgr.create_mesh_pipeline(mp));
+            mesh_handles.push_back(mesh_pso_h);
+
+            // Standalone raw ID3D12Device2 mesh PSO for Path B
+            struct alignas(void*) RawSubRs { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE}; ID3D12RootSignature* v{}; };
+            struct alignas(void*) RawSubAs { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS}; D3D12_SHADER_BYTECODE v{}; };
+            struct alignas(void*) RawSubMs { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS}; D3D12_SHADER_BYTECODE v{}; };
+            struct alignas(void*) RawSubPs { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS}; D3D12_SHADER_BYTECODE v{}; };
+            struct alignas(void*) RawSubRtv { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS}; D3D12_RT_FORMAT_ARRAY v{}; };
+            struct alignas(void*) RawSubRast { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t{D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER}; D3D12_RASTERIZER_DESC v{}; };
+            struct alignas(void*) RawMeshStream {
+                RawSubRs rs; RawSubAs as; RawSubMs ms; RawSubPs ps; RawSubRtv rtv; RawSubRast rast;
+            } raw_s{};
+            raw_s.rs.v = mesh_rs;
+            raw_s.as.v = {mesh_as.dxil_bytes.data(), mesh_as.dxil_bytes.size()};
+            raw_s.ms.v = {mesh_ms.dxil_bytes.data(), mesh_ms.dxil_bytes.size()};
+            raw_s.ps.v = {mesh_ps.dxil_bytes.data(), mesh_ps.dxil_bytes.size()};
+            raw_s.rtv.v.NumRenderTargets = 1;
+            raw_s.rtv.v.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            raw_s.rast.v.FillMode = D3D12_FILL_MODE_SOLID;
+            raw_s.rast.v.CullMode = D3D12_CULL_MODE_NONE;
+            raw_s.rast.v.DepthClipEnable = TRUE;
+
+            ComPtr<ID3D12Device2> dev2;
+            ComPtr<ID3D12PipelineState> raw_mesh_pso;
+            D3D12_PIPELINE_STATE_STREAM_DESC sdesc{sizeof(raw_s), &raw_s};
+            if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&dev2))) ||
+                FAILED(dev2->CreatePipelineState(&sdesc, IID_PPV_ARGS(&raw_mesh_pso)))) {
+                return std::unexpected(core::Error::make(core::ErrorCategory::PlatformWin32, "raw Mesh PSO failed"));
+            }
+
+            auto f_bits = [](float v) { std::uint32_t u = 0; std::memcpy(&u, &v, 4); return u; };
+            const std::array<std::uint32_t, 4> mc = {8u, 8u, f_bits(0.92f), f_bits(0.35f)};
+            const float bg[4] = {0.05f, 0.06f, 0.11f, 1.0f};
+            const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+            const D3D12_RECT sc{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+
+            if (auto ns = exec_native_raw([&](ID3D12GraphicsCommandList* cmd) {
+                ComPtr<ID3D12GraphicsCommandList6> cmd6;
+                if (SUCCEEDED(cmd->QueryInterface(IID_PPV_ARGS(&cmd6)))) {
+                    cmd6->ClearRenderTargetView(rt_d3d, bg, 0, nullptr);
+                    cmd6->OMSetRenderTargets(1, &rt_d3d, FALSE, nullptr);
+                    cmd6->RSSetViewports(1, &vp);
+                    cmd6->RSSetScissorRects(1, &sc);
+                    cmd6->SetGraphicsRootSignature(mesh_rs);
+                    cmd6->SetPipelineState(raw_mesh_pso.Get());
+                    cmd6->SetGraphicsRoot32BitConstants(0, 4, mc.data(), 0);
+                    cmd6->DispatchMesh(2u, 1u, 1u);
+                }
+            }); !ns.has_value()) return std::unexpected(ns.error());
+            PZ_M10_TRY(n_img, readback_rgba8_texture(rt, rt.gpu_memory().native_resource(rt_tex_id), width, height, D3D12_RESOURCE_STATE_RENDER_TARGET));
+
+            for (bool ir : ir_modes) {
+                PZ_M10_TRY(lease, rt.command_pool().acquire_context(GpuQueueType::Direct, ir, false));
+                lease.recorder().clear_render_target(rt_d3d, bg);
+                const D3D12_CPU_DESCRIPTOR_HANDLE rts[1] = {rt_d3d};
+                lease.recorder().set_render_targets(rts, nullptr);
+                lease.recorder().set_viewport_and_scissor(vp, sc);
+                lease.recorder().set_graphics_pipeline(mesh_rs, adv_mgr.native_mesh_pipeline(mesh_pso_h));
+                lease.recorder().set_graphics_root_32bit_constants(0, 4, mc.data(), 0);
+                lease.recorder().dispatch_mesh(2u, 1u, 1u);
+                PZ_M10_TRY(tk, rt.command_pool().submit_and_recycle(std::move(lease), rt.direct_queue()));
+                if (auto w = rt.direct_queue().wait_for_epoch_cpu(tk.epoch); !w.has_value()) return std::unexpected(w.error());
+                PZ_M10_TRY(g_img, readback_rgba8_texture(rt, rt.gpu_memory().native_resource(rt_tex_id), width, height, D3D12_RESOURCE_STATE_RENDER_TARGET));
+                record_pass("3_Mesh_And_Amplification_Meshlets", 0u, 1u, g_img, n_img, ir);
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Pass 4: Tier-2 VRS ShadingRateImage + Native Enhanced Barriers (CL7)
+        // ---------------------------------------------------------------------
+        {
+            // Dedicated Enhanced-Barrier-only textures (NEVER touched by legacy ResourceBarrier!)
+            PZ_M10_TRY(eb_rt_id, track_tex(GpuTexture2DDesc{
+                .width = width, .height = height, .dxgi_format = 28u,
+                .allow_render_target = true, .debug_name = "M10_EB_VrsRT",
+            }));
+            PZ_M10_TRY(eb_out_id, track_tex(GpuTexture2DDesc{
+                .width = width, .height = height, .dxgi_format = 28u,
+                .allow_uav = true, .debug_name = "M10_EB_PostOut",
+            }));
+            ID3D12Resource* eb_rt_res = rt.gpu_memory().native_resource(eb_rt_id);
+            ID3D12Resource* eb_out_res = rt.gpu_memory().native_resource(eb_out_id);
+
+            std::uint32_t vrs_tx = 0, vrs_ty = 0;
+            PZ_M10_TRY(vrs_img_id, adv_mgr.create_vrs_shading_rate_image(width, height, vrs_tx, vrs_ty, "M10_VrsImage"));
+            gpu_resources.push_back(vrs_img_id);
+            ID3D12Resource* vrs_res = rt.gpu_memory().native_resource(vrs_img_id);
+
+            // Upload foveated Tier-2 VRS map: 1x1 (0x0) center, 2x2 (0x5) periphery!
+            const std::uint32_t vrs_pitch = (vrs_tx + 255u) & ~255u;
+            PZ_M10_TRY(vrs_up_id, track_buf(GpuBufferDesc{
+                .size = ByteSize{static_cast<std::uint64_t>(vrs_pitch) * vrs_ty},
+                .domain = GpuHeapDomain::Upload,
+                .use_placed_suballocation = false,
+            }));
+            PZ_M10_TRY(vrs_up_info, rt.gpu_memory().query_resource(vrs_up_id));
+            std::memset(vrs_up_info.mapped_cpu_ptr, 0, static_cast<std::size_t>(vrs_pitch) * vrs_ty);
+            auto* vrs_bytes = reinterpret_cast<std::uint8_t*>(vrs_up_info.mapped_cpu_ptr);
+            for (std::uint32_t ty = 0; ty < vrs_ty; ++ty) {
+                for (std::uint32_t tx = 0; tx < vrs_tx; ++tx) {
+                    const float nx = (static_cast<float>(tx) + 0.5f) / static_cast<float>(vrs_tx) * 2.0f - 1.0f;
+                    const float ny = (static_cast<float>(ty) + 0.5f) / static_cast<float>(vrs_ty) * 2.0f - 1.0f;
+                    const bool center = (nx * nx + ny * ny) < 0.35f;
+                    vrs_bytes[ty * vrs_pitch + tx] = center ? static_cast<std::uint8_t>(VrsRate::Rate1x1)
+                                                            : static_cast<std::uint8_t>(VrsRate::Rate2x2);
+                }
+            }
+            {
+                PZ_M10_TRY(lease, rt.command_pool().acquire_context(GpuQueueType::Direct, false, false));
+                lease.recorder().transition_resource(vrs_res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                D3D12_TEXTURE_COPY_LOCATION dst{vrs_res, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                D3D12_TEXTURE_COPY_LOCATION src{vrs_up_info.resource, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+                src.PlacedFootprint.Footprint = {DXGI_FORMAT_R8_UINT, vrs_tx, vrs_ty, 1, vrs_pitch};
+                lease.recorder().copy_texture_region(dst, 0, 0, 0, src, nullptr);
+                lease.recorder().transition_resource(vrs_res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE);
+                PZ_M10_TRY(tk, rt.command_pool().submit_and_recycle(std::move(lease), rt.direct_queue()));
+                if (auto w = rt.direct_queue().wait_for_epoch_cpu(tk.epoch); !w.has_value()) return std::unexpected(w.error());
+            }
+
+            PZ_M10_TRY(eb_rt_cpu, track_cpu(DescriptorHeapKind::Rtv));
+            if (auto st = rt.descriptors().create_rtv(eb_rt_cpu, eb_rt_res, nullptr); !st.has_value()) return std::unexpected(st.error());
+            PZ_M10_TRY(eb_rt_d3d, rt.descriptors().resolve_cpu_handle(eb_rt_cpu));
+
+            PZ_M10_TRY(eb_srv_cpu, track_cpu(DescriptorHeapKind::CbvSrvUav));
+            PZ_M10_TRY(eb_uav_cpu, track_cpu(DescriptorHeapKind::CbvSrvUav));
+            if (auto st = rt.descriptors().create_texture2d_srv_ex(eb_srv_cpu, eb_rt_res, GuestTextureFormat::RGBA8_UNORM); !st.has_value()) return std::unexpected(st.error());
+            {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+                uav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                if (auto st = rt.descriptors().create_buffer_uav(eb_uav_cpu, eb_out_res, uav); !st.has_value()) return std::unexpected(st.error());
+            }
+            PZ_M10_TRY(eb_srv_gpu, track_gpu(DescriptorHeapKind::CbvSrvUav, 1u));
+            PZ_M10_TRY(eb_uav_gpu, track_gpu(DescriptorHeapKind::CbvSrvUav, 1u));
+            if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, eb_srv_gpu, 0u, eb_srv_cpu); !st.has_value()) return std::unexpected(st.error());
+            if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, eb_uav_gpu, 0u, eb_uav_cpu); !st.has_value()) return std::unexpected(st.error());
+
+            RootSignatureDesc vrs_rs_d{};
+            vrs_rs_d.allow_input_assembler = false;
+            vrs_rs_d.params = {
+                RootParamDesc{RootParamKind::Constants32Bit, 0u, 0u, 4u, ShaderVisibility::All},
+                RootParamDesc{RootParamKind::DescriptorTableSrv, 0u, 0u, 1u, ShaderVisibility::All},
+                RootParamDesc{RootParamKind::DescriptorTableUav, 0u, 0u, 1u, ShaderVisibility::All},
+            };
+            PZ_M10_TRY(vrs_rs_h, pso_cache.create_root_signature(vrs_rs_d));
+            ID3D12RootSignature* vrs_rs = pso_cache.native_root_signature(vrs_rs_h);
+
+            GraphicsPipelineDesc vrs_gpd{};
+            vrs_gpd.root_signature = vrs_rs_h;
+            vrs_gpd.vs_dxil = vrs_vs.dxil_bytes;
+            vrs_gpd.ps_dxil = vrs_ps.dxil_bytes;
+            vrs_gpd.num_render_targets = 1u;
+            vrs_gpd.rtv_formats[0] = 28u;
+            vrs_gpd.cull_mode = 1u;
+            vrs_gpd.debug_name = "M10_Diff_VrsGfx";
+            PZ_M10_TRY(vrs_pso_h, pso_cache.get_or_create_graphics(vrs_gpd));
+
+            ComputePipelineDesc eb_cpd{PipelineKind::Compute, vrs_rs_h, eb_cs.dxil_bytes, "M10_Diff_EbPostCS"};
+            PZ_M10_TRY(eb_cs_pso_h, pso_cache.get_or_create_compute(eb_cpd));
+
+            auto f_bits = [](float v) { std::uint32_t u = 0; std::memcpy(&u, &v, 4); return u; };
+            const std::array<std::uint32_t, 4> vc = {width, height, f_bits(0.5f), 0u};
+            const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+            const D3D12_RECT sc{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+            const float bg[4] = {0.03f, 0.04f, 0.07f, 1.0f};
+            const D3D12_SHADING_RATE_COMBINER combs[2] = {
+                D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
+                D3D12_SHADING_RATE_COMBINER_OVERRIDE,
+            };
+
+            auto make_tex_bar = [](ID3D12Resource* r, D3D12_BARRIER_SYNC sb, D3D12_BARRIER_SYNC sa,
+                                   D3D12_BARRIER_ACCESS ab, D3D12_BARRIER_ACCESS aa,
+                                   D3D12_BARRIER_LAYOUT lb, D3D12_BARRIER_LAYOUT la) {
+                D3D12_TEXTURE_BARRIER b{};
+                b.SyncBefore = sb; b.SyncAfter = sa;
+                b.AccessBefore = ab; b.AccessAfter = aa;
+                b.LayoutBefore = lb; b.LayoutAfter = la;
+                b.pResource = r;
+                b.Subresources = {0xFFFFFFFFu, 0, 0, 0, 0, 0};
+                b.Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE;
+                return b;
+            };
+
+            // Legacy -> Enhanced Barriers interop requires textures created with legacy InitialState
+            // (GpuMemoryManager::create_texture_2d creates allow_render_target textures in RENDER_TARGET)
+            // to be transitioned to COMMON before ID3D12GraphicsCommandList7::Barrier is invoked.
+            if (auto prep = exec_native_raw([&](ID3D12GraphicsCommandList* cmd) {
+                D3D12_RESOURCE_BARRIER tr{};
+                tr.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                tr.Transition.pResource = eb_rt_res;
+                tr.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                tr.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                tr.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                cmd->ResourceBarrier(1, &tr);
+            }); !prep.has_value()) return std::unexpected(prep.error());
+
+            // Path B: Independent Raw CL5 (VRS) + CL7 (Enhanced Barriers)
+            // Both eb_rt_res and eb_out_res now start and rest in D3D12_BARRIER_LAYOUT_COMMON.
+            if (auto ns = exec_native_raw([&](ID3D12GraphicsCommandList* cmd) {
+                ComPtr<ID3D12GraphicsCommandList5> c5;
+                ComPtr<ID3D12GraphicsCommandList7> c7;
+                if (SUCCEEDED(cmd->QueryInterface(IID_PPV_ARGS(&c5))) &&
+                    SUCCEEDED(cmd->QueryInterface(IID_PPV_ARGS(&c7)))) {
+                    auto b0 = make_tex_bar(eb_rt_res, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                                           D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                                           D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
+                    auto b1 = make_tex_bar(eb_out_res, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                           D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                           D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS);
+                    D3D12_TEXTURE_BARRIER pre[2] = {b0, b1};
+                    D3D12_BARRIER_GROUP grp0{D3D12_BARRIER_TYPE_TEXTURE, 2, {}};
+                    grp0.pTextureBarriers = pre;
+                    c7->Barrier(1, &grp0);
+
+                    c5->ClearRenderTargetView(eb_rt_d3d, bg, 0, nullptr);
+                    c5->OMSetRenderTargets(1, &eb_rt_d3d, FALSE, nullptr);
+                    c5->RSSetViewports(1, &vp);
+                    c5->RSSetScissorRects(1, &sc);
+                    c5->RSSetShadingRate(D3D12_SHADING_RATE_1X1, combs);
+                    c5->RSSetShadingRateImage(vrs_res);
+                    c5->SetGraphicsRootSignature(vrs_rs);
+                    c5->SetPipelineState(pso_cache.native_pipeline(vrs_pso_h));
+                    c5->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    c5->SetGraphicsRoot32BitConstants(0, 4, vc.data(), 0);
+                    c5->DrawInstanced(3, 1, 0, 0);
+                    c5->RSSetShadingRateImage(nullptr);
+                    c5->RSSetShadingRate(D3D12_SHADING_RATE_1X1, nullptr);
+
+                    auto b2 = make_tex_bar(eb_rt_res, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                           D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                                           D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
+                    D3D12_BARRIER_GROUP grp1{D3D12_BARRIER_TYPE_TEXTURE, 1, {}};
+                    grp1.pTextureBarriers = &b2;
+                    c7->Barrier(1, &grp1);
+
+                    c5->SetComputeRootSignature(vrs_rs);
+                    c5->SetPipelineState(pso_cache.native_pipeline(eb_cs_pso_h));
+                    c5->SetComputeRoot32BitConstants(0, 4, vc.data(), 0);
+                    c5->SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE{eb_srv_gpu.gpu_handle_ptr});
+                    c5->SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE{eb_uav_gpu.gpu_handle_ptr});
+                    c5->Dispatch(width / 8u, height / 8u, 1u);
+
+                    auto b3 = make_tex_bar(eb_rt_res, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_NONE,
+                                           D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_NO_ACCESS,
+                                           D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_COMMON);
+                    auto b4 = make_tex_bar(eb_out_res, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_NONE,
+                                           D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS,
+                                           D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMMON);
+                    D3D12_TEXTURE_BARRIER post[2] = {b3, b4};
+                    D3D12_BARRIER_GROUP grp2{D3D12_BARRIER_TYPE_TEXTURE, 2, {}};
+                    grp2.pTextureBarriers = post;
+                    c7->Barrier(1, &grp2);
+                }
+            }); !ns.has_value()) return std::unexpected(ns.error());
+            PZ_M10_TRY(n_img, readback_rgba8_enhanced_barrier(
+                rt, eb_out_res, width, height,
+                D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON));
+
+            for (bool ir : ir_modes) {
+                PZ_M10_TRY(lease, rt.command_pool().acquire_context(GpuQueueType::Direct, ir, false));
+                ID3D12DescriptorHeap* heaps[1] = {rt.descriptors().native_shader_visible_cbv_srv_uav_heap()};
+                lease.recorder().set_descriptor_heaps(heaps);
+                lease.recorder().enhanced_texture_barrier(make_tex_bar(
+                    eb_rt_res, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_RENDER_TARGET,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                    D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_RENDER_TARGET));
+                lease.recorder().enhanced_texture_barrier(make_tex_bar(
+                    eb_out_res, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS));
+
+                lease.recorder().clear_render_target(eb_rt_d3d, bg);
+                const D3D12_CPU_DESCRIPTOR_HANDLE rts[1] = {eb_rt_d3d};
+                lease.recorder().set_render_targets(rts, nullptr);
+                lease.recorder().set_viewport_and_scissor(vp, sc);
+                lease.recorder().set_shading_rate(D3D12_SHADING_RATE_1X1, combs);
+                lease.recorder().set_shading_rate_image(vrs_res);
+                lease.recorder().set_graphics_pipeline(vrs_rs, pso_cache.native_pipeline(vrs_pso_h));
+                lease.recorder().set_graphics_root_32bit_constants(0, 4, vc.data(), 0);
+                lease.recorder().draw_instanced(3, 1, 0, 0);
+                lease.recorder().set_shading_rate_image(nullptr);
+                lease.recorder().set_shading_rate(D3D12_SHADING_RATE_1X1, nullptr);
+
+                lease.recorder().enhanced_texture_barrier(make_tex_bar(
+                    eb_rt_res, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                    D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE));
+                lease.recorder().set_compute_pipeline(vrs_rs, pso_cache.native_pipeline(eb_cs_pso_h));
+                lease.recorder().set_compute_root_32bit_constants(0, 4, vc.data(), 0);
+                lease.recorder().set_compute_root_descriptor_table(1, D3D12_GPU_DESCRIPTOR_HANDLE{eb_srv_gpu.gpu_handle_ptr});
+                lease.recorder().set_compute_root_descriptor_table(2, D3D12_GPU_DESCRIPTOR_HANDLE{eb_uav_gpu.gpu_handle_ptr});
+                lease.recorder().dispatch(width / 8u, height / 8u, 1u);
+                lease.recorder().enhanced_texture_barrier(make_tex_bar(
+                    eb_rt_res, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_NONE,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_NO_ACCESS,
+                    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_COMMON));
+                lease.recorder().enhanced_texture_barrier(make_tex_bar(
+                    eb_out_res, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_NONE,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS,
+                    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMMON));
+
+                PZ_M10_TRY(tk, rt.command_pool().submit_and_recycle(std::move(lease), rt.direct_queue()));
+                if (auto w = rt.direct_queue().wait_for_epoch_cpu(tk.epoch); !w.has_value()) return std::unexpected(w.error());
+                PZ_M10_TRY(g_img, readback_rgba8_enhanced_barrier(
+                    rt, eb_out_res, width, height,
+                    D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON));
+                record_pass("4_VRS_Tier2_And_EnhancedBarriers", 1u, 1u, g_img, n_img, ir);
+            }
+        }
+
+#undef PZ_M10_TRY
+
+        report.total_fallback_substitutions = pso_cache.metrics().fallback_substitutions;
+        report.all_passed = !report.passes.empty() && (report.total_fallback_substitutions == 0u);
+        for (const auto& p : report.passes) {
+            if (!p.passed) {
+                report.all_passed = false;
+            }
+        }
+        return report;
+    } catch (...) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory,
+            "exception in DifferentialRenderValidator::run_m10_dxr_and_advanced_suite"));
     }
 }
 

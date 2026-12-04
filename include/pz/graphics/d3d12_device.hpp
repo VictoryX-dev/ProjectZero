@@ -53,6 +53,9 @@ public:
     [[nodiscard]] std::uint64_t report_live_device_objects_summary() const noexcept;
 
     [[nodiscard]] ID3D12Device* native_device() const noexcept;
+    [[nodiscard]] ID3D12Device2* native_device2() const noexcept;
+    [[nodiscard]] ID3D12Device5* native_device5() const noexcept;
+    [[nodiscard]] ID3D12Device8* native_device8() const noexcept;
     [[nodiscard]] IDXGIAdapter3* native_adapter() const noexcept;
 
 private:

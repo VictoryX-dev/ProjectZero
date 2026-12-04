@@ -121,6 +121,31 @@ public:
         std::uint32_t root_index,
         D3D12_GPU_VIRTUAL_ADDRESS gpu_va) noexcept = 0;
 
+    // Milestone 10 (ADR-049/050): Root SRV (TLAS GPU VA for RayQuery/DXR), Mesh Shaders,
+    // Variable Rate Shading (ID3D12GraphicsCommandList5), and Native Enhanced Barriers (CL7).
+    virtual void set_compute_root_srv(
+        std::uint32_t root_index,
+        D3D12_GPU_VIRTUAL_ADDRESS gpu_va) noexcept = 0;
+
+    virtual void set_graphics_root_srv(
+        std::uint32_t root_index,
+        D3D12_GPU_VIRTUAL_ADDRESS gpu_va) noexcept = 0;
+
+    virtual void dispatch_mesh(
+        std::uint32_t group_count_x,
+        std::uint32_t group_count_y,
+        std::uint32_t group_count_z) noexcept = 0;
+
+    virtual void set_shading_rate(
+        D3D12_SHADING_RATE base_rate,
+        const D3D12_SHADING_RATE_COMBINER* combiners = nullptr) noexcept = 0;
+
+    virtual void set_shading_rate_image(ID3D12Resource* vrs_image) noexcept = 0;
+
+    virtual void enhanced_global_barrier(const D3D12_GLOBAL_BARRIER& barrier) noexcept = 0;
+    virtual void enhanced_buffer_barrier(const D3D12_BUFFER_BARRIER& barrier) noexcept = 0;
+    virtual void enhanced_texture_barrier(const D3D12_TEXTURE_BARRIER& barrier) noexcept = 0;
+
     virtual void set_render_targets(
         std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> rtvs,
         const D3D12_CPU_DESCRIPTOR_HANDLE* dsv = nullptr) noexcept = 0;

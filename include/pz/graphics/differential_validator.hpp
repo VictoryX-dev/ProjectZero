@@ -7,9 +7,11 @@
 #include <vector>
 
 #include "pz/core/error.hpp"
+#include "pz/graphics/advanced_graphics.hpp"
 #include "pz/graphics/dxil_ingestion.hpp"
 #include "pz/graphics/graphics_runtime.hpp"
 #include "pz/graphics/pipeline_cache.hpp"
+#include "pz/graphics/raytracing.hpp"
 #include "pz/graphics/shader_translation.hpp"
 #include "pz/graphics/tiled_textures.hpp"
 
@@ -70,6 +72,18 @@ public:
         GraphicsRuntime& runtime,
         ExternalDxilIngestor& ingestor,
         TiledTextureManager& tiled_mgr,
+        std::string_view external_shader_dir = {},
+        std::uint32_t width = 256u,
+        std::uint32_t height = 256u,
+        bool test_command_ir = true) noexcept;
+
+    // Milestone 10 Production DXR 1.0/1.1, Mesh/Amplification Shaders, Tier-2 VRS &
+    // Native Enhanced Barriers differential validation suite (ADR-049/050/051, 0 fallbacks).
+    [[nodiscard]] static core::Result<DifferentialSuiteReport> run_m10_dxr_and_advanced_suite(
+        GraphicsRuntime& runtime,
+        RaytracingManager& rt_mgr,
+        AdvancedGraphicsManager& adv_mgr,
+        ExternalDxilIngestor& ingestor,
         std::string_view external_shader_dir = {},
         std::uint32_t width = 256u,
         std::uint32_t height = 256u,

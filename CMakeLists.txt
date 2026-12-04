@@ -455,6 +455,12 @@ if(TARGET pz_kernel
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/tiled_textures.cpp")
         list(APPEND PZ_GRAPHICS_SOURCES src/graphics/tiled_textures.cpp)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/raytracing.cpp")
+        list(APPEND PZ_GRAPHICS_SOURCES src/graphics/raytracing.cpp)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/advanced_graphics.cpp")
+        list(APPEND PZ_GRAPHICS_SOURCES src/graphics/advanced_graphics.cpp)
+    endif()
 
     add_library(pz_graphics STATIC ${PZ_GRAPHICS_SOURCES})
     add_dependencies(pz_graphics pz_generated_shaders)
@@ -773,13 +779,16 @@ if(TARGET pz_kernel
         function(pz_compile_dxil_binary out_list src_file profile entry out_file strip_reflect)
             set(out_path "${PZ_EXTERNAL_DXIL_DIR}/${out_file}")
             set(extra_flags)
+            if(NOT "${entry}" STREQUAL "")
+                list(APPEND extra_flags -E ${entry})
+            endif()
             if(strip_reflect)
                 list(APPEND extra_flags -Qstrip_reflect)
             endif()
             add_custom_command(
                 OUTPUT "${out_path}"
                 COMMAND "${PZ_DXC_EXECUTABLE}" -WX -Ges -O3 ${extra_flags}
-                    -T ${profile} -E ${entry}
+                    -T ${profile}
                     -Fo "${out_path}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/${src_file}"
                 DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${src_file}"
@@ -922,5 +931,134 @@ if(TARGET pz_kernel
         )
         pz_set_compiler_warnings(pz_m9_benchmarks)
         pz_configure_sanitizers(pz_m9_benchmarks)
+    endif()
+
+    # Milestone 10: Production DXR (1.0/1.1), Mesh/Amplification Shaders, VRS, Sampler Feedback,
+    # Enhanced Barriers, Independent Binary Audit & Flagship Runner
+    set(PZ_M10_DXIL_OUTPUTS)
+    if(COMMAND pz_compile_dxil_binary)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/m10_dxr_reflections_lib.hlsl")
+            pz_compile_dxil_binary(PZ_M10_DXIL_OUTPUTS "shaders/m10_dxr_reflections_lib.hlsl" "lib_6_5" "" "m10_dxr_reflections_lib.dxil" FALSE)
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/m10_rayquery_shadows_cs.hlsl")
+            pz_compile_dxil_binary(PZ_M10_DXIL_OUTPUTS "shaders/m10_rayquery_shadows_cs.hlsl" "cs_6_5" "cs_main" "m10_rayquery_shadows_cs.dxil" FALSE)
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/m10_meshlet_cull_as_ms_ps.hlsl")
+            pz_compile_dxil_binary(PZ_M10_DXIL_OUTPUTS "shaders/m10_meshlet_cull_as_ms_ps.hlsl" "as_6_5" "as_main" "m10_meshlet_cull_as.dxil" FALSE)
+            pz_compile_dxil_binary(PZ_M10_DXIL_OUTPUTS "shaders/m10_meshlet_cull_as_ms_ps.hlsl" "ms_6_5" "ms_main" "m10_meshlet_cull_ms.dxil" FALSE)
+            pz_compile_dxil_binary(PZ_M10_DXIL_OUTPUTS "shaders/m10_meshlet_cull_as_ms_ps.hlsl" "ps_6_5" "ps_main" "m10_meshlet_cull_ps.dxil" FALSE)
+        endif()
+    endif()
+    if(PZ_M10_DXIL_OUTPUTS)
+        add_custom_target(pz_m10_external_dxil DEPENDS ${PZ_M10_DXIL_OUTPUTS})
+    endif()
+
+    set(PZ_M10_HARNESS_SOURCES)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/independent_app_audit.cpp")
+        list(APPEND PZ_M10_HARNESS_SOURCES src/app/independent_app_audit.cpp)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/m10_integrated_app.cpp")
+        list(APPEND PZ_M10_HARNESS_SOURCES src/app/m10_integrated_app.cpp)
+    endif()
+    if(PZ_M10_HARNESS_SOURCES)
+        add_library(pz_m10_app_harness STATIC ${PZ_M10_HARNESS_SOURCES})
+        add_dependencies(pz_m10_app_harness pz_generated_shaders)
+        if(TARGET pz_m10_external_dxil)
+            add_dependencies(pz_m10_app_harness pz_m10_external_dxil)
+        endif()
+        target_include_directories(pz_m10_app_harness PUBLIC
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        target_link_libraries(pz_m10_app_harness PUBLIC
+            pz_graphics
+            pz_services
+            psapi
+        )
+        if(TARGET pz_win32_shim)
+            target_link_libraries(pz_m10_app_harness PUBLIC pz_win32_shim)
+        endif()
+        target_compile_definitions(pz_m10_app_harness PUBLIC
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+            PZ_EXTERNAL_ASSETS_DIR="${CMAKE_CURRENT_BINARY_DIR}/external_assets"
+        )
+        pz_set_compiler_warnings(pz_m10_app_harness)
+        pz_configure_sanitizers(pz_m10_app_harness)
+    endif()
+
+    if(TARGET pz_m10_app_harness AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/m10_flagship_runner.cpp")
+        add_executable(pz_m10_flagship_runner
+            src/app/m10_flagship_runner.cpp
+        )
+        if(TARGET pz_m10_external_dxil)
+            add_dependencies(pz_m10_flagship_runner pz_m10_external_dxil)
+        endif()
+        target_link_libraries(pz_m10_flagship_runner PRIVATE
+            pz_m10_app_harness
+        )
+        pz_set_compiler_warnings(pz_m10_flagship_runner)
+        pz_configure_sanitizers(pz_m10_flagship_runner)
+    endif()
+
+    if(PZ_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/m10/m10_dxr_blas_tlas_sbt_tests.cpp")
+        set(PZ_M10_TEST_SOURCES
+            tests/m10/m10_dxr_blas_tlas_sbt_tests.cpp
+        )
+        foreach(m10_test_src IN ITEMS
+            tests/m10/m10_mesh_vrs_feedback_barriers_tests.cpp
+            tests/m10/m10_differential_dxr_mesh_tests.cpp
+            tests/m10/m10_independent_binary_and_flagship_tests.cpp
+        )
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${m10_test_src}")
+                list(APPEND PZ_M10_TEST_SOURCES "${m10_test_src}")
+            endif()
+        endforeach()
+        add_executable(pz_m10_tests ${PZ_M10_TEST_SOURCES})
+        if(TARGET standalone_win32_d3d12_app)
+            add_dependencies(pz_m10_tests standalone_win32_d3d12_app)
+        endif()
+        if(TARGET pz_m10_external_dxil)
+            add_dependencies(pz_m10_tests pz_m10_external_dxil)
+        endif()
+        target_include_directories(pz_m10_tests PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        if(TARGET pz_m10_app_harness)
+            target_link_libraries(pz_m10_tests PRIVATE pz_m10_app_harness)
+        else()
+            target_link_libraries(pz_m10_tests PRIVATE pz_graphics)
+            if(TARGET pz_win32_shim)
+                target_link_libraries(pz_m10_tests PRIVATE pz_win32_shim)
+            endif()
+        endif()
+        target_link_libraries(pz_m10_tests PRIVATE GTest::gtest_main)
+        target_compile_definitions(pz_m10_tests PRIVATE
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+            PZ_EXTERNAL_ASSETS_DIR="${CMAKE_CURRENT_BINARY_DIR}/external_assets"
+        )
+        pz_set_compiler_warnings(pz_m10_tests)
+        pz_configure_sanitizers(pz_m10_tests)
+        gtest_discover_tests(pz_m10_tests)
+    endif()
+
+    if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/m10_dxr_advanced_bench.cpp")
+        add_executable(pz_m10_benchmarks
+            benchmarks/m10_dxr_advanced_bench.cpp
+        )
+        add_dependencies(pz_m10_benchmarks pz_generated_shaders)
+        if(TARGET pz_m10_external_dxil)
+            add_dependencies(pz_m10_benchmarks pz_m10_external_dxil)
+        endif()
+        target_include_directories(pz_m10_benchmarks PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        target_link_libraries(pz_m10_benchmarks PRIVATE
+            pz_graphics
+            psapi
+        )
+        target_compile_definitions(pz_m10_benchmarks PRIVATE
+            PZ_EXTERNAL_ASSETS_DIR="${CMAKE_CURRENT_BINARY_DIR}/external_assets"
+        )
+        pz_set_compiler_warnings(pz_m10_benchmarks)
+        pz_configure_sanitizers(pz_m10_benchmarks)
     endif()
 endif()

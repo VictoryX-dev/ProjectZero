@@ -361,6 +361,12 @@ core::Status FrameTelemetryCollector::export_json(
                 << ", \"dxgi_local_bytes\": " << s.actual_dxgi_local_usage_bytes
                 << ", \"dxgi_non_local_bytes\": " << s.actual_dxgi_non_local_usage_bytes
                 << ", \"driver_meta_overhead_bytes\": " << s.driver_and_metadata_overhead_bytes
+                << ", \"dxr_blas_bytes\": " << s.dxr_blas_bytes
+                << ", \"dxr_tlas_bytes\": " << s.dxr_tlas_bytes
+                << ", \"dxr_scratch_bytes\": " << s.dxr_scratch_bytes
+                << ", \"dxr_compaction_saved_bytes\": " << s.dxr_compaction_saved_bytes
+                << ", \"dxr_as_build_ns\": " << s.dxr_as_build_ns
+                << ", \"dxr_dispatch_rays_ns\": " << s.dxr_dispatch_rays_ns
                 << "}" << (i + 1u < recent.size() ? "," : "") << "\n";
         }
         ofs << "  ]\n";

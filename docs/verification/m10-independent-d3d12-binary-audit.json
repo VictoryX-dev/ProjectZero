@@ -1,0 +1,99 @@
+{
+  "milestone": "M10",
+  "adr": "ADR-052",
+  "zero_modification_verified": true,
+  "host_os": "Windows 10.0 (Build 26300) x64",
+  "host_gpu": "AMD Radeon RX 9070 XT (VID=0x1002, DID=0x7550)",
+  "unmodified_host_binaries": [
+    {
+      "name": "dxcapsviewer.exe",
+      "path": "C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.22621.0\\x64\\dxcapsviewer.exe",
+      "sha256_before_audit": "C6F672B50471F33CE435FDE0943A5E9708DB3ABAC8B49B31F77C450D3F97297C",
+      "sha256_after_audit": "C6F672B50471F33CE435FDE0943A5E9708DB3ABAC8B49B31F77C450D3F97297C",
+      "bytes_modified": 0,
+      "pe_parsed": true,
+      "imported_dlls": [
+        "KERNEL32.dll",
+        "GDI32.dll",
+        "USER32.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-private-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "COMCTL32.dll",
+        "COMDLG32.dll",
+        "ole32.dll",
+        "VERSION.dll",
+        "SHELL32.dll"
+      ],
+      "unresolved_gui_com_crt_dlls_diagnosed": [
+        "GDI32.dll",
+        "USER32.dll",
+        "COMCTL32.dll",
+        "COMDLG32.dll",
+        "ole32.dll",
+        "VERSION.dll",
+        "SHELL32.dll",
+        "api-ms-win-crt-private-l1-1-0.dll"
+      ],
+      "audit_outcome": "pe_parsed_and_unsupported_desktop_imports_deterministically_diagnosed"
+    },
+    {
+      "name": "d3dconfig.exe",
+      "path": "C:\\Windows\\System32\\d3dconfig.exe",
+      "sha256_before_audit": "34E6AA143B2AA2D4FAA739690460DF923B28B229CD3C659B02127E68D90FA8F0",
+      "sha256_after_audit": "34E6AA143B2AA2D4FAA739690460DF923B28B229CD3C659B02127E68D90FA8F0",
+      "bytes_modified": 0,
+      "pe_parsed": true,
+      "imported_dlls": [
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-private-l1-1-0.dll",
+        "api-ms-win-core-libraryloader-l1-2-0.dll",
+        "api-ms-win-core-synch-l1-1-0.dll",
+        "api-ms-win-core-heap-l1-1-0.dll",
+        "api-ms-win-core-errorhandling-l1-1-0.dll",
+        "api-ms-win-core-threadpool-l1-2-0.dll",
+        "api-ms-win-core-processthreads-l1-1-0.dll",
+        "api-ms-win-core-localization-l1-2-0.dll",
+        "api-ms-win-core-debug-l1-1-0.dll",
+        "api-ms-win-core-handle-l1-1-0.dll",
+        "api-ms-win-core-string-l1-1-0.dll",
+        "api-ms-win-core-util-l1-1-0.dll",
+        "api-ms-win-core-heap-l2-1-0.dll",
+        "api-ms-win-core-rtlsupport-l1-1-0.dll",
+        "api-ms-win-core-processthreads-l1-1-1.dll",
+        "api-ms-win-core-profile-l1-1-0.dll",
+        "api-ms-win-core-sysinfo-l1-1-0.dll",
+        "api-ms-win-core-interlocked-l1-1-0.dll",
+        "XmlLite.dll",
+        "USER32.dll",
+        "KERNEL32.dll",
+        "ADVAPI32.dll",
+        "SHLWAPI.dll"
+      ],
+      "unresolved_gui_com_crt_dlls_diagnosed": [
+        "XmlLite.dll",
+        "USER32.dll",
+        "ADVAPI32.dll",
+        "SHLWAPI.dll",
+        "api-ms-win-crt-private-l1-1-0.dll"
+      ],
+      "audit_outcome": "pe_parsed_and_unsupported_desktop_imports_deterministically_diagnosed"
+    }
+  ],
+  "standalone_windows_d3d12_com_comparison": {
+    "binary": "standalone_win32_d3d12_app.exe",
+    "pz_header_includes": 0,
+    "native_createprocess_succeeded": true,
+    "project_zero_module_loader_succeeded": true,
+    "gpu_checksums_bit_exact_match": true,
+    "verified_across_configs": [
+      "verify-m10-release (5x)",
+      "verify-m10-debug (5x)",
+      "verify-m10-relwithdebinfo (5x)",
+      "verify-m10-asan (5x)"
+    ],
+    "honesty_boundary": "Proves standard Windows d3d12.dll/dxgi.dll COM execution inside GuestVaManager via Win32ShimContext; explicitly distinct from Xbox console kernelx.dll/d3d12_x.dll or encrypted retail XVC/MSIXVC compatibility."
+  }
+}

@@ -196,3 +196,27 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external_app/external_render_bridge.c"
         )
     endif()
 endif()
+
+# Milestone 10 standalone unmodified Windows <d3d12.h>/<dxgi1_6.h> COM executable (zero pz_* headers)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/m10_standalone_d3d12/standalone_win32_d3d12_app.c")
+    add_executable(standalone_win32_d3d12_app
+        m10_standalone_d3d12/standalone_win32_d3d12_app.c
+    )
+    set_target_properties(standalone_win32_d3d12_app PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/payloads"
+        OUTPUT_NAME "standalone_win32_d3d12_app"
+    )
+    target_link_libraries(standalone_win32_d3d12_app PRIVATE
+        d3d12
+        dxgi
+        kernel32
+    )
+    if(MSVC)
+        target_compile_options(standalone_win32_d3d12_app PRIVATE
+            $<$<COMPILE_LANGUAGE:C,CXX>:/W4 /WX /GS- /Zl /Gy /Oi /O2 /Gd>
+        )
+        target_link_options(standalone_win32_d3d12_app PRIVATE
+            /NODEFAULTLIB /ENTRY:StandaloneEntry /DYNAMICBASE /HIGHENTROPYVA /GUARD:NO /MANIFEST:NO /SUBSYSTEM:CONSOLE
+        )
+    endif()
+endif()

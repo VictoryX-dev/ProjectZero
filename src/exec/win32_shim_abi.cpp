@@ -48,6 +48,7 @@ namespace pz::exec {
 namespace {
 
 constexpr std::uintptr_t kSyntheticProcessHeapHandle = 0x505A'4850ULL;
+constexpr std::uintptr_t kSyntheticStdOutHandle = 0x505A'5354'444FULL;
 constexpr std::uint64_t kAllocGranularity = 65536ULL;
 constexpr std::uint64_t kHeapSlabBytes = 1024ULL * 1024ULL;  // 1 MiB guest-budgeted heap slabs
 constexpr std::uint64_t kHeapAlignment = 64ULL;
@@ -175,11 +176,13 @@ struct Win32ShimContext::Impl {
         Event = 0,
         AssetFile = 1,
         SaveFile = 2,
+        HostBridgeEvent = 3,
     };
 
     struct ShimHandleRecord {
         ShimHandleKind kind{ShimHandleKind::Event};
         kernel::GuestHandle kernel_handle{};
+        HANDLE host_event_handle{nullptr};
         kernel::KernelObjectRef<kernel::SandboxedFile> asset_file{};
         std::string save_container{};
         std::string save_key{};
@@ -216,6 +219,8 @@ struct Win32ShimContext::Impl {
     std::atomic<std::uint64_t> file_rejected_escapes{0};
     std::atomic<std::uint64_t> xinput_calls{0};
     std::atomic<std::uint64_t> clock_calls{0};
+    std::atomic<std::uint64_t> d3d12_com_bridge_calls{0};
+    std::atomic<std::uint32_t> last_guest_exit_code{0};
 
     ~Impl() noexcept {
         shutdown_internal();
@@ -583,12 +588,15 @@ struct Win32ShimContext::Impl {
             virtual_live_bytes.store(0ULL, std::memory_order_relaxed);
         }
 
-        // Flush any dirty save files and close kernel event handles strictly outside mutex.
+        // Flush any dirty save files and close kernel/bridge event handles strictly outside mutex.
         for (auto& [hid, rec] : leftover_handles) {
             (void)hid;
             if (rec.kind == ShimHandleKind::Event && deps.kernel_runtime != nullptr &&
                 rec.kernel_handle.is_valid()) {
                 (void)deps.kernel_runtime->handles().close(rec.kernel_handle);
+            } else if (rec.kind == ShimHandleKind::HostBridgeEvent &&
+                       rec.host_event_handle != nullptr) {
+                (void)CloseHandle(rec.host_event_handle);
             } else if (rec.kind == ShimHandleKind::SaveFile && rec.dirty &&
                        deps.save_service != nullptr) {
                 (void)deps.save_service->write_blob(
@@ -709,11 +717,38 @@ HANDLE WINAPI shim_CreateEventW(
     (void)lpEventAttributes;
     (void)lpName;
     Win32ShimContext* ctx = active_context();
-    if (ctx == nullptr || ctx->impl_raw()->deps.kernel_runtime == nullptr) {
+    if (ctx == nullptr) {
         t_guest_last_error = ERROR_NOT_SUPPORTED;
         return nullptr;
     }
     ctx->impl_raw()->sync_calls.fetch_add(1ULL, std::memory_order_relaxed);
+    if (ctx->impl_raw()->deps.enable_host_d3d12_com_bridge) {
+        // ADR-052: create a real unnamed OS Event handle so Windows ID3D12Fence::SetEventOnCompletion
+        // accepts it natively, while tracking ownership strictly in `handles`.
+        HANDLE real_ev = CreateEventW(nullptr, bManualReset, bInitialState, nullptr);
+        if (real_ev == nullptr) {
+            t_guest_last_error = GetLastError();
+            return nullptr;
+        }
+        try {
+            std::unique_lock lock{ctx->impl_raw()->mutex};
+            ctx->impl_raw()->handles.emplace(
+                reinterpret_cast<std::uintptr_t>(real_ev),
+                Win32ShimContext::Impl::ShimHandleRecord{
+                    .kind = Win32ShimContext::Impl::ShimHandleKind::HostBridgeEvent,
+                    .host_event_handle = real_ev,
+                });
+            return real_ev;
+        } catch (...) {
+            (void)CloseHandle(real_ev);
+            t_guest_last_error = ERROR_NOT_ENOUGH_MEMORY;
+            return nullptr;
+        }
+    }
+    if (ctx->impl_raw()->deps.kernel_runtime == nullptr) {
+        t_guest_last_error = ERROR_NOT_SUPPORTED;
+        return nullptr;
+    }
     try {
         kernel::KernelObjectRef<kernel::KernelEvent> ev{new kernel::KernelEvent(
             bManualReset != FALSE ? kernel::EventType::ManualReset : kernel::EventType::AutoReset,
@@ -738,23 +773,61 @@ HANDLE WINAPI shim_CreateEventW(
     }
 }
 
+HANDLE WINAPI shim_CreateEventA(
+    LPSECURITY_ATTRIBUTES lpEventAttributes,
+    BOOL bManualReset,
+    BOOL bInitialState,
+    LPCSTR lpName) noexcept {
+    (void)lpName;
+    return shim_CreateEventW(lpEventAttributes, bManualReset, bInitialState, nullptr);
+}
+
+HANDLE WINAPI shim_CreateEventExW(
+    LPSECURITY_ATTRIBUTES lpEventAttributes,
+    LPCWSTR lpName,
+    DWORD dwFlags,
+    DWORD dwDesiredAccess) noexcept {
+    (void)dwDesiredAccess;
+    const BOOL manual_reset = (dwFlags & CREATE_EVENT_MANUAL_RESET) != 0u ? TRUE : FALSE;
+    const BOOL initial_set = (dwFlags & CREATE_EVENT_INITIAL_SET) != 0u ? TRUE : FALSE;
+    return shim_CreateEventW(lpEventAttributes, manual_reset, initial_set, lpName);
+}
+
 BOOL WINAPI shim_SetEvent(HANDLE hEvent) noexcept {
     Win32ShimContext* ctx = active_context();
-    if (ctx == nullptr || ctx->impl_raw()->deps.kernel_runtime == nullptr) {
+    if (ctx == nullptr) {
         t_guest_last_error = ERROR_INVALID_HANDLE;
         return FALSE;
     }
     ctx->impl_raw()->sync_calls.fetch_add(1ULL, std::memory_order_relaxed);
     kernel::GuestHandle kh{};
+    HANDLE host_ev = nullptr;
     {
         std::unique_lock lock{ctx->impl_raw()->mutex};
         const auto it = ctx->impl_raw()->handles.find(reinterpret_cast<std::uintptr_t>(hEvent));
-        if (it == ctx->impl_raw()->handles.end() ||
-            it->second.kind != Win32ShimContext::Impl::ShimHandleKind::Event) {
+        if (it == ctx->impl_raw()->handles.end()) {
             t_guest_last_error = ERROR_INVALID_HANDLE;
             return FALSE;
         }
-        kh = it->second.kernel_handle;
+        if (it->second.kind == Win32ShimContext::Impl::ShimHandleKind::HostBridgeEvent) {
+            host_ev = it->second.host_event_handle;
+        } else if (it->second.kind == Win32ShimContext::Impl::ShimHandleKind::Event) {
+            kh = it->second.kernel_handle;
+        } else {
+            t_guest_last_error = ERROR_INVALID_HANDLE;
+            return FALSE;
+        }
+    }
+    if (host_ev != nullptr) {
+        if (SetEvent(host_ev) == FALSE) {
+            t_guest_last_error = GetLastError();
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if (ctx->impl_raw()->deps.kernel_runtime == nullptr) {
+        t_guest_last_error = ERROR_INVALID_HANDLE;
+        return FALSE;
     }
     const auto obj = ctx->impl_raw()->deps.kernel_runtime->handles().resolve_as<kernel::KernelEvent>(
         kh, kernel::KernelObjectType::Event, kernel::kAccessAll);
@@ -768,21 +841,39 @@ BOOL WINAPI shim_SetEvent(HANDLE hEvent) noexcept {
 
 BOOL WINAPI shim_ResetEvent(HANDLE hEvent) noexcept {
     Win32ShimContext* ctx = active_context();
-    if (ctx == nullptr || ctx->impl_raw()->deps.kernel_runtime == nullptr) {
+    if (ctx == nullptr) {
         t_guest_last_error = ERROR_INVALID_HANDLE;
         return FALSE;
     }
     ctx->impl_raw()->sync_calls.fetch_add(1ULL, std::memory_order_relaxed);
     kernel::GuestHandle kh{};
+    HANDLE host_ev = nullptr;
     {
         std::unique_lock lock{ctx->impl_raw()->mutex};
         const auto it = ctx->impl_raw()->handles.find(reinterpret_cast<std::uintptr_t>(hEvent));
-        if (it == ctx->impl_raw()->handles.end() ||
-            it->second.kind != Win32ShimContext::Impl::ShimHandleKind::Event) {
+        if (it == ctx->impl_raw()->handles.end()) {
             t_guest_last_error = ERROR_INVALID_HANDLE;
             return FALSE;
         }
-        kh = it->second.kernel_handle;
+        if (it->second.kind == Win32ShimContext::Impl::ShimHandleKind::HostBridgeEvent) {
+            host_ev = it->second.host_event_handle;
+        } else if (it->second.kind == Win32ShimContext::Impl::ShimHandleKind::Event) {
+            kh = it->second.kernel_handle;
+        } else {
+            t_guest_last_error = ERROR_INVALID_HANDLE;
+            return FALSE;
+        }
+    }
+    if (host_ev != nullptr) {
+        if (ResetEvent(host_ev) == FALSE) {
+            t_guest_last_error = GetLastError();
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if (ctx->impl_raw()->deps.kernel_runtime == nullptr) {
+        t_guest_last_error = ERROR_INVALID_HANDLE;
+        return FALSE;
     }
     const auto obj = ctx->impl_raw()->deps.kernel_runtime->handles().resolve_as<kernel::KernelEvent>(
         kh, kernel::KernelObjectType::Event, kernel::kAccessAll);
@@ -796,21 +887,35 @@ BOOL WINAPI shim_ResetEvent(HANDLE hEvent) noexcept {
 
 DWORD WINAPI shim_WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds) noexcept {
     Win32ShimContext* ctx = active_context();
-    if (ctx == nullptr || ctx->impl_raw()->deps.kernel_runtime == nullptr) {
+    if (ctx == nullptr) {
         t_guest_last_error = ERROR_INVALID_HANDLE;
         return WAIT_FAILED;
     }
     ctx->impl_raw()->sync_calls.fetch_add(1ULL, std::memory_order_relaxed);
     kernel::GuestHandle kh{};
+    HANDLE host_ev = nullptr;
     {
         std::unique_lock lock{ctx->impl_raw()->mutex};
         const auto it = ctx->impl_raw()->handles.find(reinterpret_cast<std::uintptr_t>(hHandle));
-        if (it == ctx->impl_raw()->handles.end() ||
-            it->second.kind != Win32ShimContext::Impl::ShimHandleKind::Event) {
+        if (it == ctx->impl_raw()->handles.end()) {
             t_guest_last_error = ERROR_INVALID_HANDLE;
             return WAIT_FAILED;
         }
-        kh = it->second.kernel_handle;
+        if (it->second.kind == Win32ShimContext::Impl::ShimHandleKind::HostBridgeEvent) {
+            host_ev = it->second.host_event_handle;
+        } else if (it->second.kind == Win32ShimContext::Impl::ShimHandleKind::Event) {
+            kh = it->second.kernel_handle;
+        } else {
+            t_guest_last_error = ERROR_INVALID_HANDLE;
+            return WAIT_FAILED;
+        }
+    }
+    if (host_ev != nullptr) {
+        return WaitForSingleObject(host_ev, dwMilliseconds);
+    }
+    if (ctx->impl_raw()->deps.kernel_runtime == nullptr) {
+        t_guest_last_error = ERROR_INVALID_HANDLE;
+        return WAIT_FAILED;
     }
     std::optional<core::Duration> timeout{};
     if (dwMilliseconds != INFINITE) {
@@ -1226,6 +1331,12 @@ BOOL WINAPI shim_WriteFile(
         return FALSE;
     }
     ctx->impl_raw()->file_write_calls.fetch_add(1ULL, std::memory_order_relaxed);
+    if (reinterpret_cast<std::uintptr_t>(hFile) == kSyntheticStdOutHandle) {
+        if (lpNumberOfBytesWritten != nullptr) {
+            *lpNumberOfBytesWritten = nNumberOfBytesToWrite;
+        }
+        return TRUE;
+    }
 
     std::unique_lock lock{ctx->impl_raw()->mutex};
     const auto it = ctx->impl_raw()->handles.find(reinterpret_cast<std::uintptr_t>(hFile));
@@ -1372,6 +1483,11 @@ BOOL WINAPI shim_CloseHandle(HANDLE hObject) noexcept {
         ctx->impl_raw()->handles.erase(it);
     }
 
+    if (rec.kind == Win32ShimContext::Impl::ShimHandleKind::HostBridgeEvent) {
+        return (rec.host_event_handle != nullptr && CloseHandle(rec.host_event_handle) != FALSE)
+                   ? TRUE
+                   : FALSE;
+    }
     if (rec.kind == Win32ShimContext::Impl::ShimHandleKind::Event) {
         if (ctx->impl_raw()->deps.kernel_runtime != nullptr && rec.kernel_handle.is_valid()) {
             return ctx->impl_raw()->deps.kernel_runtime->handles().close(rec.kernel_handle).has_value()
@@ -1444,6 +1560,148 @@ DWORD WINAPI shim_XInputSetState(DWORD dwUserIndex, PzXInputVibration* pVib) noe
     return st.has_value() ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
 }
 
+HANDLE WINAPI shim_GetStdHandle(DWORD nStdHandle) noexcept {
+    if (nStdHandle == STD_OUTPUT_HANDLE || nStdHandle == STD_ERROR_HANDLE) {
+        return reinterpret_cast<HANDLE>(kSyntheticStdOutHandle);
+    }
+    return INVALID_HANDLE_VALUE;
+}
+
+DWORD WINAPI shim_GetCurrentProcessId() noexcept {
+    return GetCurrentProcessId();
+}
+
+ULONGLONG WINAPI shim_GetTickCount64() noexcept {
+    if (Win32ShimContext* ctx = active_context(); ctx != nullptr) {
+        ctx->impl_raw()->clock_calls.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+    return GetTickCount64();
+}
+
+void WINAPI shim_ExitProcess(UINT uExitCode) noexcept {
+    if (Win32ShimContext* ctx = active_context(); ctx != nullptr) {
+        ctx->impl_raw()->last_guest_exit_code.store(uExitCode, std::memory_order_relaxed);
+    }
+}
+
+// ADR-052: Documented Windows d3d12.dll / dxgi.dll COM bridge (loaded dynamically so pz_win32_shim
+// stays decoupled from d3d12.lib / dxgi.lib and distinguishes Windows COM from Xbox console DLLs).
+using FnD3D12CreateDevice = HRESULT(WINAPI*)(void*, UINT, const void*, void**);
+using FnD3D12SerializeRootSignature = HRESULT(WINAPI*)(const void*, UINT, void**, void**);
+using FnD3D12SerializeVersionedRootSignature = HRESULT(WINAPI*)(const void*, void**, void**);
+using FnD3D12GetDebugInterface = HRESULT(WINAPI*)(const void*, void**);
+using FnCreateDXGIFactory1 = HRESULT(WINAPI*)(const void*, void**);
+using FnCreateDXGIFactory2 = HRESULT(WINAPI*)(UINT, const void*, void**);
+
+HMODULE load_system_dll_once(const wchar_t* name) noexcept {
+    HMODULE mod = GetModuleHandleW(name);
+    if (mod == nullptr) {
+        mod = LoadLibraryW(name);
+    }
+    return mod;
+}
+
+HRESULT WINAPI shim_D3D12CreateDevice(
+    void* pAdapter,
+    UINT MinimumFeatureLevel,
+    const void* riid,
+    void** ppDevice) noexcept {
+    Win32ShimContext* ctx = active_context();
+    if (ctx == nullptr || !ctx->impl_raw()->deps.enable_host_d3d12_com_bridge) {
+        return E_NOTIMPL;
+    }
+    ctx->impl_raw()->d3d12_com_bridge_calls.fetch_add(1ULL, std::memory_order_relaxed);
+    HMODULE mod = load_system_dll_once(L"d3d12.dll");
+    if (mod == nullptr) {
+        return E_NOINTERFACE;
+    }
+    auto fn = reinterpret_cast<FnD3D12CreateDevice>(GetProcAddress(mod, "D3D12CreateDevice"));
+    if (fn == nullptr) {
+        return E_NOINTERFACE;
+    }
+    return fn(pAdapter, MinimumFeatureLevel, riid, ppDevice);
+}
+
+HRESULT WINAPI shim_D3D12SerializeRootSignature(
+    const void* pRootSignature,
+    UINT Version,
+    void** ppBlob,
+    void** ppErrorBlob) noexcept {
+    Win32ShimContext* ctx = active_context();
+    if (ctx == nullptr || !ctx->impl_raw()->deps.enable_host_d3d12_com_bridge) {
+        return E_NOTIMPL;
+    }
+    ctx->impl_raw()->d3d12_com_bridge_calls.fetch_add(1ULL, std::memory_order_relaxed);
+    HMODULE mod = load_system_dll_once(L"d3d12.dll");
+    if (mod == nullptr) {
+        return E_NOINTERFACE;
+    }
+    auto fn = reinterpret_cast<FnD3D12SerializeRootSignature>(
+        GetProcAddress(mod, "D3D12SerializeRootSignature"));
+    return (fn != nullptr) ? fn(pRootSignature, Version, ppBlob, ppErrorBlob) : E_NOINTERFACE;
+}
+
+HRESULT WINAPI shim_D3D12SerializeVersionedRootSignature(
+    const void* pRootSignature,
+    void** ppBlob,
+    void** ppErrorBlob) noexcept {
+    Win32ShimContext* ctx = active_context();
+    if (ctx == nullptr || !ctx->impl_raw()->deps.enable_host_d3d12_com_bridge) {
+        return E_NOTIMPL;
+    }
+    ctx->impl_raw()->d3d12_com_bridge_calls.fetch_add(1ULL, std::memory_order_relaxed);
+    HMODULE mod = load_system_dll_once(L"d3d12.dll");
+    if (mod == nullptr) {
+        return E_NOINTERFACE;
+    }
+    auto fn = reinterpret_cast<FnD3D12SerializeVersionedRootSignature>(
+        GetProcAddress(mod, "D3D12SerializeVersionedRootSignature"));
+    return (fn != nullptr) ? fn(pRootSignature, ppBlob, ppErrorBlob) : E_NOINTERFACE;
+}
+
+HRESULT WINAPI shim_D3D12GetDebugInterface(const void* riid, void** ppvDebug) noexcept {
+    Win32ShimContext* ctx = active_context();
+    if (ctx == nullptr || !ctx->impl_raw()->deps.enable_host_d3d12_com_bridge) {
+        return E_NOTIMPL;
+    }
+    ctx->impl_raw()->d3d12_com_bridge_calls.fetch_add(1ULL, std::memory_order_relaxed);
+    HMODULE mod = load_system_dll_once(L"d3d12.dll");
+    if (mod == nullptr) {
+        return E_NOINTERFACE;
+    }
+    auto fn = reinterpret_cast<FnD3D12GetDebugInterface>(
+        GetProcAddress(mod, "D3D12GetDebugInterface"));
+    return (fn != nullptr) ? fn(riid, ppvDebug) : E_NOINTERFACE;
+}
+
+HRESULT WINAPI shim_CreateDXGIFactory1(const void* riid, void** ppFactory) noexcept {
+    Win32ShimContext* ctx = active_context();
+    if (ctx == nullptr || !ctx->impl_raw()->deps.enable_host_d3d12_com_bridge) {
+        return E_NOTIMPL;
+    }
+    ctx->impl_raw()->d3d12_com_bridge_calls.fetch_add(1ULL, std::memory_order_relaxed);
+    HMODULE mod = load_system_dll_once(L"dxgi.dll");
+    if (mod == nullptr) {
+        return E_NOINTERFACE;
+    }
+    auto fn = reinterpret_cast<FnCreateDXGIFactory1>(GetProcAddress(mod, "CreateDXGIFactory1"));
+    return (fn != nullptr) ? fn(riid, ppFactory) : E_NOINTERFACE;
+}
+
+HRESULT WINAPI shim_CreateDXGIFactory2(UINT Flags, const void* riid, void** ppFactory) noexcept {
+    Win32ShimContext* ctx = active_context();
+    if (ctx == nullptr || !ctx->impl_raw()->deps.enable_host_d3d12_com_bridge) {
+        return E_NOTIMPL;
+    }
+    ctx->impl_raw()->d3d12_com_bridge_calls.fetch_add(1ULL, std::memory_order_relaxed);
+    HMODULE mod = load_system_dll_once(L"dxgi.dll");
+    if (mod == nullptr) {
+        return E_NOINTERFACE;
+    }
+    auto fn = reinterpret_cast<FnCreateDXGIFactory2>(GetProcAddress(mod, "CreateDXGIFactory2"));
+    return (fn != nullptr) ? fn(Flags, riid, ppFactory) : E_NOINTERFACE;
+}
+
 }  // namespace
 
 void Win32ShimContext::ImplDeleter::operator()(Impl* p) const noexcept {
@@ -1505,6 +1763,8 @@ core::Status Win32ShimContext::register_into(HostImportRegistry& registry) noexc
         if (const auto s = reg_kernel_pair("VirtualFree", &shim_VirtualFree); !s) return s;
 
         if (const auto s = reg_kernel_pair("CreateEventW", &shim_CreateEventW); !s) return s;
+        if (const auto s = reg_kernel_pair("CreateEventA", &shim_CreateEventA); !s) return s;
+        if (const auto s = reg_kernel_pair("CreateEventExW", &shim_CreateEventExW); !s) return s;
         if (const auto s = reg_kernel_pair("SetEvent", &shim_SetEvent); !s) return s;
         if (const auto s = reg_kernel_pair("ResetEvent", &shim_ResetEvent); !s) return s;
         if (const auto s = reg_kernel_pair("WaitForSingleObject", &shim_WaitForSingleObject); !s) return s;
@@ -1530,7 +1790,9 @@ core::Status Win32ShimContext::register_into(HostImportRegistry& registry) noexc
         if (const auto s = reg_kernel_pair("QueryPerformanceCounter", &shim_QueryPerformanceCounter); !s) return s;
         if (const auto s = reg_kernel_pair("QueryPerformanceFrequency", &shim_QueryPerformanceFrequency); !s) return s;
         if (const auto s = reg_kernel_pair("GetSystemTimeAsFileTime", &shim_GetSystemTimeAsFileTime); !s) return s;
+        if (const auto s = reg_kernel_pair("GetTickCount64", &shim_GetTickCount64); !s) return s;
         if (const auto s = reg_kernel_pair("GetCurrentThreadId", &shim_GetCurrentThreadId); !s) return s;
+        if (const auto s = reg_kernel_pair("GetCurrentProcessId", &shim_GetCurrentProcessId); !s) return s;
         if (const auto s = reg_kernel_pair("GetLastError", &shim_GetLastError); !s) return s;
         if (const auto s = reg_kernel_pair("SetLastError", &shim_SetLastError); !s) return s;
         if (const auto s = reg_kernel_pair("Sleep", &shim_Sleep); !s) return s;
@@ -1541,6 +1803,7 @@ core::Status Win32ShimContext::register_into(HostImportRegistry& registry) noexc
         if (const auto s = reg_kernel_pair("WriteFile", &shim_WriteFile); !s) return s;
         if (const auto s = reg_kernel_pair("GetFileSizeEx", &shim_GetFileSizeEx); !s) return s;
         if (const auto s = reg_kernel_pair("SetFilePointerEx", &shim_SetFilePointerEx); !s) return s;
+        if (const auto s = reg_kernel_pair("GetStdHandle", &shim_GetStdHandle); !s) return s;
 
         auto reg_crt_pair = [&](std::string_view name, auto fn) -> core::Status {
             if (const auto s1 = registry.register_typed("ucrtbase.dll", name, fn); !s1.has_value()) {
@@ -1555,6 +1818,70 @@ core::Status Win32ShimContext::register_into(HostImportRegistry& registry) noexc
 
         if (const auto s = registry.register_typed("XInput1_4.dll", "XInputGetState", &shim_XInputGetState); !s) return s;
         if (const auto s = registry.register_typed("XInput1_4.dll", "XInputSetState", &shim_XInputSetState); !s) return s;
+
+        // ADR-052: Standard Windows API-set forwarders routing strictly to our documented
+        // KERNEL32.dll / ucrtbase.dll shims (never bypassing sandbox or budget controls).
+        auto fwd_k32 = [&](std::string_view apiset, std::string_view sym) -> core::Status {
+            return registry.register_forwarder(apiset, sym, "KERNEL32.dll", sym);
+        };
+        auto fwd_crt = [&](std::string_view apiset, std::string_view sym) -> core::Status {
+            return registry.register_forwarder(apiset, sym, "ucrtbase.dll", sym);
+        };
+
+        for (const auto* s : {"CreateEventW", "CreateEventA", "CreateEventExW", "SetEvent",
+                              "ResetEvent", "WaitForSingleObject", "InitializeSRWLock",
+                              "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+                              "AcquireSRWLockShared", "ReleaseSRWLockShared",
+                              "InitializeCriticalSection", "InitializeCriticalSectionAndSpinCount",
+                              "EnterCriticalSection", "LeaveCriticalSection",
+                              "DeleteCriticalSection", "Sleep"}) {
+            if (const auto st = fwd_k32("api-ms-win-core-synch-l1-1-0.dll", s); !st) return st;
+            if (const auto st = fwd_k32("api-ms-win-core-synch-l1-2-0.dll", s); !st) return st;
+        }
+        if (const auto st = fwd_k32("api-ms-win-core-handle-l1-1-0.dll", "CloseHandle"); !st) return st;
+        if (const auto st = fwd_k32("api-ms-win-core-processenvironment-l1-1-0.dll", "GetStdHandle"); !st) return st;
+        for (const auto* s : {"GetProcessHeap", "HeapAlloc", "HeapReAlloc", "HeapFree"}) {
+            if (const auto st = fwd_k32("api-ms-win-core-heap-l1-1-0.dll", s); !st) return st;
+            if (const auto st = fwd_k32("api-ms-win-core-heap-l2-1-0.dll", s); !st) return st;
+        }
+        for (const auto* s : {"VirtualAlloc", "VirtualFree"}) {
+            if (const auto st = fwd_k32("api-ms-win-core-memory-l1-1-0.dll", s); !st) return st;
+        }
+        for (const auto* s : {"QueryPerformanceCounter", "QueryPerformanceFrequency"}) {
+            if (const auto st = fwd_k32("api-ms-win-core-profile-l1-1-0.dll", s); !st) return st;
+        }
+        for (const auto* s : {"CreateFileW", "ReadFile", "WriteFile", "GetFileSizeEx", "SetFilePointerEx"}) {
+            if (const auto st = fwd_k32("api-ms-win-core-file-l1-1-0.dll", s); !st) return st;
+        }
+        for (const auto* s : {"GetCurrentThreadId", "GetCurrentProcessId", "TlsAlloc",
+                              "TlsGetValue", "TlsSetValue", "TlsFree", "SwitchToThread"}) {
+            if (const auto st = fwd_k32("api-ms-win-core-processthreads-l1-1-0.dll", s); !st) return st;
+            if (const auto st = fwd_k32("api-ms-win-core-processthreads-l1-1-1.dll", s); !st) return st;
+        }
+        for (const auto* s : {"GetLastError", "SetLastError"}) {
+            if (const auto st = fwd_k32("api-ms-win-core-errorhandling-l1-1-0.dll", s); !st) return st;
+        }
+        for (const auto* s : {"GetSystemTimeAsFileTime", "GetTickCount64"}) {
+            if (const auto st = fwd_k32("api-ms-win-core-sysinfo-l1-1-0.dll", s); !st) return st;
+        }
+        for (const auto* s : {"malloc", "calloc", "realloc", "free"}) {
+            if (const auto st = fwd_crt("api-ms-win-crt-heap-l1-1-0.dll", s); !st) return st;
+        }
+
+        // ADR-052: Opt-in host Windows d3d12.dll / dxgi.dll COM bridge for unmodified standard
+        // Windows <d3d12.h> binaries (never enabled unless caller explicitly sets flag).
+        if (impl_->deps.enable_host_d3d12_com_bridge) {
+            if (const auto s = reg_kernel_pair("ExitProcess", &shim_ExitProcess); !s) return s;
+            if (const auto s = fwd_k32("api-ms-win-core-processthreads-l1-1-0.dll", "ExitProcess"); !s) return s;
+            if (const auto s = registry.register_typed("d3d12.dll", "D3D12CreateDevice", &shim_D3D12CreateDevice); !s) return s;
+            // Windows SDK 10.0.22621.0 d3d12.lib imports D3D12CreateDevice by ordinal 101.
+            if (const auto s = registry.register_typed_ordinal("d3d12.dll", 101u, &shim_D3D12CreateDevice); !s) return s;
+            if (const auto s = registry.register_typed("d3d12.dll", "D3D12SerializeRootSignature", &shim_D3D12SerializeRootSignature); !s) return s;
+            if (const auto s = registry.register_typed("d3d12.dll", "D3D12SerializeVersionedRootSignature", &shim_D3D12SerializeVersionedRootSignature); !s) return s;
+            if (const auto s = registry.register_typed("d3d12.dll", "D3D12GetDebugInterface", &shim_D3D12GetDebugInterface); !s) return s;
+            if (const auto s = registry.register_typed("dxgi.dll", "CreateDXGIFactory1", &shim_CreateDXGIFactory1); !s) return s;
+            if (const auto s = registry.register_typed("dxgi.dll", "CreateDXGIFactory2", &shim_CreateDXGIFactory2); !s) return s;
+        }
         return core::Status{};
     } catch (const std::bad_alloc&) {
         return std::unexpected(core::Error::make(
@@ -1595,6 +1922,7 @@ Win32ShimMetrics Win32ShimContext::metrics() const noexcept {
     m.file_rejected_escapes = impl_->file_rejected_escapes.load(std::memory_order_relaxed);
     m.xinput_calls = impl_->xinput_calls.load(std::memory_order_relaxed);
     m.clock_calls = impl_->clock_calls.load(std::memory_order_relaxed);
+    m.d3d12_com_bridge_calls = impl_->d3d12_com_bridge_calls.load(std::memory_order_relaxed);
     return m;
 }
 

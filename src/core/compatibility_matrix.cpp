@@ -7,7 +7,7 @@ namespace pz::core {
 
 namespace {
 
-constexpr std::array<CompatibilityFeatureEntry, 48> kCompatibilityMatrix{{
+constexpr std::array<CompatibilityFeatureEntry, 53> kCompatibilityMatrix{{
     // --- CpuExecutionAndAbi ---
     {
         .id = "exec.win64_native_abi",
@@ -113,11 +113,20 @@ constexpr std::array<CompatibilityFeatureEntry, 48> kCompatibilityMatrix{{
     {
         .id = "pe.win32_ucrt_xinput_shim_abi",
         .domain = CompatibilityDomain::PeModuleLoader,
-        .feature_name = "Budgeted & Sandboxed Win32 / UCRT / XInput Shim ABI",
+        .feature_name = "Budgeted & Sandboxed Win32 / UCRT / XInput / API-Set Shim ABI",
         .support_level = CompatibilitySupportLevel::SupportedWithConstraints,
         .rejection_category = ErrorCategory::PermissionDenied,
-        .notes = "Routes KERNEL32/KERNELBASE/ucrtbase/VCRUNTIME140/XInput1_4 calls to GuestVaManager, KernelRuntime, SandboxedFileSystem (assets/), SaveContainerService (saves/), and InputService (ADR-045).",
+        .notes = "Routes KERNEL32/KERNELBASE/api-ms-win-core-*/ucrtbase/VCRUNTIME140/XInput1_4 calls to GuestVaManager, KernelRuntime, SandboxedFileSystem (assets/), SaveContainerService (saves/), and InputService (ADR-045, ADR-052).",
         .verified_by_test = "pz_m9_tests: M9PeDelayForwardWin32Test.*",
+    },
+    {
+        .id = "pe.windows_d3d12_com_bridge",
+        .domain = CompatibilityDomain::PeModuleLoader,
+        .feature_name = "Opt-In Standard Windows d3d12.dll / dxgi.dll COM Bridge",
+        .support_level = CompatibilitySupportLevel::SupportedWithConstraints,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "When Win32ShimDeps::enable_host_d3d12_com_bridge=true, bridges standard Windows d3d12.dll/dxgi.dll COM factories for unmodified <d3d12.h> binaries; explicitly distinct from Xbox kernelx/d3d12_x ABI (ADR-052).",
+        .verified_by_test = "pz_m10_tests: M10IndependentBinaryAndFlagshipTest.*",
     },
     {
         .id = "pe.relocations_dir64",
@@ -355,29 +364,47 @@ constexpr std::array<CompatibilityFeatureEntry, 48> kCompatibilityMatrix{{
     {
         .id = "gfx.dxr_raytracing",
         .domain = CompatibilityDomain::GraphicsD3d12,
-        .feature_name = "Hardware Raytracing (DXR BLAS/TLAS/DispatchRays)",
-        .support_level = CompatibilitySupportLevel::DeferredToFutureMilestone,
+        .feature_name = "Production Hardware Raytracing (DXR 1.0 DispatchRays & DXR 1.1 Inline RayQuery)",
+        .support_level = CompatibilitySupportLevel::Supported,
         .rejection_category = ErrorCategory::UnsupportedFeature,
-        .notes = "Explicitly deferred to Milestone 10 (ADR-027); enum seams return UnsupportedFeature.",
-        .verified_by_test = "pz_m6_tests: M6PipelineAndCommandStreamTest.RejectsDxrSeamDeterministically",
+        .notes = "RaytracingManager (Lock Level 0.69): 256B-aligned BLAS/TLAS & fence-retired UAV scratch pool, mandatory UAV barriers, two-phase fence-gated BLAS compaction, RTPSO cache, 64B/32B-validated SBT, DispatchRays & inline RayQuery (ADR-049).",
+        .verified_by_test = "pz_m10_tests: M10DxrBlasTlasSbtTest.*",
     },
     {
         .id = "gfx.mesh_amplification_shaders",
         .domain = CompatibilityDomain::GraphicsD3d12,
-        .feature_name = "Mesh & Amplification Shader Pipelines (AS/MS)",
-        .support_level = CompatibilitySupportLevel::DeferredToFutureMilestone,
+        .feature_name = "Mesh & Amplification Shader Pipelines (as_6_5 / ms_6_5 DispatchMesh)",
+        .support_level = CompatibilitySupportLevel::Supported,
         .rejection_category = ErrorCategory::UnsupportedFeature,
-        .notes = "Deferred to Milestone 10; VS/PS/CS + ExecuteIndirect active.",
-        .verified_by_test = "pz_m8_tests: M8ShaderIrAndPipelineTest.*",
+        .notes = "Stream-based ID3D12Device2::CreatePipelineState (AS optional + MS + PS) and validated ID3D12GraphicsCommandList6::DispatchMesh (GuestCommandOpcode 25) (ADR-050).",
+        .verified_by_test = "pz_m10_tests: M10MeshVrsFeedbackBarriersTest.*",
+    },
+    {
+        .id = "gfx.variable_rate_shading",
+        .domain = CompatibilityDomain::GraphicsD3d12,
+        .feature_name = "Variable Rate Shading Tier 1 & Tier 2 (RSSetShadingRate / ShadingRateImage)",
+        .support_level = CompatibilitySupportLevel::Supported,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Capability-gated per-draw VRS rates & combiners (GuestCommandOpcode 26) and Tier-2 R8_UINT screen-space ShadingRateImage via ID3D12GraphicsCommandList5 (ADR-050).",
+        .verified_by_test = "pz_m10_tests: M10MeshVrsFeedbackBarriersTest.*",
+    },
+    {
+        .id = "gfx.sampler_feedback",
+        .domain = CompatibilityDomain::GraphicsD3d12,
+        .feature_name = "Capability-Gated Hardware Sampler Feedback (ID3D12Device8)",
+        .support_level = CompatibilitySupportLevel::SupportedWithConstraints,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Probes D3D12_FEATURE_D3D12_OPTIONS7::SamplerFeedbackTier; executes native SAMPLER_FEEDBACK_MIN_MIP_OPAQUE + ResolveSubresourceRegion when Tier >= 0.9 or deterministically returns UnsupportedFeature + diagnostic when Tier == 0 (ADR-050).",
+        .verified_by_test = "pz_m10_tests: M10MeshVrsFeedbackBarriersTest.*",
     },
     {
         .id = "gfx.enhanced_barriers",
         .domain = CompatibilityDomain::GraphicsD3d12,
-        .feature_name = "D3D12 Enhanced Barriers (ID3D12GraphicsCommandList7)",
-        .support_level = CompatibilitySupportLevel::DeferredToFutureMilestone,
+        .feature_name = "Native D3D12 Enhanced Barriers (ID3D12GraphicsCommandList7::Barrier)",
+        .support_level = CompatibilitySupportLevel::Supported,
         .rejection_category = ErrorCategory::UnsupportedFeature,
-        .notes = "Bounded by Windows SDK 10.0.22621.0 header level; legacy D3D12 barriers are the verified baseline.",
-        .verified_by_test = "pz_m6_tests: M6SubresourceStateTest.*",
+        .notes = "Native Global, Buffer, and Texture enhanced barrier groups validated under D3D12 Debug Layer + GBV with bit-exact parity against legacy barriers (ADR-050).",
+        .verified_by_test = "pz_m10_tests: M10MeshVrsFeedbackBarriersTest.*",
     },
 
     // --- SystemServices ---
@@ -445,12 +472,30 @@ constexpr std::array<CompatibilityFeatureEntry, 48> kCompatibilityMatrix{{
         .verified_by_test = "pz_m8_tests: M8MultiGbMemoryAndAppGateTest.*",
     },
     {
+        .id = "services.independent_binary_audit",
+        .domain = CompatibilityDomain::SystemServices,
+        .feature_name = "Zero-Modification Independent Windows D3D12 Binary Auditor",
+        .support_level = CompatibilitySupportLevel::Supported,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Read-only PE/CFG/import audit of installed host binaries (dxcapsviewer.exe, d3dconfig.exe) with full CompatibilityDiagnostics accounting plus unmodified standalone <d3d12.h> execution parity (ADR-052).",
+        .verified_by_test = "pz_m10_tests: M10IndependentBinaryAndFlagshipTest.*",
+    },
+    {
+        .id = "services.m10_integrated_dxr_flagship",
+        .domain = CompatibilityDomain::SystemServices,
+        .feature_name = "Integrated Multi-Subsystem DXR/Mesh/VRS/Multi-GB Flagship Validation Gate",
+        .support_level = CompatibilitySupportLevel::Supported,
+        .rejection_category = ErrorCategory::InvalidState,
+        .notes = "Simultaneously validates Raster + Bindless + Mesh + ExecuteIndirect + DXR DispatchRays/RayQuery + dynamic TLAS/BLAS compaction + VRS + Enhanced Barriers + Async Compute + >=6 GiB active paging + 5.1 ADPCM audio + XInput + atomic saves (ADR-051).",
+        .verified_by_test = "pz_m10_tests: M10IndependentBinaryAndFlagshipTest.*",
+    },
+    {
         .id = "services.retail_console_containers_and_abi",
         .domain = CompatibilityDomain::SystemServices,
         .feature_name = "Retail Console Packaging (XVC/MSIXVC) & Proprietary Console System DLL ABIs",
         .support_level = CompatibilitySupportLevel::DeferredToFutureMilestone,
         .rejection_category = ErrorCategory::UnsupportedFeature,
-        .notes = "Out of scope for clean-room M8; all remaining blockers explicitly documented in docs/architecture/retail-readiness-blockers.md (ADR-007, ADR-042).",
+        .notes = "Permanently out of scope for encrypted retail packages; GDK/console DLL ABI transition roadmap documented in docs/architecture/post-m10-readiness-and-roadmap.md (ADR-007, ADR-053).",
         .verified_by_test = "pz_m7_tests: M7StaticTlsAndCompatTest.CompatibilityMatrixCoversAllSevenDomainsAndRejections",
     },
 }};

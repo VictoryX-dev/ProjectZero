@@ -659,3 +659,65 @@
   - *Declaring blanket external or retail readiness from synthetic FPS or roadmap completion:* Strictly prohibited.
 - **Invariants:** Zero `pz_*` header inclusions in `external_untailored_app`; `StrictExactOnly` (`0` fallbacks) enforced across Stages `5`–`8`.
 - **Unresolved Questions:** Scope of Milestone 10 Production DXR, Mesh Shaders, and VRS (`ADR-027`).
+
+
+---
+
+## ADR-049: Production Hardware Raytracing (`RaytracingManager`, DXR 1.0 `DispatchRays` & DXR 1.1 Inline `RayQuery`)
+- **Status:** Accepted (Milestone 10 — Closes `ADR-027` & Prevention Matrix #14; specified in [milestone-10-dxr-advanced-gpu-spec.md](milestone-10-dxr-advanced-gpu-spec.md))
+- **Context:** Milestone 6 (`ADR-027`) deferred hardware raytracing until presentation, streaming, residency, shader translation, and SM 6.6 bindless foundations were locked. Production DXR requires strict acceleration-structure alignment, non-overlapping scratch lifetime management, fence-synchronized compaction readbacks, and validated Shader Binding Tables (`SBT`).
+- **Decision:**
+  1. Introduce `RaytracingManager` (`Lock Level 0.69`, never held during `CreateStateObject` or fence waits) probing `D3D12_FEATURE_D3D12_OPTIONS5::RaytracingTier` (`Tier_1_0` / `Tier_1_1`).
+  2. Enforce `256 B` alignment and `D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE` on BLAS/TLAS buffers, allocate `256 B`-aligned non-aliasing UAV scratch slices retired strictly via `RetirementManager` after the build queue fence completes, and emit mandatory `UAV` barriers after every BLAS/TLAS build, `PERFORM_UPDATE` refit, and compaction copy.
+  3. Implement **two-phase fence-gated BLAS compaction** (`EmitRaytracingAccelerationStructurePostbuildInfo` -> verified completed fence epoch -> `COPY_MODE_COMPACT` -> deferred source BLAS retirement) and **validated SBT construction** enforcing `64 B` table base alignment (`D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT`) and `32 B` record stride alignment (`D3D12_RAYTRACING_SHADER_RECORD_BYTE_ALIGNMENT`). Support both DXR 1.0 `DispatchRays` (`lib_6_5`) and DXR 1.1 inline `RayQuery` (`cs_6_5`/`ps_6_5`).
+- **Rejected Alternatives:**
+  - *Reusing scratch buffers across back-to-back AS builds without UAV barriers or fence retirement:* Rejected due to silent BVH corruption and GPU TDRs (`[VERIFIED]` Prevention Matrix #14).
+  - *Reading postbuild compaction size prior to completed GPU fence:* Rejected because CPU reads stale zero/garbage bytes from uncompleted `READBACK` memory.
+- **Invariants:** Zero premature scratch or source-BLAS reclamation; `AlignmentViolation` returned deterministically on misaligned SBT bases/strides; separate telemetry for BLAS/TLAS/scratch/compaction bytes and build/trace latency.
+- **Unresolved Questions:** Opacity Micromaps (`OMM`) and Shader Execution Reordering (`SER`) on future Shader Model 6.8+ SDKs (`[UNKNOWN]`, Post-M10).
+
+---
+
+## ADR-050: Mesh/Amplification Shaders (`DispatchMesh`), Variable Rate Shading, Capability-Gated Sampler Feedback & Native Enhanced Barriers
+- **Status:** Accepted (Milestone 10)
+- **Context:** Completing the original Milestone 10 graphics architecture requires Mesh/Amplification pipelines, Variable Rate Shading (`VRS`), Sampler Feedback, and D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7`, verified present in SDK `10.0.22621.0` and supported on RX 9070 XT).
+- **Decision:**
+  1. Introduce `AdvancedGraphicsManager` supporting stream-based `as_6_5`/`ms_6_5` PSO creation (`ID3D12Device2::CreatePipelineState`), `DispatchMesh`, Tier-1/Tier-2 VRS (`RSSetShadingRate` + `R8_UINT` `RSSetShadingRateImage`), and native `ID3D12GraphicsCommandList7::Barrier` (`Global`, `Texture`, `Buffer` barrier groups).
+  2. Probe `SamplerFeedbackTier` honestly at runtime: execute native `ID3D12Device8::CreateSamplerFeedbackUnorderedAccessView` + `ResolveSubresourceRegion` when `Tier >= 0.9`, and deterministically return `ErrorCategory::UnsupportedFeature` + `CompatibilityDiagnostics` when `Tier == 0` (never silently disguising a software min-mip pass as hardware sampler feedback).
+- **Rejected Alternatives:**
+  - *Silently ignoring VRS/Mesh/SamplerFeedback calls on unsupported tiers:* Prohibited (`ADR-007`).
+- **Invariants:** Capability-checked execution on every advanced command; bit-exact parity between Legacy and Enhanced Barrier transitions.
+- **Unresolved Questions:** Work Graphs (`D3D12_WORK_GRAPHS_TIER`) in future SDKs (`[UNKNOWN]`, Post-M10).
+
+---
+
+## ADR-051: Integrated Multi-Subsystem DXR Flagship Validation & Justified Raytracing Differential Tolerances
+- **Status:** Accepted (Milestone 10)
+- **Context:** Validating advanced GPU features in isolation can miss cross-queue residency, scratch-retirement, or descriptor hazards that emerge only when rasterization, SM 6.6 bindless, `ExecuteIndirect`, Mesh Shaders, dynamic BLAS/TLAS DXR, Async Compute, multi-GB streaming, audio, input, and saves run concurrently.
+- **Decision:** Build `pz_m10_flagship_runner` combining all M1–M10 subsystems simultaneously under multi-gigabyte active memory pressure, paired with `DifferentialRenderValidator::run_m10_dxr_and_advanced_suite` (`StrictExactOnly`, `0` fallbacks) requiring `0` ULP bit-exactness on inline `RayQuery` hard shadows, Mesh Shaders, VRS, and Enhanced Barriers, and documented `<= 1` ULP (`RGBA8_UNORM`) float32 intersection/barycentric tolerance on `DispatchRays` reflections (`0` structural mismatches).
+- **Rejected Alternatives:**
+  - *Allowing loose multi-percent image-average tolerances to mask missing barriers or SBT bugs:* Rejected.
+- **Invariants:** `0` fallback PSOs; `0` unbounded BLAS/TLAS/scratch growth across thousands of dynamic rebuild/compaction cycles.
+- **Unresolved Questions:** Denoiser temporal accumulation validation in future real-world titles (`[INFERRED]`, Post-M10).
+
+---
+
+## ADR-052: Zero-Modification Independent Windows D3D12 Binary Auditing & Execution Boundary
+- **Status:** Accepted (Milestone 10)
+- **Context:** Testing only Project Zero-authored binaries cannot reveal real-world compiler/linker/OS-import patterns emitted by external toolchains.
+- **Decision:** Introduce `IndependentBinaryAuditor` performing: (1) read-only, zero-modification PE/import/LoadConfig/CFG auditing of legally installed Microsoft Windows/SDK binaries (`dxcapsviewer.exe` and `d3dconfig.exe`), recording exact unsupported GUI/COM/CRT imports in `CompatibilityDiagnostics`; and (2) unmodified execution inside `GuestVaManager` of a standalone standard Windows `<d3d12.h>`/`<dxgi1_6.h>` COM binary (`standalone_win32_d3d12_app.exe`, `0` `pz/` headers) via `d3d12.dll`/`dxgi.dll` `Win32ShimContext` bindings, while explicitly distinguishing Windows `d3d12.dll` COM execution from Xbox `kernelx.dll`/`d3d12_x.dll` compatibility.
+- **Rejected Alternatives:**
+  - *Patching external binaries or adding application-specific compatibility hacks:* Strictly prohibited.
+- **Invariants:** Zero bytes modified in audited host binaries; complete structured diagnostic accounting.
+- **Unresolved Questions:** Full `USER32`/`GDI32` desktop windowing shim vs. headless swapchain redirection for desktop D3D12 GUI tools (Post-M10).
+
+---
+
+## ADR-053: Completion of Original 10-Milestone Roadmap, LLVM `clang-tidy` Validation & Post-M10 Phase II Transition
+- **Status:** Accepted (Milestone 10)
+- **Context:** Milestone 10 concludes Project Zero's foundational architectural roadmap (`M1`–`M10`), requiring an honest readiness baseline, secondary LLVM frontend verification (given `clang-tidy.exe` is installed in VS 2022 `VC\Tools\Llvm\x64\bin` while `clang-cl.exe` is absent offline), and a concrete Phase II roadmap.
+- **Decision:** Validate LLVM Clang C++23 AST compatibility via host `clang-tidy.exe` alongside full 4-config MSVC (`Debug`/`Release`/`RelWithDebInfo`/`ASan`) + GBV + Wave 2 multi-GB DXR endurance verification, and publish [post-m10-readiness-and-roadmap.md](post-m10-readiness-and-roadmap.md) defining **Phase II (`Milestones 11–14`)** focused on GDK/console DLL ABI shims, authorized unencrypted application boot bring-up, rendering/detiling accuracy, and multi-vendor hardware diversity.
+- **Rejected Alternatives:**
+  - *Equating M10 roadmap completion with commercial retail Xbox compatibility:* Explicitly prohibited (`ADR-007`).
+- **Invariants:** `ADR-012`/`ADR-024` Class 7 coherency remains deterministically rejected; encrypted `XVC`/`MSIXVC` containers remain out of scope.
+- **Unresolved Questions:** Tracked in Phase II (`Milestones 11–14`) of [post-m10-readiness-and-roadmap.md](post-m10-readiness-and-roadmap.md).

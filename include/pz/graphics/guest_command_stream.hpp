@@ -56,6 +56,9 @@ enum class GuestCommandOpcode : std::uint16_t {
     CopyBufferRegion = 22,
     CopyTextureRegion = 23,
     AliasingBarrier = 24,
+    // Milestone 10 advanced GPU execution opcodes (ADR-050)
+    DispatchMesh = 25,
+    SetShadingRate = 26,
     // Explicitly unsupported in Milestone 6-8 (DXR deferred to Milestone 10, ADR-027).
     DispatchRaysUnsupportedInM6 = 0xFF00u,
 };
@@ -230,6 +233,21 @@ struct GuestCmdAliasingBarrier {
     std::uint64_t after_resource_id{0};
 };
 
+// Milestone 10 packet payloads (ADR-050)
+struct GuestCmdDispatchMesh {
+    std::uint32_t group_x{0};
+    std::uint32_t group_y{0};
+    std::uint32_t group_z{0};
+    std::uint32_t reserved{0};
+};
+
+struct GuestCmdSetShadingRate {
+    std::uint32_t base_rate{0};           // D3D12_SHADING_RATE (0=1x1, 1=1x2, 4=2x1, 5=2x2)
+    std::uint32_t primitive_combiner{0};  // D3D12_SHADING_RATE_COMBINER
+    std::uint32_t image_combiner{0};      // D3D12_SHADING_RATE_COMBINER
+    std::uint32_t has_combiners{0};
+};
+
 // Helper builder for constructing valid synthetic guest command packet byte streams.
 class GuestCommandStreamBuilder {
 public:
@@ -309,6 +327,13 @@ public:
         std::uint64_t num_bytes);
     void append_copy_texture_region(const GuestCmdCopyTextureRegion& cmd);
     void append_aliasing_barrier(GpuResourceId before_id, GpuResourceId after_id);
+    // Milestone 10 builders (ADR-050)
+    void append_dispatch_mesh(std::uint32_t x, std::uint32_t y, std::uint32_t z);
+    void append_set_shading_rate(
+        std::uint32_t base_rate,
+        std::uint32_t primitive_combiner = 0u,
+        std::uint32_t image_combiner = 0u,
+        bool has_combiners = false);
 
 private:
     void append_packet(GuestCommandOpcode op, const void* payload, std::uint32_t payload_bytes);

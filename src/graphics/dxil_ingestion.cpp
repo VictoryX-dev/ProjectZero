@@ -508,6 +508,7 @@ void summarize_ps_outputs(DxilShaderMetadata& meta) noexcept {
 
 struct ExternalDxilIngestor::Impl {
     bool validator_loaded{false};
+    bool allow_m10_raytracing_and_mesh{false};
     std::uint32_t max_device_sm_major{6u};
     std::uint32_t max_device_sm_minor{7u};
 
@@ -539,6 +540,12 @@ ExternalDxilIngestor::~ExternalDxilIngestor() noexcept = default;
 
 core::Result<std::unique_ptr<ExternalDxilIngestor>> ExternalDxilIngestor::create(
     const D3d12DeviceContext* device) noexcept {
+    return create_with_options(device, DxilIngestorOptions{});
+}
+
+core::Result<std::unique_ptr<ExternalDxilIngestor>> ExternalDxilIngestor::create_with_options(
+    const D3d12DeviceContext* device,
+    const DxilIngestorOptions& options) noexcept {
     std::unique_ptr<Impl, ImplDeleter> impl(new (std::nothrow) Impl());
     if (!impl) {
         return std::unexpected(core::Error::make(
@@ -546,6 +553,7 @@ core::Result<std::unique_ptr<ExternalDxilIngestor>> ExternalDxilIngestor::create
             "failed to allocate ExternalDxilIngestor::Impl"));
     }
 
+    impl->allow_m10_raytracing_and_mesh = options.allow_m10_raytracing_and_mesh;
     impl->validator_loaded = DxilSdkRuntime::instance().ensure_loaded();
     if (!impl->validator_loaded) {
         return std::unexpected(core::Error::make(
@@ -659,16 +667,29 @@ core::Result<IngestedDxilArtifact> ExternalDxilIngestor::ingest_dxil_bytes(
         case 3u: return reject_stage("external DXIL Hull shader stage is unsupported in M9 (ADR-043)");
         case 4u: return reject_stage("external DXIL Domain shader stage is unsupported in M9 (ADR-043)");
         case 6u:
+            if (impl_->allow_m10_raytracing_and_mesh) {
+                meta.stage = GuestShaderStage::Raytracing;
+                break;
+            }
+            return reject_stage("external DXIL Raytracing Library/stage is deferred to Milestone 10 (ADR-027/043)");
         case 7u:
         case 8u:
         case 9u:
         case 10u:
         case 11u:
         case 12u:
-            return reject_stage("external DXIL Raytracing Library/stage is deferred to Milestone 10 (ADR-027/043)");
+            return reject_stage("external DXIL Raytracing standalone stage requires lib_6_x container (ADR-049)");
         case 13u:
+            if (impl_->allow_m10_raytracing_and_mesh) {
+                meta.stage = GuestShaderStage::Mesh;
+                break;
+            }
             return reject_stage("external DXIL Mesh shader stage is deferred to Milestone 10 (ADR-027/043)");
         case 14u:
+            if (impl_->allow_m10_raytracing_and_mesh) {
+                meta.stage = GuestShaderStage::Amplification;
+                break;
+            }
             return reject_stage("external DXIL Amplification shader stage is deferred to Milestone 10 (ADR-027/043)");
         default:
             return reject_stage("external DXIL has unknown or unsupported shader stage type (ADR-043)");
@@ -873,8 +894,10 @@ core::Result<IngestedDxilArtifact> ExternalDxilIngestor::ingest_dxil_bytes(
         }
 
         if (!refl_extracted) {
-            meta.reflection_stripped = true;
-            impl_->stripped_reflection_ingested.fetch_add(1, std::memory_order_relaxed);
+            if (!has_stat) {
+                meta.reflection_stripped = true;
+                impl_->stripped_reflection_ingested.fetch_add(1, std::memory_order_relaxed);
+            }
             if (const DxbcPartView* psv0 = container.find_part(make_fourcc('P', 'S', 'V', '0'));
                 psv0 != nullptr) {
                 parse_psv0_chunk(psv0->payload, meta);

@@ -113,6 +113,14 @@ struct FrameTelemetrySample {
     std::uint64_t actual_dxgi_local_usage_bytes{0};
     std::uint64_t actual_dxgi_non_local_usage_bytes{0};
     std::uint64_t driver_and_metadata_overhead_bytes{0};
+
+    // Milestone 10 Production DXR Telemetry (ADR-049)
+    std::uint64_t dxr_blas_bytes{0};
+    std::uint64_t dxr_tlas_bytes{0};
+    std::uint64_t dxr_scratch_bytes{0};
+    std::uint64_t dxr_compaction_saved_bytes{0};
+    std::uint64_t dxr_as_build_ns{0};
+    std::uint64_t dxr_dispatch_rays_ns{0};
 };
 
 // Optional zero-dependency compile-time Tracy C-API hook seam (ADR-031):

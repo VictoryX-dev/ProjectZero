@@ -31,6 +31,9 @@ struct GpuBufferDesc {
     bool allow_uav{false};
     bool use_placed_suballocation{true};
     std::string_view debug_name{};
+    // ADR-049: allocates a 256B-aligned UAV buffer in permanent
+    // D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE (0x400000).
+    bool initial_raytracing_as_state{false};
 };
 
 struct GpuTexture2DDesc {

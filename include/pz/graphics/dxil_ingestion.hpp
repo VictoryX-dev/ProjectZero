@@ -79,16 +79,27 @@ struct ExternalDxilIngestorMetrics {
     memory::LockContentionSnapshot contention{};
 };
 
+struct DxilIngestorOptions {
+    // Default false preserves M9 regression tests expecting Library/Mesh/Amplification rejection.
+    // Set true (M10 ADR-049/050) to ingest DXR lib_6_3..6_6 and Mesh/Amplification ms_6_5+/as_6_5+.
+    bool allow_m10_raytracing_and_mesh{false};
+};
+
 // Lock Level 0.46 cache (never held across IDxcValidator::Validate or reflection).
-// Ingests externally compiled DXBC/DXIL containers (SM 6.0 through SM 6.7, VS/PS/CS),
+// Ingests externally compiled DXBC/DXIL containers (SM 6.0 through SM 6.7, VS/PS/CS,
+// and optionally M10 DXR Library / Mesh / Amplification when opted in via DxilIngestorOptions),
 // validates cryptographically via in-process Windows SDK dxil.dll IDxcValidator, extracts
 // shader metadata via IDxcContainerReflection/ID3D12ShaderReflection + PSV0/ISG1/OSG1
 // chunk fallback (handling -Qstrip_reflect binaries cleanly), and deterministically rejects
-// unsupported stages (GS/HS/DS/DXR Library/Mesh/Amplification) with CompatibilityDiagnostics.
+// unsupported stages with CompatibilityDiagnostics.
 class ExternalDxilIngestor {
 public:
     [[nodiscard]] static core::Result<std::unique_ptr<ExternalDxilIngestor>> create(
         const D3d12DeviceContext* device = nullptr) noexcept;
+
+    [[nodiscard]] static core::Result<std::unique_ptr<ExternalDxilIngestor>> create_with_options(
+        const D3d12DeviceContext* device,
+        const DxilIngestorOptions& options) noexcept;
 
     ~ExternalDxilIngestor() noexcept;
 

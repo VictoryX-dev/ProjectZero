@@ -263,6 +263,24 @@ void GuestCommandStreamBuilder::append_aliasing_barrier(
     append_packet(GuestCommandOpcode::AliasingBarrier, &p, sizeof(p));
 }
 
+void GuestCommandStreamBuilder::append_dispatch_mesh(
+    std::uint32_t x,
+    std::uint32_t y,
+    std::uint32_t z) {
+    const GuestCmdDispatchMesh p{x, y, z, 0u};
+    append_packet(GuestCommandOpcode::DispatchMesh, &p, sizeof(p));
+}
+
+void GuestCommandStreamBuilder::append_set_shading_rate(
+    std::uint32_t base_rate,
+    std::uint32_t primitive_combiner,
+    std::uint32_t image_combiner,
+    bool has_combiners) {
+    const GuestCmdSetShadingRate p{
+        base_rate, primitive_combiner, image_combiner, has_combiners ? 1u : 0u};
+    append_packet(GuestCommandOpcode::SetShadingRate, &p, sizeof(p));
+}
+
 // ---------------------------------------------------------------------------
 // Layer 2 & 3: GuestCommandValidator
 // ---------------------------------------------------------------------------
@@ -1146,6 +1164,59 @@ core::Result<ValidatedCommandStream> GuestCommandValidator::validate_stream(
                     break;
                 }
 
+                case GuestCommandOpcode::DispatchMesh: {
+                    if (target_queue != GpuQueueType::Direct ||
+                        hdr.payload_bytes < sizeof(GuestCmdDispatchMesh)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "DispatchMesh requires Direct queue and valid payload"));
+                    }
+                    GuestCmdDispatchMesh p{};
+                    std::memcpy(&p, payload, sizeof(p));
+                    if (p.group_x == 0u || p.group_y == 0u || p.group_z == 0u ||
+                        p.group_x > 65535u || p.group_y > 65535u || p.group_z > 65535u ||
+                        (static_cast<std::uint64_t>(p.group_x) * p.group_y * p.group_z) > 4'194'304ULL) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::OutOfBounds,
+                            "DispatchMesh group dimensions exceed D3D12 bounds"));
+                    }
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.u32_a = p.group_x;
+                    vc.u32_b = p.group_y;
+                    vc.u32_c = p.group_z;
+                    out.commands.push_back(std::move(vc));
+                    break;
+                }
+
+                case GuestCommandOpcode::SetShadingRate: {
+                    if (target_queue != GpuQueueType::Direct ||
+                        hdr.payload_bytes < sizeof(GuestCmdSetShadingRate)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetShadingRate requires Direct queue and valid payload"));
+                    }
+                    GuestCmdSetShadingRate p{};
+                    std::memcpy(&p, payload, sizeof(p));
+                    const bool valid_rate =
+                        p.base_rate == 0x0u || p.base_rate == 0x1u || p.base_rate == 0x4u ||
+                        p.base_rate == 0x5u || p.base_rate == 0x6u || p.base_rate == 0x9u ||
+                        p.base_rate == 0xAu;
+                    if (!valid_rate || p.primitive_combiner > 4u || p.image_combiner > 4u) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetShadingRate invalid shading rate or combiner enum"));
+                    }
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.u32_a = p.base_rate;
+                    vc.u32_b = p.primitive_combiner;
+                    vc.u32_c = p.image_combiner;
+                    vc.u32_d = p.has_combiners;
+                    out.commands.push_back(std::move(vc));
+                    break;
+                }
+
                 default:
                     core::CompatibilityDiagnostics::instance().record(
                         core::DiagnosticCategory::UnsupportedGraphicsCommandOrState,
@@ -1418,6 +1489,21 @@ core::Status GuestCommandValidator::lower_validated_stream_slice(
                 recorder.aliasing_barrier(cmd.resource, cmd.resource_b);
                 recorder.flush_barriers();
                 break;
+
+            case GuestCommandOpcode::DispatchMesh:
+                recorder.dispatch_mesh(cmd.u32_a, cmd.u32_b, cmd.u32_c);
+                break;
+
+            case GuestCommandOpcode::SetShadingRate: {
+                const D3D12_SHADING_RATE_COMBINER combs[2] = {
+                    static_cast<D3D12_SHADING_RATE_COMBINER>(cmd.u32_b),
+                    static_cast<D3D12_SHADING_RATE_COMBINER>(cmd.u32_c),
+                };
+                recorder.set_shading_rate(
+                    static_cast<D3D12_SHADING_RATE>(cmd.u32_a),
+                    cmd.u32_d != 0u ? combs : nullptr);
+                break;
+            }
 
             case GuestCommandOpcode::DispatchRaysUnsupportedInM6:
                 return std::unexpected(core::Error::make(

@@ -35,6 +35,9 @@ struct Win32ShimDeps {
     services::SaveContainerService* save_service{nullptr};
     services::SystemInfoService* system_info{nullptr};
     services::InputService* input_service{nullptr};
+    // ADR-052: opt-in documented Windows d3d12.dll / dxgi.dll COM bridge for unmodified
+    // standard Windows <d3d12.h> executables (distinct from Xbox console kernelx/d3d12_x).
+    bool enable_host_d3d12_com_bridge{false};
 };
 
 struct Win32ShimMetrics {
@@ -53,6 +56,7 @@ struct Win32ShimMetrics {
     std::uint64_t file_rejected_escapes{0};
     std::uint64_t xinput_calls{0};
     std::uint64_t clock_calls{0};
+    std::uint64_t d3d12_com_bridge_calls{0};
 };
 
 // Budgeted, sandboxed Win32 / UCRT / XInput host shim bridge (ADR-045, Lock Level 1.80).

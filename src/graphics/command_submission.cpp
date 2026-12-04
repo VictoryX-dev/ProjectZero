@@ -61,6 +61,14 @@ class DirectD3d12CommandRecorder final : public ICommandRecorder {
 public:
     void reset_for_list(ID3D12GraphicsCommandList* cmd, GpuQueueType qtype) noexcept {
         cmd_ = cmd;
+        cmd5_.Reset();
+        cmd6_.Reset();
+        cmd7_.Reset();
+        if (cmd != nullptr) {
+            (void)cmd->QueryInterface(IID_PPV_ARGS(&cmd5_));
+            (void)cmd->QueryInterface(IID_PPV_ARGS(&cmd6_));
+            (void)cmd->QueryInterface(IID_PPV_ARGS(&cmd7_));
+        }
         queue_type_ = qtype;
         pending_barriers_.clear();
         command_count_ = 0;
@@ -259,6 +267,83 @@ public:
         ++command_count_;
     }
 
+    void set_compute_root_srv(
+        std::uint32_t root_index,
+        D3D12_GPU_VIRTUAL_ADDRESS gpu_va) noexcept override {
+        cmd_->SetComputeRootShaderResourceView(root_index, gpu_va);
+        ++command_count_;
+    }
+
+    void set_graphics_root_srv(
+        std::uint32_t root_index,
+        D3D12_GPU_VIRTUAL_ADDRESS gpu_va) noexcept override {
+        cmd_->SetGraphicsRootShaderResourceView(root_index, gpu_va);
+        ++command_count_;
+    }
+
+    void dispatch_mesh(
+        std::uint32_t group_count_x,
+        std::uint32_t group_count_y,
+        std::uint32_t group_count_z) noexcept override {
+        flush_barriers();
+        if (cmd6_) {
+            cmd6_->DispatchMesh(group_count_x, group_count_y, group_count_z);
+            ++command_count_;
+        }
+    }
+
+    void set_shading_rate(
+        D3D12_SHADING_RATE base_rate,
+        const D3D12_SHADING_RATE_COMBINER* combiners) noexcept override {
+        if (cmd5_) {
+            cmd5_->RSSetShadingRate(base_rate, combiners);
+            ++command_count_;
+        }
+    }
+
+    void set_shading_rate_image(ID3D12Resource* vrs_image) noexcept override {
+        if (cmd5_) {
+            cmd5_->RSSetShadingRateImage(vrs_image);
+            ++command_count_;
+        }
+    }
+
+    void enhanced_global_barrier(const D3D12_GLOBAL_BARRIER& barrier) noexcept override {
+        flush_barriers();
+        if (cmd7_) {
+            D3D12_BARRIER_GROUP grp{};
+            grp.Type = D3D12_BARRIER_TYPE_GLOBAL;
+            grp.NumBarriers = 1;
+            grp.pGlobalBarriers = &barrier;
+            cmd7_->Barrier(1, &grp);
+            ++barrier_count_;
+        }
+    }
+
+    void enhanced_buffer_barrier(const D3D12_BUFFER_BARRIER& barrier) noexcept override {
+        flush_barriers();
+        if (cmd7_) {
+            D3D12_BARRIER_GROUP grp{};
+            grp.Type = D3D12_BARRIER_TYPE_BUFFER;
+            grp.NumBarriers = 1;
+            grp.pBufferBarriers = &barrier;
+            cmd7_->Barrier(1, &grp);
+            ++barrier_count_;
+        }
+    }
+
+    void enhanced_texture_barrier(const D3D12_TEXTURE_BARRIER& barrier) noexcept override {
+        flush_barriers();
+        if (cmd7_) {
+            D3D12_BARRIER_GROUP grp{};
+            grp.Type = D3D12_BARRIER_TYPE_TEXTURE;
+            grp.NumBarriers = 1;
+            grp.pTextureBarriers = &barrier;
+            cmd7_->Barrier(1, &grp);
+            ++barrier_count_;
+        }
+    }
+
     void set_render_targets(
         std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> rtvs,
         const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) noexcept override {
@@ -375,6 +460,9 @@ public:
         }
         flush_barriers();
         const HRESULT hr = cmd_->Close();
+        cmd5_.Reset();
+        cmd6_.Reset();
+        cmd7_.Reset();
         closed_ = true;
         if (FAILED(hr)) {
             return std::unexpected(core::Error::make(
@@ -387,6 +475,9 @@ public:
 
 private:
     ID3D12GraphicsCommandList* cmd_{nullptr};
+    ComPtr<ID3D12GraphicsCommandList5> cmd5_{};
+    ComPtr<ID3D12GraphicsCommandList6> cmd6_{};
+    ComPtr<ID3D12GraphicsCommandList7> cmd7_{};
     GpuQueueType queue_type_{GpuQueueType::Direct};
     std::vector<D3D12_RESOURCE_BARRIER> pending_barriers_{};
     std::uint64_t command_count_{0};
@@ -429,6 +520,14 @@ public:
         ExecuteIndirect,
         BeginMarker,
         EndMarker,
+        SetComputeSrv,
+        SetGraphicsSrv,
+        DispatchMesh,
+        SetShadingRate,
+        SetShadingRateImage,
+        EnhancedGlobalBarrier,
+        EnhancedBufferBarrier,
+        EnhancedTextureBarrier,
     };
 
     struct PacketHeader {
@@ -812,6 +911,68 @@ public:
 
     void end_event_marker() noexcept override {
         append_header_only(Op::EndMarker);
+    }
+
+    void set_compute_root_srv(
+        std::uint32_t root_index,
+        D3D12_GPU_VIRTUAL_ADDRESS gpu_va) noexcept override {
+        struct Payload { std::uint32_t idx; D3D12_GPU_VIRTUAL_ADDRESS va; };
+        append_pod(Op::SetComputeSrv, Payload{root_index, gpu_va});
+        ++command_count_;
+    }
+
+    void set_graphics_root_srv(
+        std::uint32_t root_index,
+        D3D12_GPU_VIRTUAL_ADDRESS gpu_va) noexcept override {
+        struct Payload { std::uint32_t idx; D3D12_GPU_VIRTUAL_ADDRESS va; };
+        append_pod(Op::SetGraphicsSrv, Payload{root_index, gpu_va});
+        ++command_count_;
+    }
+
+    void dispatch_mesh(
+        std::uint32_t group_count_x,
+        std::uint32_t group_count_y,
+        std::uint32_t group_count_z) noexcept override {
+        struct Payload { std::uint32_t x, y, z; };
+        append_pod(Op::DispatchMesh, Payload{group_count_x, group_count_y, group_count_z});
+        ++command_count_;
+    }
+
+    void set_shading_rate(
+        D3D12_SHADING_RATE base_rate,
+        const D3D12_SHADING_RATE_COMBINER* combiners) noexcept override {
+        struct Payload {
+            D3D12_SHADING_RATE base;
+            bool has_comb;
+            D3D12_SHADING_RATE_COMBINER comb[2];
+        };
+        Payload p{base_rate, combiners != nullptr, {D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, D3D12_SHADING_RATE_COMBINER_PASSTHROUGH}};
+        if (combiners != nullptr) {
+            p.comb[0] = combiners[0];
+            p.comb[1] = combiners[1];
+        }
+        append_pod(Op::SetShadingRate, p);
+        ++command_count_;
+    }
+
+    void set_shading_rate_image(ID3D12Resource* vrs_image) noexcept override {
+        append_pod(Op::SetShadingRateImage, vrs_image);
+        ++command_count_;
+    }
+
+    void enhanced_global_barrier(const D3D12_GLOBAL_BARRIER& barrier) noexcept override {
+        append_pod(Op::EnhancedGlobalBarrier, barrier);
+        ++barrier_count_;
+    }
+
+    void enhanced_buffer_barrier(const D3D12_BUFFER_BARRIER& barrier) noexcept override {
+        append_pod(Op::EnhancedBufferBarrier, barrier);
+        ++barrier_count_;
+    }
+
+    void enhanced_texture_barrier(const D3D12_TEXTURE_BARRIER& barrier) noexcept override {
+        append_pod(Op::EnhancedTextureBarrier, barrier);
+        ++barrier_count_;
     }
 
     [[nodiscard]] std::uint64_t recorded_command_count() const noexcept override { return command_count_; }
@@ -1220,6 +1381,62 @@ private:
             case Op::EndMarker:
                 sink_.end_event_marker();
                 break;
+            case Op::SetComputeSrv: {
+                struct Payload { std::uint32_t idx; D3D12_GPU_VIRTUAL_ADDRESS va; };
+                Payload p{};
+                std::memcpy(&p, data, sizeof(p));
+                sink_.set_compute_root_srv(p.idx, p.va);
+                break;
+            }
+            case Op::SetGraphicsSrv: {
+                struct Payload { std::uint32_t idx; D3D12_GPU_VIRTUAL_ADDRESS va; };
+                Payload p{};
+                std::memcpy(&p, data, sizeof(p));
+                sink_.set_graphics_root_srv(p.idx, p.va);
+                break;
+            }
+            case Op::DispatchMesh: {
+                struct Payload { std::uint32_t x, y, z; };
+                Payload p{};
+                std::memcpy(&p, data, sizeof(p));
+                sink_.dispatch_mesh(p.x, p.y, p.z);
+                break;
+            }
+            case Op::SetShadingRate: {
+                struct Payload {
+                    D3D12_SHADING_RATE base;
+                    bool has_comb;
+                    D3D12_SHADING_RATE_COMBINER comb[2];
+                };
+                Payload p{};
+                std::memcpy(&p, data, sizeof(p));
+                sink_.set_shading_rate(p.base, p.has_comb ? p.comb : nullptr);
+                break;
+            }
+            case Op::SetShadingRateImage: {
+                ID3D12Resource* img = nullptr;
+                std::memcpy(&img, data, sizeof(img));
+                sink_.set_shading_rate_image(img);
+                break;
+            }
+            case Op::EnhancedGlobalBarrier: {
+                D3D12_GLOBAL_BARRIER b{};
+                std::memcpy(&b, data, sizeof(b));
+                sink_.enhanced_global_barrier(b);
+                break;
+            }
+            case Op::EnhancedBufferBarrier: {
+                D3D12_BUFFER_BARRIER b{};
+                std::memcpy(&b, data, sizeof(b));
+                sink_.enhanced_buffer_barrier(b);
+                break;
+            }
+            case Op::EnhancedTextureBarrier: {
+                D3D12_TEXTURE_BARRIER b{};
+                std::memcpy(&b, data, sizeof(b));
+                sink_.enhanced_texture_barrier(b);
+                break;
+            }
         }
     }
 
