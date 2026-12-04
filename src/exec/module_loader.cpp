@@ -361,9 +361,13 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
         }
         const ParsedPeImage& parsed = parsed_res.value();
 
+        const bool opt_in_features_permitted =
+            (!parsed.features.has_ordinal_imports || options.allow_ordinal_imports) &&
+            (!parsed.features.has_delay_imports || options.allow_delay_imports) &&
+            (!parsed.features.has_forwarded_exports || options.allow_forwarded_exports);
         const bool supported_by_loader =
             parsed.features.supported_for_execution ||
-            (options.allow_ordinal_imports && parsed.features.supported_with_extended_loader);
+            (parsed.features.supported_with_extended_loader && opt_in_features_permitted);
         if (!supported_by_loader) {
             core::CompatibilityDiagnostics::instance().record(
                 core::DiagnosticCategory::UnsupportedPeFeature,
@@ -399,34 +403,40 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
                 core::ErrorCategory::UnsupportedFeature, reason));
         }
 
-        // Pre-validate and resolve every PE import strictly against deny-by-default HostImportRegistry.
+        // Pre-validate and resolve every PE import (eager + delay-load) against HostImportRegistry.
         struct ResolvedImport {
             std::uint32_t iat_rva{0};
             core::HostVirtAddr target{0};
         };
         std::vector<ResolvedImport> resolved_imports;
-        for (const auto& mod : parsed.imports) {
-            for (const auto& sym : mod.symbols) {
+        auto resolve_import_list = [&](std::string_view mod_name,
+                                       const std::vector<PeImportSymbol>& syms,
+                                       bool is_delay) -> core::Status {
+            for (const auto& sym : syms) {
                 if (sym.by_ordinal) {
                     if (!options.allow_ordinal_imports) {
                         core::CompatibilityDiagnostics::instance().record(
                             core::DiagnosticCategory::UnresolvedImportSymbol,
                             core::ErrorCategory::UnsupportedFeature,
                             "pz_exec::ModuleLoader",
-                            mod.module_name + ":#" + std::to_string(sym.ordinal),
+                            std::string{mod_name} + ":#" + std::to_string(sym.ordinal),
                             sym.ordinal);
                         return std::unexpected(core::Error::make(
                             core::ErrorCategory::UnsupportedFeature,
                             "PE ordinal imports are unsupported"));
                     }
-                    const auto resolved = imports.resolve_ordinal(mod.module_name, sym.ordinal);
+                    const auto resolved = imports.resolve_ordinal(mod_name, sym.ordinal);
                     if (!resolved.has_value()) {
                         core::CompatibilityDiagnostics::instance().record(
                             core::DiagnosticCategory::UnresolvedImportSymbol,
-                            resolved.error().category,
+                            is_delay ? core::ErrorCategory::UnsupportedFeature : resolved.error().category,
                             "pz_exec::ModuleLoader",
-                            mod.module_name + ":#" + std::to_string(sym.ordinal),
+                            std::string{mod_name} + ":#" + std::to_string(sym.ordinal),
                             sym.ordinal);
+                        if (is_delay && resolved.error().category == core::ErrorCategory::PermissionDenied) {
+                            return std::unexpected(core::Error::make(
+                                core::ErrorCategory::UnsupportedFeature, resolved.error().message));
+                        }
                         return std::unexpected(resolved.error());
                     }
                     resolved_imports.push_back(ResolvedImport{
@@ -435,19 +445,41 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
                     });
                     continue;
                 }
-                const auto resolved = imports.resolve(mod.module_name, sym.name);
+                const auto resolved = imports.resolve(mod_name, sym.name);
                 if (!resolved.has_value()) {
                     core::CompatibilityDiagnostics::instance().record(
                         core::DiagnosticCategory::UnresolvedImportSymbol,
-                        resolved.error().category,
+                        is_delay ? core::ErrorCategory::UnsupportedFeature : resolved.error().category,
                         "pz_exec::ModuleLoader",
-                        mod.module_name + "!" + sym.name);
+                        std::string{mod_name} + "!" + sym.name);
+                    if (is_delay && resolved.error().category == core::ErrorCategory::PermissionDenied) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::UnsupportedFeature, resolved.error().message));
+                    }
                     return std::unexpected(resolved.error());
                 }
                 resolved_imports.push_back(ResolvedImport{
                     .iat_rva = sym.iat_rva.value,
                     .target = resolved.value(),
                 });
+            }
+            return core::Status{};
+        };
+
+        for (const auto& mod : parsed.imports) {
+            if (const auto st = resolve_import_list(mod.module_name, mod.symbols, false);
+                !st.has_value()) {
+                return std::unexpected(st.error());
+            }
+        }
+        std::size_t delay_import_count = 0;
+        if (options.allow_delay_imports && !parsed.delay_imports.empty()) {
+            for (const auto& dmod : parsed.delay_imports) {
+                delay_import_count += dmod.symbols.size();
+                if (const auto st = resolve_import_list(dmod.module_name, dmod.symbols, true);
+                    !st.has_value()) {
+                    return std::unexpected(st.error());
+                }
             }
         }
 
@@ -979,8 +1011,30 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
             }
         }
 
+        rec.delay_import_count = delay_import_count;
         for (const auto& exp : parsed.exports) {
             if (exp.is_forwarded) {
+                if (!options.allow_forwarded_exports) {
+                    continue;
+                }
+                const std::size_t dot = exp.forwarder_target.rfind('.');
+                if (dot == std::string::npos || dot == 0u ||
+                    dot + 1u >= exp.forwarder_target.size()) {
+                    core::CompatibilityDiagnostics::instance().record(
+                        core::DiagnosticCategory::UnsupportedPeFeature,
+                        core::ErrorCategory::InvalidArgument,
+                        "pz_exec::ModuleLoader",
+                        "malformed PE forwarded export target: " + exp.forwarder_target);
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::InvalidArgument,
+                        "malformed PE forwarded export target syntax"));
+                }
+                rec.forwarded_exports.push_back(LoadedModuleRecord::ForwardedExportRecord{
+                    .name = exp.name,
+                    .ordinal = exp.ordinal,
+                    .target_module = exp.forwarder_target.substr(0u, dot),
+                    .target_symbol_or_ordinal = exp.forwarder_target.substr(dot + 1u),
+                });
                 continue;
             }
             const core::GuestVirtAddr target_va{actual_guest_base.value() + exp.target_rva.value};
@@ -1209,6 +1263,7 @@ core::Result<std::size_t> ModuleLoader::export_module_symbols_to_registry(
 
     std::vector<std::pair<std::string, core::HostVirtAddr>> named_copy{};
     std::vector<std::pair<std::uint16_t, core::HostVirtAddr>> ordinal_copy{};
+    std::vector<LoadedModuleRecord::ForwardedExportRecord> forwarded_copy{};
     try {
         std::scoped_lock lock(mutex_);
         const auto it = modules_.find(provider.value());
@@ -1224,6 +1279,7 @@ core::Result<std::size_t> ModuleLoader::export_module_symbols_to_registry(
         for (const auto& [ord, gva] : it->second.ordinal_exports) {
             ordinal_copy.emplace_back(ord, core::HostVirtAddr{gva.value()});
         }
+        forwarded_copy = it->second.forwarded_exports;
     } catch (const std::bad_alloc&) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::OutOfMemory, "OOM copying provider module export tables"));
@@ -1246,11 +1302,96 @@ core::Result<std::size_t> ModuleLoader::export_module_symbols_to_registry(
             }
             ++registered;
         }
+        for (const auto& fwd : forwarded_copy) {
+            if (const auto st = registry.register_forwarder(
+                    import_dll_name,
+                    fwd.name,
+                    fwd.target_module,
+                    fwd.target_symbol_or_ordinal,
+                    fwd.ordinal);
+                !st.has_value()) {
+                return std::unexpected(st.error());
+            }
+            ++registered;
+        }
     } catch (const std::bad_alloc&) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::OutOfMemory, "OOM registering guest module symbols"));
     }
     return registered;
+}
+
+core::Result<core::GuestVirtAddr> ModuleLoader::resolve_export_with_forwarding(
+    ModuleHandle handle,
+    std::string_view export_name,
+    const HostImportRegistry& registry,
+    std::uint32_t max_depth) const noexcept {
+    if (!handle.is_valid() || export_name.empty()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "invalid ModuleHandle or empty export_name"));
+    }
+    if (max_depth == 0u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "max_depth must be >= 1"));
+    }
+
+    std::string target_mod{};
+    std::string target_sym{};
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = modules_.find(handle.value());
+        if (it == modules_.end()) {
+            return std::unexpected(
+                core::Error::make(core::ErrorCategory::InvalidArgument, "unknown ModuleHandle"));
+        }
+        if (const auto exp_it = it->second.exports.find(export_name);
+            exp_it != it->second.exports.end()) {
+            return exp_it->second;
+        }
+        bool found_fwd = false;
+        for (const auto& fwd : it->second.forwarded_exports) {
+            if (fwd.name == export_name) {
+                try {
+                    target_mod = fwd.target_module;
+                    target_sym = fwd.target_symbol_or_ordinal;
+                } catch (...) {
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::OutOfMemory, "OOM copying forwarder target"));
+                }
+                found_fwd = true;
+                break;
+            }
+        }
+        if (!found_fwd) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument, "export symbol not found in module"));
+        }
+    }
+
+    if (!target_sym.empty() && target_sym.front() == '#') {
+        unsigned long parsed = 0;
+        try {
+            parsed = std::stoul(target_sym.substr(1u));
+        } catch (...) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument, "invalid forwarded ordinal syntax"));
+        }
+        if (parsed == 0 || parsed > 65535) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument, "forwarded ordinal out of 16-bit range"));
+        }
+        const auto resolved = registry.resolve_ordinal(target_mod, static_cast<std::uint16_t>(parsed));
+        if (!resolved.has_value()) {
+            return std::unexpected(resolved.error());
+        }
+        return core::GuestVirtAddr{resolved->value()};
+    }
+
+    const auto resolved = registry.resolve(target_mod, target_sym);
+    if (!resolved.has_value()) {
+        return std::unexpected(resolved.error());
+    }
+    return core::GuestVirtAddr{resolved->value()};
 }
 
 core::Result<LoadedModuleInfo> ModuleLoader::query_module(ModuleHandle handle) const {
@@ -1282,6 +1423,8 @@ core::Result<LoadedModuleInfo> ModuleLoader::query_module(ModuleHandle handle) c
         .has_static_tls = r.has_static_tls,
         .assigned_tls_index = r.has_static_tls ? r.tls_slot.os_tls_index : 0u,
         .total_tls_bytes = r.tls_total_bytes,
+        .delay_import_count = r.delay_import_count,
+        .forwarded_export_count = r.forwarded_exports.size(),
         .sections = r.sections,
     };
 }

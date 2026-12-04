@@ -119,6 +119,7 @@ public:
 
     [[nodiscard]] GpuResidencyMetrics metrics() const noexcept;
     [[nodiscard]] ResidencyFrameDeltas consume_frame_deltas() noexcept;
+    [[nodiscard]] ResidencyOverheadBreakdown residency_overhead_breakdown() const noexcept;
 
 private:
     struct Impl;

@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -1293,6 +1294,1046 @@ core::Result<DifferentialSuiteReport> DifferentialRenderValidator::run_full_suit
     } catch (...) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::OutOfMemory, "exception in DifferentialRenderValidator::run_full_suite"));
+    }
+}
+
+namespace {
+
+// Embedded mirror of shaders/m9_external_bindless_sm66.hlsl (fallback if external_shader_dir is empty)
+constexpr std::string_view kM9ExternalBindlessSm66Hlsl = R"(
+cbuffer BindlessParams : register(b0) {
+    uint g_tex_base_index;
+    uint g_sampler_index;
+    uint g_uav_index;
+    uint g_mode;
+    uint g_width;
+    uint g_height;
+    uint g_extra_srv_index;
+    uint g_flags;
+};
+struct VsOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+VsOut vs_main(uint vid : SV_VertexID) {
+    VsOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.5f, 1.0f);
+    o.uv = uv;
+    return o;
+}
+float4 ps_main(VsOut i) : SV_Target0 {
+    float2 uv = saturate(i.uv);
+    if (g_mode == 0u) {
+        Texture2D<float4> tex = ResourceDescriptorHeap[g_tex_base_index];
+        SamplerState smp = SamplerDescriptorHeap[g_sampler_index];
+        float4 sampled = tex.SampleLevel(smp, uv, 0.0f);
+        float3 tinted = saturate(sampled.rgb * float3(0.95f, 0.98f, 1.00f) + float3(0.02f, 0.01f, 0.03f));
+        return float4(tinted, 1.0f);
+    }
+    if (g_mode == 1u) {
+        uint qx = (uv.x >= 0.5f) ? 1u : 0u;
+        uint qy = (uv.y >= 0.5f) ? 1u : 0u;
+        uint quadrant = qx + (qy * 2u);
+        uint tex_idx = g_tex_base_index + quadrant;
+        uint smp_idx = g_sampler_index + (quadrant & 1u);
+        Texture2D<float4> mat_tex = ResourceDescriptorHeap[NonUniformResourceIndex(tex_idx)];
+        SamplerState mat_smp = SamplerDescriptorHeap[NonUniformResourceIndex(smp_idx)];
+        float2 local_uv = frac(uv * 2.0f);
+        float4 col = mat_tex.SampleLevel(mat_smp, local_uv, 0.0f);
+        float edge_x = abs(uv.x - 0.5f);
+        float edge_y = abs(uv.y - 0.5f);
+        if (edge_x < 0.006f || edge_y < 0.006f) {
+            return float4(0.92f, 0.94f, 0.96f, 1.0f);
+        }
+        return float4(saturate(col.rgb), 1.0f);
+    }
+    uint side = (uv.x >= 0.5f) ? 1u : 0u;
+    Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(g_tex_base_index + side)];
+    SamplerState smp = SamplerDescriptorHeap[g_sampler_index];
+    float2 local_uv = float2(frac(uv.x * 2.0f), uv.y);
+    float4 sampled = tex.SampleLevel(smp, local_uv, 0.0f);
+    if (abs(uv.x - 0.5f) < 0.006f) {
+        return float4(1.0f, 0.85f, 0.25f, 1.0f);
+    }
+    return float4(saturate(sampled.rgb), 1.0f);
+}
+[numthreads(8, 8, 1)]
+void cs_main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_width || tid.y >= g_height) {
+        return;
+    }
+    Texture2D<float4> src_tex = ResourceDescriptorHeap[g_extra_srv_index];
+    ByteAddressBuffer aliased_buf = ResourceDescriptorHeap[g_tex_base_index];
+    RWTexture2D<float4> dst_tex = ResourceDescriptorHeap[g_uav_index];
+    float4 src = src_tex.Load(int3(tid.xy, 0));
+    uint word_idx = ((tid.y * g_width + tid.x) & 255u) * 4u;
+    uint packed = aliased_buf.Load(word_idx);
+    float r_mod = float(packed & 0xFFu) / 255.0f;
+    float g_mod = float((packed >> 8u) & 0xFFu) / 255.0f;
+    float b_mod = float((packed >> 16u) & 0xFFu) / 255.0f;
+    float3 out_rgb = saturate(src.rgb * 0.75f + float3(r_mod, g_mod, b_mod) * 0.25f);
+    dst_tex[tid.xy] = float4(out_rgb, 1.0f);
+}
+)";
+
+// Independent Native SM 6.0 reference shader (mirror of shaders/m9_native_ref_bindless_tiled.hlsl)
+constexpr std::string_view kM9NativeRefBindlessTiledHlsl = R"(
+cbuffer RefParams : register(b0) {
+    uint g_tex_base_index;
+    uint g_sampler_index;
+    uint g_uav_index;
+    uint g_mode;
+    uint g_width;
+    uint g_height;
+    uint g_extra_srv_index;
+    uint g_flags;
+};
+Texture2D<float4> g_tex0 : register(t0);
+Texture2D<float4> g_tex1 : register(t1);
+Texture2D<float4> g_tex2 : register(t2);
+Texture2D<float4> g_tex3 : register(t3);
+ByteAddressBuffer g_aliased_buf : register(t4);
+SamplerState g_smp0 : register(s0);
+SamplerState g_smp1 : register(s1);
+RWTexture2D<float4> g_dst_tex : register(u0);
+struct VsOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+VsOut vs_main(uint vid : SV_VertexID) {
+    VsOut o;
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.5f, 1.0f);
+    o.uv = uv;
+    return o;
+}
+float4 sample_explicit_tex(uint idx, uint smp_sel, float2 uv) {
+    if (idx == 0u) return (smp_sel == 0u) ? g_tex0.SampleLevel(g_smp0, uv, 0.0f) : g_tex0.SampleLevel(g_smp1, uv, 0.0f);
+    if (idx == 1u) return (smp_sel == 0u) ? g_tex1.SampleLevel(g_smp0, uv, 0.0f) : g_tex1.SampleLevel(g_smp1, uv, 0.0f);
+    if (idx == 2u) return (smp_sel == 0u) ? g_tex2.SampleLevel(g_smp0, uv, 0.0f) : g_tex2.SampleLevel(g_smp1, uv, 0.0f);
+    return (smp_sel == 0u) ? g_tex3.SampleLevel(g_smp0, uv, 0.0f) : g_tex3.SampleLevel(g_smp1, uv, 0.0f);
+}
+float4 ps_main(VsOut i) : SV_Target0 {
+    float2 uv = saturate(i.uv);
+    if (g_mode == 0u) {
+        float4 sampled = g_tex0.SampleLevel(g_smp0, uv, 0.0f);
+        float3 tinted = saturate(sampled.rgb * float3(0.95f, 0.98f, 1.00f) + float3(0.02f, 0.01f, 0.03f));
+        return float4(tinted, 1.0f);
+    }
+    if (g_mode == 1u) {
+        uint qx = (uv.x >= 0.5f) ? 1u : 0u;
+        uint qy = (uv.y >= 0.5f) ? 1u : 0u;
+        uint quadrant = qx + (qy * 2u);
+        float2 local_uv = frac(uv * 2.0f);
+        float4 col = sample_explicit_tex(quadrant, quadrant & 1u, local_uv);
+        float edge_x = abs(uv.x - 0.5f);
+        float edge_y = abs(uv.y - 0.5f);
+        if (edge_x < 0.006f || edge_y < 0.006f) {
+            return float4(0.92f, 0.94f, 0.96f, 1.0f);
+        }
+        return float4(saturate(col.rgb), 1.0f);
+    }
+    uint side = (uv.x >= 0.5f) ? 1u : 0u;
+    float2 local_uv = float2(frac(uv.x * 2.0f), uv.y);
+    float4 sampled = sample_explicit_tex(side, 0u, local_uv);
+    if (abs(uv.x - 0.5f) < 0.006f) {
+        return float4(1.0f, 0.85f, 0.25f, 1.0f);
+    }
+    return float4(saturate(sampled.rgb), 1.0f);
+}
+[numthreads(8, 8, 1)]
+void cs_main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_width || tid.y >= g_height) {
+        return;
+    }
+    float4 src = g_tex0.Load(int3(tid.xy, 0));
+    uint word_idx = ((tid.y * g_width + tid.x) & 255u) * 4u;
+    uint packed = g_aliased_buf.Load(word_idx);
+    float r_mod = float(packed & 0xFFu) / 255.0f;
+    float g_mod = float((packed >> 8u) & 0xFFu) / 255.0f;
+    float b_mod = float((packed >> 16u) & 0xFFu) / 255.0f;
+    float3 out_rgb = saturate(src.rgb * 0.75f + float3(r_mod, g_mod, b_mod) * 0.25f);
+    g_dst_tex[tid.xy] = float4(out_rgb, 1.0f);
+}
+)";
+
+// Valid BC7 Mode 6 solid-color 16-byte block encoder (mode bit 6 = 1, 7-bit RGBA endpoints + p-bits).
+void encode_bc7_mode6_solid_block(
+    std::uint8_t r,
+    std::uint8_t g,
+    std::uint8_t b,
+    std::uint8_t a,
+    std::byte dst[16]) noexcept {
+    std::uint64_t lo = 0;
+    std::uint64_t hi = 0;
+    auto put_bits = [&](std::uint32_t bit_pos, std::uint32_t width, std::uint32_t val) noexcept {
+        for (std::uint32_t i = 0; i < width; ++i) {
+            if (((val >> i) & 1u) != 0u) {
+                const std::uint32_t p = bit_pos + i;
+                if (p < 64u) {
+                    lo |= (1ULL << p);
+                } else {
+                    hi |= (1ULL << (p - 64u));
+                }
+            }
+        }
+    };
+    put_bits(0u, 7u, 0x40u);  // Mode 6: bits 0..5 = 0, bit 6 = 1
+    const std::uint32_t r7 = r >> 1u;
+    const std::uint32_t g7 = g >> 1u;
+    const std::uint32_t b7 = b >> 1u;
+    const std::uint32_t a7 = a >> 1u;
+    const std::uint32_t pbit = r & 1u;
+    put_bits(7u, 7u, r7);
+    put_bits(14u, 7u, r7);
+    put_bits(21u, 7u, g7);
+    put_bits(28u, 7u, g7);
+    put_bits(35u, 7u, b7);
+    put_bits(42u, 7u, b7);
+    put_bits(49u, 7u, a7);
+    put_bits(56u, 7u, a7);
+    put_bits(63u, 1u, pbit);
+    put_bits(64u, 1u, pbit);
+    std::memcpy(dst, &lo, 8);
+    std::memcpy(dst + 8, &hi, 8);
+}
+
+[[nodiscard]] ComPtr<ID3D12RootSignature> create_m9_native_ref_rs(ID3D12Device* dev) noexcept {
+    D3D12_DESCRIPTOR_RANGE srv_range{};
+    srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srv_range.NumDescriptors = 5;  // t0..t4
+    srv_range.BaseShaderRegister = 0;
+    srv_range.RegisterSpace = 0;
+    srv_range.OffsetInDescriptorsFromTableStart = 0;
+
+    D3D12_DESCRIPTOR_RANGE smp_range{};
+    smp_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+    smp_range.NumDescriptors = 2;  // s0..s1
+    smp_range.BaseShaderRegister = 0;
+    smp_range.RegisterSpace = 0;
+    smp_range.OffsetInDescriptorsFromTableStart = 0;
+
+    D3D12_DESCRIPTOR_RANGE uav_range{};
+    uav_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    uav_range.NumDescriptors = 1;  // u0
+    uav_range.BaseShaderRegister = 0;
+    uav_range.RegisterSpace = 0;
+    uav_range.OffsetInDescriptorsFromTableStart = 0;
+
+    D3D12_ROOT_PARAMETER params[4]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants = {0, 0, 8};
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable = {1, &srv_range};
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[2].DescriptorTable = {1, &smp_range};
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[3].DescriptorTable = {1, &uav_range};
+    params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    D3D12_ROOT_SIGNATURE_DESC d{};
+    d.NumParameters = 4;
+    d.pParameters = params;
+    d.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+    ComPtr<ID3DBlob> blob;
+    ComPtr<ID3DBlob> err;
+    if (FAILED(D3D12SerializeRootSignature(&d, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err))) {
+        return {};
+    }
+    ComPtr<ID3D12RootSignature> rs;
+    if (FAILED(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rs)))) {
+        return {};
+    }
+    return rs;
+}
+
+}  // namespace
+
+core::Result<DifferentialSuiteReport> DifferentialRenderValidator::run_m9_bindless_and_tiled_suite(
+    GraphicsRuntime& rt,
+    ExternalDxilIngestor& ingestor,
+    TiledTextureManager& tiled_mgr,
+    std::string_view external_shader_dir,
+    std::uint32_t width,
+    std::uint32_t height,
+    bool test_command_ir) noexcept {
+    if (width < 64u || height < 64u || (width % 8u) != 0u || (height % 8u) != 0u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "run_m9_bindless_and_tiled_suite requires width/height >= 64 and multiples of 8"));
+    }
+
+    ID3D12Device* dev = rt.device().native_device();
+    if (dev == nullptr) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState,
+            "GraphicsRuntime D3D12 device is unavailable"));
+    }
+
+    try {
+        auto translator_r = ShaderTranslator::create();
+        if (!translator_r.has_value()) {
+            return std::unexpected(translator_r.error());
+        }
+        ShaderTranslator& translator = **translator_r;
+
+        auto pso_cache_r = PipelineCache::create(rt.device(), rt.retirement(), 1);
+        if (!pso_cache_r.has_value()) {
+            return std::unexpected(pso_cache_r.error());
+        }
+        PipelineCache& pso_cache = **pso_cache_r;
+        pso_cache.set_fallback_policy(PipelineFallbackPolicy::StrictExactOnly);
+
+        std::vector<GpuResourceId> gpu_resources;
+        std::vector<ReservedTiledTextureId> reserved_textures;
+        std::vector<GpuHeapId> tile_pool_heaps;
+        std::vector<CpuDescriptorHandle> cpu_descs;
+        std::vector<std::pair<DescriptorHeapKind, GpuDescriptorTableHandle>> gpu_descs;
+
+        auto cleanup = core::make_scope_exit([&]() noexcept {
+            (void)rt.wait_for_gpu_idle();
+            for (const auto& [kind, h] : gpu_descs) {
+                (void)rt.descriptors().retire_persistent_gpu_range(kind, h, {});
+            }
+            for (const auto h : cpu_descs) {
+                (void)rt.descriptors().free_cpu_descriptor(h);
+            }
+            for (const auto rid : reserved_textures) {
+                (void)tiled_mgr.retire_texture(rid, {});
+            }
+            for (const auto id : gpu_resources) {
+                (void)rt.gpu_memory().retire_resource(id, {});
+            }
+            (void)rt.poll_and_reclaim();
+            for (const auto hid : tile_pool_heaps) {
+                (void)rt.gpu_memory().retire_tile_pool_heap(hid, {});
+            }
+            (void)rt.poll_and_reclaim();
+            pso_cache.shutdown();
+        });
+
+#define PZ_M9_TRY(name, expr)                        \
+    auto name##_res = (expr);                        \
+    if (!name##_res.has_value()) {                   \
+        return std::unexpected(name##_res.error());  \
+    }                                                \
+    auto name = std::move(*name##_res)
+
+        auto track_buf = [&](const GpuBufferDesc& d) -> core::Result<GpuResourceId> {
+            auto r = rt.gpu_memory().create_buffer(d);
+            if (r.has_value()) gpu_resources.push_back(*r);
+            return r;
+        };
+        auto track_tex = [&](const GpuTexture2DDesc& d) -> core::Result<GpuResourceId> {
+            auto r = rt.gpu_memory().create_texture_2d(d);
+            if (r.has_value()) gpu_resources.push_back(*r);
+            return r;
+        };
+        auto track_cpu = [&](DescriptorHeapKind k) -> core::Result<CpuDescriptorHandle> {
+            auto r = rt.descriptors().allocate_cpu_descriptor(k);
+            if (r.has_value()) cpu_descs.push_back(*r);
+            return r;
+        };
+        auto track_gpu = [&](DescriptorHeapKind k, std::uint32_t cnt) -> core::Result<GpuDescriptorTableHandle> {
+            auto r = rt.descriptors().allocate_persistent_gpu_range(k, cnt);
+            if (r.has_value()) gpu_descs.emplace_back(k, *r);
+            return r;
+        };
+
+        // 1. Ingest External Precompiled SM 6.6 Bindless DXIL (VS, PS, CS)
+        IngestedDxilArtifact ext_vs{};
+        IngestedDxilArtifact ext_ps{};
+        IngestedDxilArtifact ext_cs{};
+        bool loaded_from_disk = false;
+        if (!external_shader_dir.empty()) {
+            const std::filesystem::path dir(external_shader_dir);
+            const auto vs_p = dir / "m9_external_bindless_sm66_vs.dxil";
+            const auto ps_p = dir / "m9_external_bindless_sm66_ps.dxil";
+            const auto cs_p = dir / "m9_external_bindless_sm66_cs.dxil";
+            if (std::filesystem::exists(vs_p) && std::filesystem::exists(ps_p) &&
+                std::filesystem::exists(cs_p)) {
+                PZ_M9_TRY(iv, ingestor.ingest_dxil_file(vs_p.string()));
+                PZ_M9_TRY(ip, ingestor.ingest_dxil_file(ps_p.string()));
+                PZ_M9_TRY(ic, ingestor.ingest_dxil_file(cs_p.string()));
+                ext_vs = std::move(iv);
+                ext_ps = std::move(ip);
+                ext_cs = std::move(ic);
+                loaded_from_disk = true;
+
+                // Also verify -Qstrip_reflect ingestion (SFI0 + PSV0 bound_resources + CS numthreads)
+                const auto ps_strip = dir / "m9_external_bindless_sm66_ps_stripped.dxil";
+                if (std::filesystem::exists(ps_strip)) {
+                    PZ_M9_TRY(ip_strip, ingestor.ingest_dxil_file(ps_strip.string()));
+                    if (!ip_strip.metadata.uses_resource_descriptor_heap ||
+                        !ip_strip.metadata.uses_sampler_descriptor_heap ||
+                        !ip_strip.metadata.reflection_stripped ||
+                        ip_strip.metadata.bound_resources.empty()) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidState,
+                            "stripped external SM 6.6 PS DXIL failed SFI0/PSV0 metadata extraction"));
+                    }
+                }
+                const auto cs_strip = dir / "m9_external_bindless_sm66_cs_stripped.dxil";
+                if (std::filesystem::exists(cs_strip)) {
+                    PZ_M9_TRY(ic_strip, ingestor.ingest_dxil_file(cs_strip.string()));
+                    if (!ic_strip.metadata.uses_resource_descriptor_heap ||
+                        !ic_strip.metadata.reflection_stripped ||
+                        ic_strip.metadata.bound_resources.empty() ||
+                        ic_strip.metadata.compute_threads[0] != 8u ||
+                        ic_strip.metadata.compute_threads[1] != 8u ||
+                        ic_strip.metadata.compute_threads[2] != 1u) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidState,
+                            "stripped external SM 6.6 CS DXIL failed PSV0 numthreads/resource extraction"));
+                    }
+                }
+            }
+        }
+        if (!loaded_from_disk) {
+            PZ_M9_TRY(vs_raw, translator.compile_hlsl_in_process(kM9ExternalBindlessSm66Hlsl, GuestShaderStage::Vertex, "vs_main", 6u));
+            PZ_M9_TRY(ps_raw, translator.compile_hlsl_in_process(kM9ExternalBindlessSm66Hlsl, GuestShaderStage::Pixel, "ps_main", 6u));
+            PZ_M9_TRY(cs_raw, translator.compile_hlsl_in_process(kM9ExternalBindlessSm66Hlsl, GuestShaderStage::Compute, "cs_main", 6u));
+            PZ_M9_TRY(iv, ingestor.ingest_dxil_bytes(vs_raw, "m9_sm66_vs"));
+            PZ_M9_TRY(ip, ingestor.ingest_dxil_bytes(ps_raw, "m9_sm66_ps"));
+            PZ_M9_TRY(ic, ingestor.ingest_dxil_bytes(cs_raw, "m9_sm66_cs"));
+            ext_vs = std::move(iv);
+            ext_ps = std::move(ip);
+            ext_cs = std::move(ic);
+        }
+
+        if (!ext_ps.metadata.uses_resource_descriptor_heap ||
+            !ext_ps.metadata.uses_sampler_descriptor_heap ||
+            !ext_cs.metadata.uses_resource_descriptor_heap) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidState,
+                "SM 6.6 bindless DXIL metadata missing direct heap indexing flags"));
+        }
+
+        // Compile Independent Native SM 6.0 Reference Shaders (Path B)
+        PZ_M9_TRY(ref_vs, translator.compile_hlsl_in_process(kM9NativeRefBindlessTiledHlsl, GuestShaderStage::Vertex, "vs_main", 0u));
+        PZ_M9_TRY(ref_ps, translator.compile_hlsl_in_process(kM9NativeRefBindlessTiledHlsl, GuestShaderStage::Pixel, "ps_main", 0u));
+        PZ_M9_TRY(ref_cs, translator.compile_hlsl_in_process(kM9NativeRefBindlessTiledHlsl, GuestShaderStage::Compute, "cs_main", 0u));
+
+        // Reconstruct Guest Bindless Graphics & Compute Pipelines from Ingested DXIL
+        GuestRenderStateDesc gfx_state{};
+        gfx_state.num_render_targets = 1u;
+        gfx_state.rtv_formats[0] = 28u;
+        gfx_state.cull_mode = 1u;
+        gfx_state.debug_name = "M9_SM66_Bindless_Gfx";
+        PZ_M9_TRY(rec_gfx, reconstruct_graphics_from_dxil(ext_vs, ext_ps, gfx_state, 8u));
+        PZ_M9_TRY(g_gfx_rs, pso_cache.create_root_signature(rec_gfx.root_signature_desc));
+        rec_gfx.pipeline_desc.root_signature = g_gfx_rs;
+        PZ_M9_TRY(g_gfx_pso, pso_cache.get_or_create_graphics(rec_gfx.pipeline_desc));
+
+        PZ_M9_TRY(rec_cs, reconstruct_compute_from_dxil(ext_cs, 8u, "M9_SM66_Bindless_CS"));
+        PZ_M9_TRY(g_cs_rs, pso_cache.create_root_signature(rec_cs.root_signature_desc));
+        rec_cs.pipeline_desc.root_signature = g_cs_rs;
+        PZ_M9_TRY(g_cs_pso, pso_cache.get_or_create_compute(rec_cs.pipeline_desc));
+
+        // Create Independent Native Reference RS & PSOs
+        auto nat_rs = create_m9_native_ref_rs(dev);
+        if (!nat_rs) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::PlatformWin32, "failed to create M9 native reference root signature"));
+        }
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC n_gfx_d{};
+        n_gfx_d.pRootSignature = nat_rs.Get();
+        n_gfx_d.VS = {ref_vs.data(), ref_vs.size()};
+        n_gfx_d.PS = {ref_ps.data(), ref_ps.size()};
+        n_gfx_d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        n_gfx_d.SampleMask = UINT_MAX;
+        n_gfx_d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        n_gfx_d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        n_gfx_d.RasterizerState.DepthClipEnable = TRUE;
+        n_gfx_d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        n_gfx_d.NumRenderTargets = 1;
+        n_gfx_d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        n_gfx_d.SampleDesc = {1, 0};
+        ComPtr<ID3D12PipelineState> n_gfx_pso;
+        if (FAILED(dev->CreateGraphicsPipelineState(&n_gfx_d, IID_PPV_ARGS(&n_gfx_pso)))) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::PlatformWin32, "failed to create M9 native reference graphics PSO"));
+        }
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC n_cs_d{};
+        n_cs_d.pRootSignature = nat_rs.Get();
+        n_cs_d.CS = {ref_cs.data(), ref_cs.size()};
+        ComPtr<ID3D12PipelineState> n_cs_pso;
+        if (FAILED(dev->CreateComputePipelineState(&n_cs_d, IID_PPV_ARGS(&n_cs_pso)))) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::PlatformWin32, "failed to create M9 native reference compute PSO"));
+        }
+
+        // 2. Build 4 Distinct Test Textures + 1 Native D3D12 Reserved Tiled Texture
+        constexpr std::uint32_t kTexDim = 128u;
+        constexpr std::uint32_t kReservedDim = 256u;
+
+        // Tex0: Morton 64 KiB encoded -> detiled RGBA8_UNORM vibrant geometric gradient
+        std::vector<std::byte> linear_rgba0(kTexDim * kTexDim * 4u);
+        for (std::uint32_t y = 0; y < kTexDim; ++y) {
+            for (std::uint32_t x = 0; x < kTexDim; ++x) {
+                const std::size_t off = (static_cast<std::size_t>(y) * kTexDim + x) * 4u;
+                const bool chk = (((x / 16u) + (y / 16u)) & 1u) != 0u;
+                linear_rgba0[off + 0] = static_cast<std::byte>(chk ? (x * 2u) : (255u - x * 2u));
+                linear_rgba0[off + 1] = static_cast<std::byte>(y * 2u);
+                linear_rgba0[off + 2] = static_cast<std::byte>(chk ? 210u : 65u);
+                linear_rgba0[off + 3] = static_cast<std::byte>(255u);
+            }
+        }
+        PZ_M9_TRY(morton_rgba0, encode_linear_to_morton_64kb(GuestTextureFormat::RGBA8_UNORM, kTexDim, kTexDim, linear_rgba0, kTexDim * 4u));
+        std::uint32_t detiled_pitch0 = 0;
+        PZ_M9_TRY(detiled_rgba0, detile_morton_64kb_to_d3d12_linear(GuestTextureFormat::RGBA8_UNORM, kTexDim, kTexDim, morton_rgba0, detiled_pitch0));
+
+        // Tex1: Packed B5G6R5_UNORM -> RGBA8_UNORM deterministic software conversion
+        std::vector<std::byte> packed_565(kTexDim * kTexDim * 2u);
+        for (std::uint32_t y = 0; y < kTexDim; ++y) {
+            for (std::uint32_t x = 0; x < kTexDim; ++x) {
+                const std::uint16_t r5 = static_cast<std::uint16_t>((x * 31u) / (kTexDim - 1u));
+                const std::uint16_t g6 = static_cast<std::uint16_t>((y * 63u) / (kTexDim - 1u));
+                const std::uint16_t b5 = static_cast<std::uint16_t>(31u - ((x + y) * 31u) / (2u * kTexDim - 2u));
+                const std::uint16_t p = static_cast<std::uint16_t>((r5 << 11u) | (g6 << 5u) | b5);
+                const std::size_t off = (static_cast<std::size_t>(y) * kTexDim + x) * 2u;
+                packed_565[off + 0] = static_cast<std::byte>(p & 0xFFu);
+                packed_565[off + 1] = static_cast<std::byte>((p >> 8u) & 0xFFu);
+            }
+        }
+        PZ_M9_TRY(conv_rgba1, convert_packed_format_to_rgba8(GuestTextureFormat::B5G6R5_UNORM, kTexDim, kTexDim, packed_565));
+
+        // Tex2: Packed B4G4R4A4_UNORM -> RGBA8_UNORM deterministic software conversion
+        std::vector<std::byte> packed_4444(kTexDim * kTexDim * 2u);
+        for (std::uint32_t y = 0; y < kTexDim; ++y) {
+            for (std::uint32_t x = 0; x < kTexDim; ++x) {
+                const std::uint16_t r4 = static_cast<std::uint16_t>(((x / 8u) ^ (y / 8u)) & 0xFu);
+                const std::uint16_t g4 = static_cast<std::uint16_t>((15u - (x * 15u) / (kTexDim - 1u)) & 0xFu);
+                const std::uint16_t b4 = static_cast<std::uint16_t>(((y * 15u) / (kTexDim - 1u)) & 0xFu);
+                const std::uint16_t p = static_cast<std::uint16_t>((0xFu << 12u) | (r4 << 8u) | (g4 << 4u) | b4);
+                const std::size_t off = (static_cast<std::size_t>(y) * kTexDim + x) * 2u;
+                packed_4444[off + 0] = static_cast<std::byte>(p & 0xFFu);
+                packed_4444[off + 1] = static_cast<std::byte>((p >> 8u) & 0xFFu);
+            }
+        }
+        PZ_M9_TRY(conv_rgba2, convert_packed_format_to_rgba8(GuestTextureFormat::B4G4R4A4_UNORM, kTexDim, kTexDim, packed_4444));
+
+        // Tex3: Morton 64 KiB encoded -> detiled BC7_UNORM (4x4 blocks)
+        const std::uint32_t bc7_bx = kTexDim / 4u;
+        const std::uint32_t bc7_by = kTexDim / 4u;
+        std::vector<std::byte> linear_bc7(static_cast<std::size_t>(bc7_bx) * bc7_by * 16u);
+        for (std::uint32_t by = 0; by < bc7_by; ++by) {
+            for (std::uint32_t bx = 0; bx < bc7_bx; ++bx) {
+                const bool alt = ((bx + by) & 1u) != 0u;
+                const auto r = static_cast<std::uint8_t>(alt ? (60u + bx * 6u) : (240u - by * 6u));
+                const auto g = static_cast<std::uint8_t>(alt ? (220u - by * 5u) : (80u + bx * 5u));
+                const auto b = static_cast<std::uint8_t>(alt ? 190u : 120u);
+                encode_bc7_mode6_solid_block(
+                    r, g, b, 255u,
+                    linear_bc7.data() + (static_cast<std::size_t>(by) * bc7_bx + bx) * 16u);
+            }
+        }
+        PZ_M9_TRY(morton_bc7, encode_linear_to_morton_64kb(GuestTextureFormat::BC7_UNORM, kTexDim, kTexDim, linear_bc7, bc7_bx * 16u));
+        std::uint32_t detiled_bc7_pitch = 0;
+        PZ_M9_TRY(detiled_bc7, detile_morton_64kb_to_d3d12_linear(GuestTextureFormat::BC7_UNORM, kTexDim, kTexDim, morton_bc7, detiled_bc7_pitch));
+
+        // Create GPU Textures + Upload Staging Buffers
+        PZ_M9_TRY(tex0_id, track_tex(GpuTexture2DDesc{.width = kTexDim, .height = kTexDim, .dxgi_format = 28u, .debug_name = "M9_MortonRGBA8"}));
+        PZ_M9_TRY(tex1_id, track_tex(GpuTexture2DDesc{.width = kTexDim, .height = kTexDim, .dxgi_format = 28u, .debug_name = "M9_Packed565"}));
+        PZ_M9_TRY(tex2_id, track_tex(GpuTexture2DDesc{.width = kTexDim, .height = kTexDim, .dxgi_format = 28u, .debug_name = "M9_Packed4444"}));
+        PZ_M9_TRY(tex3_id, track_tex(GpuTexture2DDesc{.width = kTexDim, .height = kTexDim, .dxgi_format = 98u, .debug_name = "M9_MortonBC7"}));
+
+        auto upload_tex_2d = [&](GpuResourceId dst_tex, std::uint32_t w, std::uint32_t h,
+                                 std::uint32_t dxgi_fmt, std::span<const std::byte> data,
+                                 std::uint32_t row_pitch, std::uint32_t num_rows) -> core::Status {
+            const std::uint64_t up_bytes = static_cast<std::uint64_t>(row_pitch) * num_rows;
+            auto up_r = track_buf(GpuBufferDesc{.size = ByteSize{up_bytes}, .domain = GpuHeapDomain::Upload, .use_placed_suballocation = false});
+            if (!up_r.has_value()) return std::unexpected(up_r.error());
+            auto up_info = rt.gpu_memory().query_resource(*up_r);
+            if (!up_info.has_value()) return std::unexpected(up_info.error());
+            std::memcpy(up_info->mapped_cpu_ptr, data.data(), (std::min<std::size_t>)(data.size(), static_cast<std::size_t>(up_bytes)));
+
+            GuestCommandStreamBuilder cb;
+            cb.append_resource_transition(dst_tex, GpuResourceState::Common, GpuResourceState::CopyDest);
+            GuestCmdCopyTextureRegion cpy{};
+            cpy.dst_resource_id = dst_tex.value();
+            cpy.src_resource_id = up_r->value();
+            cpy.src_is_placed_footprint = 1u;
+            cpy.src_footprint_format = dxgi_fmt;
+            cpy.src_footprint_width = w;
+            cpy.src_footprint_height = h;
+            cpy.src_footprint_depth = 1u;
+            cpy.src_footprint_row_pitch = row_pitch;
+            cb.append_copy_texture_region(cpy);
+            cb.append_resource_transition(dst_tex, GpuResourceState::CopyDest, GpuResourceState::AllShaderResource);
+            GuestCommandValidator v;
+            auto vs = v.validate_stream(cb.data(), GpuQueueType::Direct, pso_cache, rt.gpu_memory(), nullptr, &rt.descriptors());
+            if (!vs.has_value()) return std::unexpected(vs.error());
+            auto lease = rt.command_pool().acquire_context(GpuQueueType::Direct);
+            if (!lease.has_value()) return std::unexpected(lease.error());
+            if (auto st = v.execute_validated_stream(*vs, lease->recorder()); !st.has_value()) return st;
+            auto tk = rt.command_pool().submit_and_recycle(std::move(*lease), rt.direct_queue());
+            if (!tk.has_value()) return std::unexpected(tk.error());
+            return rt.direct_queue().wait_for_epoch_cpu(tk->epoch);
+        };
+
+        auto pack_rows_256 = [](std::span<const std::byte> tight, std::uint32_t w, std::uint32_t h,
+                                std::uint32_t bpp, std::uint32_t& out_pitch) {
+            const std::uint32_t row_b = w * bpp;
+            out_pitch = (row_b + 255u) & ~255u;
+            std::vector<std::byte> buf(static_cast<std::size_t>(out_pitch) * h, std::byte{0});
+            for (std::uint32_t y = 0; y < h; ++y) {
+                std::memcpy(buf.data() + static_cast<std::size_t>(y) * out_pitch,
+                            tight.data() + static_cast<std::size_t>(y) * row_b, row_b);
+            }
+            return buf;
+        };
+
+        std::uint32_t p1 = 0, p2 = 0;
+        const auto aligned_rgba1 = pack_rows_256(conv_rgba1, kTexDim, kTexDim, 4u, p1);
+        const auto aligned_rgba2 = pack_rows_256(conv_rgba2, kTexDim, kTexDim, 4u, p2);
+        if (auto st = upload_tex_2d(tex0_id, kTexDim, kTexDim, 28u, detiled_rgba0, detiled_pitch0, kTexDim); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = upload_tex_2d(tex1_id, kTexDim, kTexDim, 28u, aligned_rgba1, p1, kTexDim); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = upload_tex_2d(tex2_id, kTexDim, kTexDim, 28u, aligned_rgba2, p2, kTexDim); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = upload_tex_2d(tex3_id, kTexDim, kTexDim, 98u, detiled_bc7, detiled_bc7_pitch, bc7_by); !st.has_value()) return std::unexpected(st.error());
+
+        // Native D3D12 Reserved (Virtual Tiled) 256x256 RGBA8 Texture mapped via UpdateTileMappings!
+        PZ_M9_TRY(res_tex_id, tiled_mgr.create_reserved_tiled_texture_2d(ReservedTiledTextureDesc{
+            .width = kReservedDim,
+            .height = kReservedDim,
+            .dxgi_format = 28u,
+            .mip_levels = 1u,
+            .allow_uav = false,
+            .debug_name = "M9_ReservedTiled256",
+        }));
+        reserved_textures.push_back(res_tex_id);
+        PZ_M9_TRY(res_tex_info, tiled_mgr.query_texture(res_tex_id));
+        const std::uint64_t tile_pool_bytes =
+            static_cast<std::uint64_t>((std::max<std::uint32_t>)(res_tex_info.num_tiles_total, 4u)) *
+            static_cast<std::uint64_t>(kStandardTileBytes);
+        PZ_M9_TRY(tile_pool_heap, rt.gpu_memory().create_tile_pool_heap(tile_pool_bytes, true));
+        tile_pool_heaps.push_back(tile_pool_heap);
+        const TileMappingOp map_op{
+            .subresource = 0u,
+            .tile_x = 0u,
+            .tile_y = 0u,
+            .tile_count_x = res_tex_info.tiles_x,
+            .tile_count_y = res_tex_info.tiles_y,
+            .heap_id = tile_pool_heap,
+            .heap_tile_offset = 0u,
+        };
+        if (auto st = tiled_mgr.map_tiles_to_heap(res_tex_id, rt.direct_queue(), std::span(&map_op, 1)); !st.has_value()) {
+            return std::unexpected(st.error());
+        }
+        // Populate Reserved Tiled Texture via CopyTextureRegion after tile mapping
+        {
+            std::vector<std::byte> res_pixels(kReservedDim * kReservedDim * 4u);
+            for (std::uint32_t y = 0; y < kReservedDim; ++y) {
+                for (std::uint32_t x = 0; x < kReservedDim; ++x) {
+                    const std::size_t off = (static_cast<std::size_t>(y) * kReservedDim + x) * 4u;
+                    const bool tile_border = ((x % 128u) < 4u) || ((y % 128u) < 4u);
+                    const bool tile_id_odd = (((x / 128u) + (y / 128u)) & 1u) != 0u;
+                    res_pixels[off + 0] = static_cast<std::byte>(tile_border ? 250u : (tile_id_odd ? 40u : 200u));
+                    res_pixels[off + 1] = static_cast<std::byte>(tile_border ? 230u : (tile_id_odd ? 210u : 90u));
+                    res_pixels[off + 2] = static_cast<std::byte>(tile_border ? 80u : (tile_id_odd ? 240u : 180u));
+                    res_pixels[off + 3] = static_cast<std::byte>(255u);
+                }
+            }
+            std::uint32_t res_pitch = 0;
+            const auto aligned_res = pack_rows_256(res_pixels, kReservedDim, kReservedDim, 4u, res_pitch);
+            PZ_M9_TRY(up_id, track_buf(GpuBufferDesc{
+                .size = ByteSize{aligned_res.size()},
+                .domain = GpuHeapDomain::Upload,
+                .use_placed_suballocation = false,
+            }));
+            PZ_M9_TRY(up_info, rt.gpu_memory().query_resource(up_id));
+            std::memcpy(up_info.mapped_cpu_ptr, aligned_res.data(), aligned_res.size());
+
+            PZ_M9_TRY(lease, rt.command_pool().acquire_context(GpuQueueType::Direct));
+            lease.recorder().transition_resource(res_tex_info.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            D3D12_TEXTURE_COPY_LOCATION dst_loc{};
+            dst_loc.pResource = res_tex_info.resource;
+            dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst_loc.SubresourceIndex = 0;
+            D3D12_TEXTURE_COPY_LOCATION src_loc{};
+            src_loc.pResource = rt.gpu_memory().native_resource(up_id);
+            src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src_loc.PlacedFootprint.Offset = 0;
+            src_loc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            src_loc.PlacedFootprint.Footprint.Width = kReservedDim;
+            src_loc.PlacedFootprint.Footprint.Height = kReservedDim;
+            src_loc.PlacedFootprint.Footprint.Depth = 1;
+            src_loc.PlacedFootprint.Footprint.RowPitch = res_pitch;
+            lease.recorder().copy_texture_region(dst_loc, 0, 0, 0, src_loc, nullptr);
+            lease.recorder().transition_resource(res_tex_info.resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+            PZ_M9_TRY(tk, rt.command_pool().submit_and_recycle(std::move(lease), rt.direct_queue()));
+            if (auto w = rt.direct_queue().wait_for_epoch_cpu(tk.epoch); !w.has_value()) return std::unexpected(w.error());
+        }
+
+        // 3. Create Render Target, Compute Output UAV Texture & Placed Aliased Buffers
+        PZ_M9_TRY(rt0_id, track_tex(GpuTexture2DDesc{
+            .width = width, .height = height, .dxgi_format = 28u,
+            .allow_render_target = true, .debug_name = "M9_Diff_RT0",
+        }));
+        PZ_M9_TRY(cs_out_id, track_tex(GpuTexture2DDesc{
+            .width = width, .height = height, .dxgi_format = 28u,
+            .allow_uav = true, .debug_name = "M9_Diff_CSOut",
+        }));
+
+        // Placed Buffer + Aliased Placed Buffer sharing the exact physical heap offset!
+        constexpr std::uint64_t kAliasBytes = 65536ULL;
+        PZ_M9_TRY(alias_src_up, track_buf(GpuBufferDesc{
+            .size = ByteSize{kAliasBytes}, .domain = GpuHeapDomain::Upload, .use_placed_suballocation = false,
+        }));
+        PZ_M9_TRY(alias_src_info, rt.gpu_memory().query_resource(alias_src_up));
+        auto* alias_words = reinterpret_cast<std::uint32_t*>(alias_src_info.mapped_cpu_ptr);
+        for (std::uint32_t i = 0; i < 256u; ++i) {
+            const std::uint32_t r = (i * 5u + 30u) & 0xFFu;
+            const std::uint32_t g = (255u - i * 3u) & 0xFFu;
+            const std::uint32_t b = ((i * 11u) ^ 0x5Au) & 0xFFu;
+            alias_words[i] = r | (g << 8u) | (b << 16u) | (0xFFu << 24u);
+        }
+        PZ_M9_TRY(alias_a, track_buf(GpuBufferDesc{
+            .size = ByteSize{kAliasBytes}, .domain = GpuHeapDomain::DefaultDeviceLocal,
+            .allow_uav = true, .use_placed_suballocation = true, .debug_name = "M9_PlacedAliasA",
+        }));
+        PZ_M9_TRY(alias_b, rt.gpu_memory().create_aliased_buffer_in_heap(
+            alias_a, ByteSize{kAliasBytes}, false, "M9_PlacedAliasB"));
+        gpu_resources.push_back(alias_b);
+
+        // 4. Populate CPU & Shader-Visible Persistent Descriptors (CBV/SRV/UAV + Sampler)
+        PZ_M9_TRY(rt0_cpu, track_cpu(DescriptorHeapKind::Rtv));
+        if (auto st = rt.descriptors().create_rtv(rt0_cpu, rt.gpu_memory().native_resource(rt0_id), nullptr); !st.has_value()) {
+            return std::unexpected(st.error());
+        }
+        PZ_M9_TRY(rt0_d3d, rt.descriptors().resolve_cpu_handle(rt0_cpu));
+
+        // Contiguous 8-slot shader-visible CBV/SRV/UAV bindless block:
+        // [0]=tex0 (Morton RGBA8), [1]=tex1 (565), [2]=tex2 (4444), [3]=tex3 (Morton BC7),
+        // [4]=alias_b (ByteAddressBuffer), [5]=res_tex (Reserved Tiled), [6]=rt0 SRV, [7]=cs_out UAV
+        PZ_M9_TRY(srv_uav_gpu, track_gpu(DescriptorHeapKind::CbvSrvUav, 8u));
+        auto bind_slot = [&](std::uint32_t slot, CpuDescriptorHandle h) -> core::Status {
+            return rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, srv_uav_gpu, slot, h);
+        };
+
+        PZ_M9_TRY(c_t0, track_cpu(DescriptorHeapKind::CbvSrvUav));
+        PZ_M9_TRY(c_t1, track_cpu(DescriptorHeapKind::CbvSrvUav));
+        PZ_M9_TRY(c_t2, track_cpu(DescriptorHeapKind::CbvSrvUav));
+        PZ_M9_TRY(c_t3, track_cpu(DescriptorHeapKind::CbvSrvUav));
+        PZ_M9_TRY(c_ab, track_cpu(DescriptorHeapKind::CbvSrvUav));
+        PZ_M9_TRY(c_rt, track_cpu(DescriptorHeapKind::CbvSrvUav));
+        PZ_M9_TRY(c_r0, track_cpu(DescriptorHeapKind::CbvSrvUav));
+        PZ_M9_TRY(c_u0, track_cpu(DescriptorHeapKind::CbvSrvUav));
+
+        if (auto st = rt.descriptors().create_texture2d_srv_ex(c_t0, rt.gpu_memory().native_resource(tex0_id), GuestTextureFormat::RGBA8_UNORM); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().create_texture2d_srv_ex(c_t1, rt.gpu_memory().native_resource(tex1_id), GuestTextureFormat::RGBA8_UNORM); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().create_texture2d_srv_ex(c_t2, rt.gpu_memory().native_resource(tex2_id), GuestTextureFormat::RGBA8_UNORM); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().create_texture2d_srv_ex(c_t3, rt.gpu_memory().native_resource(tex3_id), GuestTextureFormat::BC7_UNORM); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().create_byte_address_buffer_srv(c_ab, rt.gpu_memory().native_resource(alias_b), 0u, static_cast<std::uint32_t>(kAliasBytes / 4u)); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().create_texture2d_srv_ex(c_rt, res_tex_info.resource, GuestTextureFormat::RGBA8_UNORM); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().create_texture2d_srv_ex(c_r0, rt.gpu_memory().native_resource(rt0_id), GuestTextureFormat::RGBA8_UNORM); !st.has_value()) return std::unexpected(st.error());
+        {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+            uav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            uav.Texture2D.MipSlice = 0;
+            if (auto st = rt.descriptors().create_buffer_uav(c_u0, rt.gpu_memory().native_resource(cs_out_id), uav); !st.has_value()) {
+                return std::unexpected(st.error());
+            }
+        }
+
+        if (auto st = bind_slot(0u, c_t0); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = bind_slot(1u, c_t1); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = bind_slot(2u, c_t2); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = bind_slot(3u, c_t3); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = bind_slot(4u, c_ab); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = bind_slot(5u, c_rt); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = bind_slot(6u, c_r0); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = bind_slot(7u, c_u0); !st.has_value()) return std::unexpected(st.error());
+
+        // Also create two contiguous helper tables for Pass 3 ([BC7, Reserved]) & Pass 4 ([rt0, ..., alias_b])
+        // so Native SM 6.0 reference can bind t0..t4 cleanly while SM 6.6 uses exact ResourceDescriptorHeap[idx]!
+        PZ_M9_TRY(ref_p3_gpu, track_gpu(DescriptorHeapKind::CbvSrvUav, 5u));
+        if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, ref_p3_gpu, 0u, c_t3); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, ref_p3_gpu, 1u, c_rt); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, ref_p3_gpu, 2u, c_t0); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, ref_p3_gpu, 3u, c_t1); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, ref_p3_gpu, 4u, c_ab); !st.has_value()) return std::unexpected(st.error());
+
+        PZ_M9_TRY(ref_p4_gpu, track_gpu(DescriptorHeapKind::CbvSrvUav, 5u));
+        if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, ref_p4_gpu, 0u, c_r0); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, ref_p4_gpu, 1u, c_t1); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, ref_p4_gpu, 2u, c_t2); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, ref_p4_gpu, 3u, c_t3); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, ref_p4_gpu, 4u, c_ab); !st.has_value()) return std::unexpected(st.error());
+
+        PZ_M9_TRY(ref_uav_gpu, track_gpu(DescriptorHeapKind::CbvSrvUav, 1u));
+        if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::CbvSrvUav, ref_uav_gpu, 0u, c_u0); !st.has_value()) return std::unexpected(st.error());
+
+        // Sampler shader-visible heap: [0] = Linear Wrap, [1] = Point Clamp
+        PZ_M9_TRY(smp_gpu, track_gpu(DescriptorHeapKind::Sampler, 2u));
+        PZ_M9_TRY(c_s0, track_cpu(DescriptorHeapKind::Sampler));
+        PZ_M9_TRY(c_s1, track_cpu(DescriptorHeapKind::Sampler));
+        {
+            D3D12_SAMPLER_DESC sd{};
+            sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+            sd.MaxLOD = D3D12_FLOAT32_MAX;
+            if (auto st = rt.descriptors().create_sampler(c_s0, sd); !st.has_value()) return std::unexpected(st.error());
+            sd.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+            sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            if (auto st = rt.descriptors().create_sampler(c_s1, sd); !st.has_value()) return std::unexpected(st.error());
+        }
+        if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::Sampler, smp_gpu, 0u, c_s0); !st.has_value()) return std::unexpected(st.error());
+        if (auto st = rt.descriptors().copy_to_persistent_gpu_slot(DescriptorHeapKind::Sampler, smp_gpu, 1u, c_s1); !st.has_value()) return std::unexpected(st.error());
+
+        // Resolve validated SM 6.6 shader-visible heap indices via DescriptorSystem::resolve_gpu_heap_index!
+        PZ_M9_TRY(idx_tex0, rt.descriptors().resolve_gpu_heap_index(DescriptorHeapKind::CbvSrvUav, srv_uav_gpu, 0u));
+        PZ_M9_TRY(idx_alias_b, rt.descriptors().resolve_gpu_heap_index(DescriptorHeapKind::CbvSrvUav, srv_uav_gpu, 4u));
+        PZ_M9_TRY(idx_rt0_srv, rt.descriptors().resolve_gpu_heap_index(DescriptorHeapKind::CbvSrvUav, srv_uav_gpu, 6u));
+        PZ_M9_TRY(idx_cs_uav, rt.descriptors().resolve_gpu_heap_index(DescriptorHeapKind::CbvSrvUav, srv_uav_gpu, 7u));
+        PZ_M9_TRY(idx_p3_base, rt.descriptors().resolve_gpu_heap_index(DescriptorHeapKind::CbvSrvUav, ref_p3_gpu, 0u));
+        PZ_M9_TRY(idx_smp0, rt.descriptors().resolve_gpu_heap_index(DescriptorHeapKind::Sampler, smp_gpu, 0u));
+
+        // Execution Helpers (binding BOTH CbvSrvUav AND Sampler shader-visible heaps!)
+        GuestCommandValidator validator;
+        auto exec_guest_stream = [&](const GuestCommandStreamBuilder& b, bool use_ir) -> core::Status {
+            auto vs = validator.validate_stream(
+                b.data(), GpuQueueType::Direct, pso_cache, rt.gpu_memory(), nullptr, &rt.descriptors());
+            if (!vs.has_value()) return std::unexpected(vs.error());
+            auto lease = rt.command_pool().acquire_context(GpuQueueType::Direct, use_ir, false);
+            if (!lease.has_value()) return std::unexpected(lease.error());
+            ID3D12DescriptorHeap* heaps[2] = {
+                rt.descriptors().native_shader_visible_cbv_srv_uav_heap(),
+                rt.descriptors().native_shader_visible_sampler_heap(),
+            };
+            lease->recorder().set_descriptor_heaps(heaps);
+            if (auto st = validator.execute_validated_stream(*vs, lease->recorder()); !st.has_value()) {
+                return st;
+            }
+            auto tk = rt.command_pool().submit_and_recycle(std::move(*lease), rt.direct_queue());
+            if (!tk.has_value()) return std::unexpected(tk.error());
+            if (auto w = rt.direct_queue().wait_for_epoch_cpu(tk->epoch); !w.has_value()) return w;
+            (void)rt.poll_and_reclaim();
+            return {};
+        };
+
+        auto exec_native_raw = [&](auto&& record_fn) -> core::Status {
+            ComPtr<ID3D12CommandAllocator> alloc;
+            ComPtr<ID3D12GraphicsCommandList> cmd;
+            if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
+                FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmd)))) {
+                return std::unexpected(core::Error::make(core::ErrorCategory::PlatformWin32, "native cmd list create failed"));
+            }
+            ID3D12DescriptorHeap* heaps[2] = {
+                rt.descriptors().native_shader_visible_cbv_srv_uav_heap(),
+                rt.descriptors().native_shader_visible_sampler_heap(),
+            };
+            cmd->SetDescriptorHeaps(2, heaps);
+            record_fn(cmd.Get());
+            if (FAILED(cmd->Close())) {
+                return std::unexpected(core::Error::make(core::ErrorCategory::PlatformWin32, "native cmd list Close failed"));
+            }
+            ID3D12CommandList* raw[1] = {cmd.Get()};
+            auto tk = rt.direct_queue().submit_ticket(raw);
+            if (!tk.has_value()) return std::unexpected(tk.error());
+            return rt.direct_queue().wait_for_epoch_cpu(tk->epoch);
+        };
+
+        // Transition RT0 & CSOut to initial working states
+        {
+            PZ_M9_TRY(lease, rt.command_pool().acquire_context(GpuQueueType::Direct));
+            lease.recorder().transition_resource(rt.gpu_memory().native_resource(rt0_id), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            lease.recorder().transition_resource(rt.gpu_memory().native_resource(cs_out_id), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            PZ_M9_TRY(tk, rt.command_pool().submit_and_recycle(std::move(lease), rt.direct_queue()));
+            if (auto w = rt.direct_queue().wait_for_epoch_cpu(tk.epoch); !w.has_value()) return std::unexpected(w.error());
+        }
+
+        DifferentialSuiteReport report{};
+        report.image_width = width * 2u;
+        report.image_height = height * 2u;
+        report.guest_rgba_image.assign(static_cast<std::size_t>(report.image_width) * report.image_height * 4u, 0u);
+        report.native_rgba_image.assign(static_cast<std::size_t>(report.image_width) * report.image_height * 4u, 0u);
+        report.diff_heatmap_rgba.assign(static_cast<std::size_t>(report.image_width) * report.image_height * 4u, 0u);
+
+        const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+        const D3D12_RECT sc{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+        const GuestCmdSetViewportScissor gvp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f, 0, 0, static_cast<std::int32_t>(width), static_cast<std::int32_t>(height)};
+        const float bg[4] = {0.04f, 0.05f, 0.08f, 1.0f};
+        const std::vector<bool> ir_modes = test_command_ir ? std::vector<bool>{false, true} : std::vector<bool>{false};
+
+        auto record_pass = [&](const std::string& name, std::uint32_t tx, std::uint32_t ty,
+                               const std::vector<std::uint8_t>& g_img, const std::vector<std::uint8_t>& n_img,
+                               bool use_ir) {
+            const auto pm = pso_cache.metrics();
+            auto res = compare_rgba8_images(
+                use_ir ? (name + " [CmdIR]") : (name + " [Direct]"),
+                width, height, g_img, n_img, pm.fallback_substitutions, use_ir);
+            report.passes.push_back(res);
+            if (!use_ir) {
+                blit_tile(report.guest_rgba_image, report.image_width, tx, ty, width, height, g_img);
+                blit_tile(report.native_rgba_image, report.image_width, tx, ty, width, height, n_img);
+                std::vector<std::uint8_t> heat(g_img.size(), 0u);
+                for (std::size_t p = 0; p < static_cast<std::size_t>(width) * height; ++p) {
+                    std::uint32_t mx = 0;
+                    for (std::size_t c = 0; c < 4u; ++c) {
+                        const std::uint32_t d = g_img[p * 4 + c] >= n_img[p * 4 + c]
+                                                    ? (g_img[p * 4 + c] - n_img[p * 4 + c])
+                                                    : (n_img[p * 4 + c] - g_img[p * 4 + c]);
+                        mx = (std::max)(mx, d);
+                    }
+                    heat[p * 4 + 0] = static_cast<std::uint8_t>((std::min)(255u, mx * 32u));
+                    heat[p * 4 + 1] = static_cast<std::uint8_t>(mx <= 1u ? 32u : 0u);
+                    heat[p * 4 + 2] = 16u;
+                    heat[p * 4 + 3] = 255u;
+                }
+                blit_tile(report.diff_heatmap_rgba, report.image_width, tx, ty, width, height, heat);
+            }
+        };
+
+        // Helper for graphics passes (Modes 0, 1, 2)
+        auto run_gfx_mode = [&](const std::string& pass_name, std::uint32_t mode,
+                                std::uint32_t bindless_base_idx, const GpuDescriptorTableHandle& ref_srv_tbl,
+                                std::uint32_t tile_x, std::uint32_t tile_y) -> core::Status {
+            const std::array<std::uint32_t, 8> consts = {
+                bindless_base_idx, idx_smp0, idx_cs_uav, mode, width, height, idx_rt0_srv, 0u};
+
+            if (auto ns = exec_native_raw([&](ID3D12GraphicsCommandList* cmd) {
+                cmd->ClearRenderTargetView(rt0_d3d, bg, 0, nullptr);
+                cmd->OMSetRenderTargets(1, &rt0_d3d, FALSE, nullptr);
+                cmd->RSSetViewports(1, &vp);
+                cmd->RSSetScissorRects(1, &sc);
+                cmd->SetGraphicsRootSignature(nat_rs.Get());
+                cmd->SetPipelineState(n_gfx_pso.Get());
+                cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                cmd->SetGraphicsRoot32BitConstants(0, 8, consts.data(), 0);
+                cmd->SetGraphicsRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE{ref_srv_tbl.gpu_handle_ptr});
+                cmd->SetGraphicsRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE{smp_gpu.gpu_handle_ptr});
+                cmd->DrawInstanced(3, 1, 0, 0);
+            }); !ns.has_value()) return ns;
+            PZ_M9_TRY(n_img, readback_rgba8_texture(rt, rt.gpu_memory().native_resource(rt0_id), width, height, D3D12_RESOURCE_STATE_RENDER_TARGET));
+
+            for (bool ir : ir_modes) {
+                GuestCommandStreamBuilder b;
+                b.append_clear_render_target(rt0_cpu, bg);
+                const CpuDescriptorHandle rts[1] = {rt0_cpu};
+                b.append_set_render_targets(rts, std::nullopt);
+                b.append_set_viewport_scissor(gvp);
+                b.append_set_graphics_pipeline(g_gfx_pso);
+                b.append_set_root_constants(false, 0, consts);
+                b.append_draw_instanced(3, 1, 0, 0);
+                if (auto st_e = exec_guest_stream(b, ir); !st_e.has_value()) return st_e;
+                PZ_M9_TRY(g_img, readback_rgba8_texture(rt, rt.gpu_memory().native_resource(rt0_id), width, height, D3D12_RESOURCE_STATE_RENDER_TARGET));
+                record_pass(pass_name, tile_x, tile_y, g_img, n_img, ir);
+            }
+            return {};
+        };
+
+        // Pass 1: External SM 6.6 ResourceDescriptorHeap + SamplerDescriptorHeap (Morton RGBA8)
+        if (auto st = run_gfx_mode("1_SM66_Bindless_HeapIndex", 0u, idx_tex0, srv_uav_gpu, 0u, 0u); !st.has_value()) {
+            return std::unexpected(st.error());
+        }
+        // Pass 2: SM 6.6 NonUniformResourceIndex Dynamic 4-Material + 2-Sampler Indexing
+        if (auto st = run_gfx_mode("2_SM66_NonUniformResourceIndex", 1u, idx_tex0, srv_uav_gpu, 1u, 0u); !st.has_value()) {
+            return std::unexpected(st.error());
+        }
+        // Pass 3: Morton-Detiled BC7 + Native D3D12 Reserved Tiled Resource (UpdateTileMappings)
+        if (auto st = run_gfx_mode("3_MortonBC7_And_ReservedTiled", 2u, idx_p3_base, ref_p3_gpu, 0u, 1u); !st.has_value()) {
+            return std::unexpected(st.error());
+        }
+
+        // Pass 4: Placed Resource Aliasing (AliasingBarrier) + Graphics -> SM 6.6 Compute Transition
+        {
+            const std::array<std::uint32_t, 8> cs_consts = {
+                idx_alias_b, idx_smp0, idx_cs_uav, 3u, width, height, idx_rt0_srv, 0u};
+
+            // Native reference: copy into alias_a -> AliasingBarrier(alias_a, alias_b) -> transition rt0 -> CS
+            if (auto ns = exec_native_raw([&](ID3D12GraphicsCommandList* cmd) {
+                ID3D12Resource* res_a = rt.gpu_memory().native_resource(alias_a);
+                ID3D12Resource* res_b = rt.gpu_memory().native_resource(alias_b);
+                ID3D12Resource* res_up = rt.gpu_memory().native_resource(alias_src_up);
+                ID3D12Resource* res_rt0 = rt.gpu_memory().native_resource(rt0_id);
+
+                D3D12_RESOURCE_BARRIER b0{};
+                b0.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b0.Transition = {res_a, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+                cmd->ResourceBarrier(1, &b0);
+                cmd->CopyBufferRegion(res_a, 0, res_up, 0, kAliasBytes);
+                D3D12_RESOURCE_BARRIER b_a_done{};
+                b_a_done.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b_a_done.Transition = {res_a, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
+                cmd->ResourceBarrier(1, &b_a_done);
+
+                D3D12_RESOURCE_BARRIER b_alias{};
+                b_alias.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+                b_alias.Aliasing = {res_a, res_b};
+                D3D12_RESOURCE_BARRIER b_b_srv{};
+                b_b_srv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b_b_srv.Transition = {res_b, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                D3D12_RESOURCE_BARRIER b_rt_srv{};
+                b_rt_srv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b_rt_srv.Transition = {res_rt0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+                D3D12_RESOURCE_BARRIER pre[3] = {b_alias, b_b_srv, b_rt_srv};
+                cmd->ResourceBarrier(3, pre);
+
+                cmd->SetComputeRootSignature(nat_rs.Get());
+                cmd->SetPipelineState(n_cs_pso.Get());
+                cmd->SetComputeRoot32BitConstants(0, 8, cs_consts.data(), 0);
+                cmd->SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE{ref_p4_gpu.gpu_handle_ptr});
+                cmd->SetComputeRootDescriptorTable(3, D3D12_GPU_DESCRIPTOR_HANDLE{ref_uav_gpu.gpu_handle_ptr});
+                cmd->Dispatch(width / 8u, height / 8u, 1u);
+
+                // Restore states back to RT / Common for subsequent guest runs
+                D3D12_RESOURCE_BARRIER post[3]{};
+                post[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                post[0].Transition = {res_rt0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET};
+                post[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                post[1].Transition = {res_b, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON};
+                post[2].Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+                post[2].Aliasing = {res_b, res_a};
+                cmd->ResourceBarrier(3, post);
+            }); !ns.has_value()) return std::unexpected(ns.error());
+            PZ_M9_TRY(n_img, readback_rgba8_texture(rt, rt.gpu_memory().native_resource(cs_out_id), width, height, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+
+            for (bool ir : ir_modes) {
+                GuestCommandStreamBuilder b;
+                b.append_resource_transition(alias_a, GpuResourceState::Common, GpuResourceState::CopyDest);
+                b.append_copy_buffer_region(alias_a, 0, alias_src_up, 0, kAliasBytes);
+                b.append_resource_transition(alias_a, GpuResourceState::CopyDest, GpuResourceState::Common);
+                b.append_aliasing_barrier(alias_a, alias_b);
+                b.append_resource_transition(alias_b, GpuResourceState::Common, GpuResourceState::NonPixelShaderResource);
+                b.append_resource_transition(rt0_id, GpuResourceState::RenderTarget, GpuResourceState::NonPixelShaderResource);
+                b.append_set_compute_pipeline(g_cs_pso);
+                b.append_set_root_constants(true, 0, cs_consts);
+                b.append_dispatch(width / 8u, height / 8u, 1u);
+                b.append_uav_barrier(cs_out_id);
+                b.append_resource_transition(rt0_id, GpuResourceState::NonPixelShaderResource, GpuResourceState::RenderTarget);
+                b.append_resource_transition(alias_b, GpuResourceState::NonPixelShaderResource, GpuResourceState::Common);
+                b.append_aliasing_barrier(alias_b, alias_a);
+                if (auto st_e = exec_guest_stream(b, ir); !st_e.has_value()) return std::unexpected(st_e.error());
+                PZ_M9_TRY(g_img, readback_rgba8_texture(rt, rt.gpu_memory().native_resource(cs_out_id), width, height, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                record_pass("4_PlacedAlias_GfxToCompute_SM66", 1u, 1u, g_img, n_img, ir);
+            }
+        }
+
+#undef PZ_M9_TRY
+
+        report.total_fallback_substitutions = pso_cache.metrics().fallback_substitutions;
+        report.all_passed = !report.passes.empty() && (report.total_fallback_substitutions == 0u);
+        for (const auto& p : report.passes) {
+            if (!p.passed) {
+                report.all_passed = false;
+            }
+        }
+        return report;
+    } catch (...) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory,
+            "exception in DifferentialRenderValidator::run_m9_bindless_and_tiled_suite"));
     }
 }
 

@@ -106,6 +106,13 @@ struct FrameTelemetrySample {
     std::uint64_t heap_largest_free_block_bytes{0};
     double heap_external_fragmentation_ratio{0.0};
     std::uint64_t compat_diagnostic_count{0};
+
+    // Milestone 9 ResidencyOverheadBreakdown (ADR-047): logical placed-heap vs DXGI/WDDM delta
+    std::uint64_t logical_resident_placed_heap_bytes{0};
+    std::uint64_t non_placed_committed_gpu_bytes{0};
+    std::uint64_t actual_dxgi_local_usage_bytes{0};
+    std::uint64_t actual_dxgi_non_local_usage_bytes{0};
+    std::uint64_t driver_and_metadata_overhead_bytes{0};
 };
 
 // Optional zero-dependency compile-time Tracy C-API hook seam (ADR-031):

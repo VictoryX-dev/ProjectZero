@@ -34,6 +34,8 @@ struct ModuleLoadOptions {
     bool allow_relocation{true};
     bool allow_static_tls{true};
     bool allow_ordinal_imports{false};
+    bool allow_delay_imports{false};
+    bool allow_forwarded_exports{false};
     std::vector<ModuleHandle> required_guest_modules{};
 };
 
@@ -61,6 +63,8 @@ struct LoadedModuleInfo {
     bool has_static_tls{false};
     std::uint32_t assigned_tls_index{0};
     std::uint64_t total_tls_bytes{0};
+    std::size_t delay_import_count{0};
+    std::size_t forwarded_export_count{0};
     std::vector<LoadedSectionInfo> sections{};
 };
 
@@ -125,12 +129,20 @@ public:
         ModuleHandle handle,
         std::uint16_t ordinal) const noexcept;
 
-    // Registers all non-forwarded named and ordinal exports of a loaded guest DLL/module into
-    // `registry` under `import_dll_name` so downstream guest .exe/.dll modules can link against it.
+    // Registers all non-forwarded named and ordinal exports (plus forwarded exports when
+    // allow_forwarded_exports was enabled for provider) into `registry` under `import_dll_name`.
     [[nodiscard]] core::Result<std::size_t> export_module_symbols_to_registry(
         ModuleHandle provider,
         std::string_view import_dll_name,
         HostImportRegistry& registry) const noexcept;
+
+    // Resolves an export from `handle`, transitively following forwarded exports through
+    // `registry` up to `max_depth` hops (default 8; cycles fail deterministically with InvalidArgument).
+    [[nodiscard]] core::Result<core::GuestVirtAddr> resolve_export_with_forwarding(
+        ModuleHandle handle,
+        std::string_view export_name,
+        const HostImportRegistry& registry,
+        std::uint32_t max_depth = 8u) const noexcept;
 
     [[nodiscard]] core::Result<LoadedModuleInfo> query_module(ModuleHandle handle) const;
 
@@ -182,6 +194,14 @@ private:
         std::vector<memory::PhysicalAllocationId> all_backings{};
         std::map<std::string, core::GuestVirtAddr, std::less<>> exports{};
         std::map<std::uint16_t, core::GuestVirtAddr> ordinal_exports{};
+        struct ForwardedExportRecord {
+            std::string name{};
+            std::uint16_t ordinal{0};
+            std::string target_module{};
+            std::string target_symbol_or_ordinal{};
+        };
+        std::vector<ForwardedExportRecord> forwarded_exports{};
+        std::size_t delay_import_count{0};
     };
 
     void release_execution_lease(ModuleHandle handle) noexcept;

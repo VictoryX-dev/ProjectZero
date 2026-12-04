@@ -449,6 +449,12 @@ if(TARGET pz_kernel
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/differential_validator.cpp")
         list(APPEND PZ_GRAPHICS_SOURCES src/graphics/differential_validator.cpp)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/dxil_ingestion.cpp")
+        list(APPEND PZ_GRAPHICS_SOURCES src/graphics/dxil_ingestion.cpp)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/tiled_textures.cpp")
+        list(APPEND PZ_GRAPHICS_SOURCES src/graphics/tiled_textures.cpp)
+    endif()
 
     add_library(pz_graphics STATIC ${PZ_GRAPHICS_SOURCES})
     add_dependencies(pz_graphics pz_generated_shaders)
@@ -757,5 +763,164 @@ if(TARGET pz_kernel
         )
         pz_set_compiler_warnings(pz_m8_benchmarks)
         pz_configure_sanitizers(pz_m8_benchmarks)
+    endif()
+
+    # Milestone 9: External Precompiled SM 6.6 DXIL, ExternalAppCompatibilityHarness, M9 Tests & Benchmarks
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/m9_external_bindless_sm66.hlsl")
+        set(PZ_EXTERNAL_DXIL_DIR "${CMAKE_CURRENT_BINARY_DIR}/external_assets/shaders")
+        file(MAKE_DIRECTORY "${PZ_EXTERNAL_DXIL_DIR}")
+        set(PZ_M9_DXIL_OUTPUTS)
+        function(pz_compile_dxil_binary out_list src_file profile entry out_file strip_reflect)
+            set(out_path "${PZ_EXTERNAL_DXIL_DIR}/${out_file}")
+            set(extra_flags)
+            if(strip_reflect)
+                list(APPEND extra_flags -Qstrip_reflect)
+            endif()
+            add_custom_command(
+                OUTPUT "${out_path}"
+                COMMAND "${PZ_DXC_EXECUTABLE}" -WX -Ges -O3 ${extra_flags}
+                    -T ${profile} -E ${entry}
+                    -Fo "${out_path}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/${src_file}"
+                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${src_file}"
+                COMMENT "Compiling external DXIL ${out_file} (${profile}:${entry})"
+                VERBATIM
+            )
+            list(APPEND ${out_list} "${out_path}")
+            set(${out_list} "${${out_list}}" PARENT_SCOPE)
+        endfunction()
+
+        pz_compile_dxil_binary(PZ_M9_DXIL_OUTPUTS "shaders/m9_external_bindless_sm66.hlsl" "vs_6_6" "vs_main" "m9_external_bindless_sm66_vs.dxil" FALSE)
+        pz_compile_dxil_binary(PZ_M9_DXIL_OUTPUTS "shaders/m9_external_bindless_sm66.hlsl" "ps_6_6" "ps_main" "m9_external_bindless_sm66_ps.dxil" FALSE)
+        pz_compile_dxil_binary(PZ_M9_DXIL_OUTPUTS "shaders/m9_external_bindless_sm66.hlsl" "cs_6_6" "cs_main" "m9_external_bindless_sm66_cs.dxil" FALSE)
+        pz_compile_dxil_binary(PZ_M9_DXIL_OUTPUTS "shaders/m9_external_bindless_sm66.hlsl" "vs_6_6" "vs_main" "m9_external_bindless_sm66_vs_stripped.dxil" TRUE)
+        pz_compile_dxil_binary(PZ_M9_DXIL_OUTPUTS "shaders/m9_external_bindless_sm66.hlsl" "ps_6_6" "ps_main" "m9_external_bindless_sm66_ps_stripped.dxil" TRUE)
+        pz_compile_dxil_binary(PZ_M9_DXIL_OUTPUTS "shaders/m9_external_bindless_sm66.hlsl" "cs_6_6" "cs_main" "m9_external_bindless_sm66_cs_stripped.dxil" TRUE)
+        add_custom_target(pz_m9_external_dxil DEPENDS ${PZ_M9_DXIL_OUTPUTS})
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/win32_shim_abi.cpp" AND TARGET pz_kernel AND TARGET pz_services)
+        add_library(pz_win32_shim STATIC
+            src/exec/win32_shim_abi.cpp
+        )
+        target_link_libraries(pz_win32_shim PUBLIC
+            pz_exec
+            pz_kernel
+            pz_services
+        )
+        pz_set_compiler_warnings(pz_win32_shim)
+        pz_configure_sanitizers(pz_win32_shim)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/external_app_harness.cpp")
+        add_library(pz_m9_app_harness STATIC
+            src/app/external_app_harness.cpp
+        )
+        add_dependencies(pz_m9_app_harness
+            pz_generated_shaders
+            pz_tls_donor_0 pz_tls_donor_1 pz_tls_donor_2 pz_tls_donor_3
+            pz_tls_donor_4 pz_tls_donor_5 pz_tls_donor_6 pz_tls_donor_7
+        )
+        if(TARGET pz_m9_external_dxil)
+            add_dependencies(pz_m9_app_harness pz_m9_external_dxil)
+        endif()
+        target_include_directories(pz_m9_app_harness PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        target_link_libraries(pz_m9_app_harness PUBLIC
+            pz_graphics
+        )
+        if(TARGET pz_win32_shim)
+            target_link_libraries(pz_m9_app_harness PUBLIC pz_win32_shim)
+        endif()
+        target_compile_definitions(pz_m9_app_harness PUBLIC
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+            PZ_EXTERNAL_ASSETS_DIR="${CMAKE_CURRENT_BINARY_DIR}/external_assets"
+            PZ_TLS_DONOR_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+        )
+        pz_set_compiler_warnings(pz_m9_app_harness)
+        pz_configure_sanitizers(pz_m9_app_harness)
+    endif()
+
+    if(TARGET pz_m9_app_harness AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/m9_external_app_runner.cpp")
+        add_executable(pz_m9_external_app_runner
+            src/app/m9_external_app_runner.cpp
+        )
+        if(TARGET external_untailored_app)
+            add_dependencies(pz_m9_external_app_runner
+                external_untailored_app external_forwarder_api external_render_bridge)
+        endif()
+        target_link_libraries(pz_m9_external_app_runner PRIVATE
+            pz_m9_app_harness
+            psapi
+        )
+        pz_set_compiler_warnings(pz_m9_external_app_runner)
+        pz_configure_sanitizers(pz_m9_external_app_runner)
+    endif()
+
+    if(PZ_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/m9/m9_dxil_bindless_tiled_diff_tests.cpp")
+        set(PZ_M9_TEST_SOURCES
+            tests/m9/m9_dxil_bindless_tiled_diff_tests.cpp
+        )
+        foreach(m9_test_src
+            tests/m9/m9_pe_delay_forward_win32_tests.cpp
+            tests/m9/m9_spatial_adpcm_audio_tests.cpp
+            tests/m9/m9_full_budget_and_8stage_gate_tests.cpp
+        )
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${m9_test_src}")
+                list(APPEND PZ_M9_TEST_SOURCES "${m9_test_src}")
+            endif()
+        endforeach()
+        add_executable(pz_m9_tests ${PZ_M9_TEST_SOURCES})
+        if(TARGET external_untailored_app)
+            add_dependencies(pz_m9_tests
+                external_untailored_app external_forwarder_api external_render_bridge)
+        endif()
+        if(TARGET pz_m9_external_dxil)
+            add_dependencies(pz_m9_tests pz_m9_external_dxil)
+        endif()
+        target_include_directories(pz_m9_tests PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        if(TARGET pz_m9_app_harness)
+            target_link_libraries(pz_m9_tests PRIVATE pz_m9_app_harness)
+        else()
+            target_link_libraries(pz_m9_tests PRIVATE pz_graphics)
+            if(TARGET pz_win32_shim)
+                target_link_libraries(pz_m9_tests PRIVATE pz_win32_shim)
+            endif()
+        endif()
+        target_link_libraries(pz_m9_tests PRIVATE GTest::gtest_main)
+        target_compile_definitions(pz_m9_tests PRIVATE
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+            PZ_EXTERNAL_ASSETS_DIR="${CMAKE_CURRENT_BINARY_DIR}/external_assets"
+            PZ_TLS_DONOR_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+        )
+        pz_set_compiler_warnings(pz_m9_tests)
+        pz_configure_sanitizers(pz_m9_tests)
+        gtest_discover_tests(pz_m9_tests)
+    endif()
+
+    if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/m9_full_budget_compat_bench.cpp")
+        add_executable(pz_m9_benchmarks
+            benchmarks/m9_full_budget_compat_bench.cpp
+        )
+        add_dependencies(pz_m9_benchmarks pz_generated_shaders)
+        if(TARGET pz_m9_external_dxil)
+            add_dependencies(pz_m9_benchmarks pz_m9_external_dxil)
+        endif()
+        target_include_directories(pz_m9_benchmarks PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        target_link_libraries(pz_m9_benchmarks PRIVATE
+            pz_graphics
+            psapi
+        )
+        target_compile_definitions(pz_m9_benchmarks PRIVATE
+            PZ_EXTERNAL_ASSETS_DIR="${CMAKE_CURRENT_BINARY_DIR}/external_assets"
+        )
+        pz_set_compiler_warnings(pz_m9_benchmarks)
+        pz_configure_sanitizers(pz_m9_benchmarks)
     endif()
 endif()

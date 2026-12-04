@@ -18,6 +18,8 @@
    - `d3d12SDKLayers.dll` (D3D12 Debug Layer + GPU-Based Validation): `<System32>/d3d12SDKLayers.dll` (`Present`)
    - **Critical SDK `10.0.22621.0` Header Fact:** `<d3d12.h>` in `10.0.22621.0` defines `ID3D12DeviceRemovedExtendedDataSettings1` / `ID3D12DeviceRemovedExtendedData2` (DRED 1.2) and `D3D12_FEATURE_D3D12_OPTIONS12`/`13`/`19`, **but predates `D3D12_HEAP_TYPE_GPU_UPLOAD` (`= 5`) and `D3D12_FEATURE_D3D12_OPTIONS16` (`= 45`)**. Guard with `#ifndef` and define the documented Microsoft ABI constants (`kD3d12FeatureOptions16 = static_cast<D3D12_FEATURE>(45)`, `struct D3d12Options16Compat { BOOL DynamicDepthBiasSupported; BOOL GPUUploadHeapSupported; }`, `kD3d12HeapTypeGpuUpload = static_cast<D3D12_HEAP_TYPE>(5)`). Probe `CheckFeatureSupport` dynamically at runtime and handle `E_INVALIDARG` / `FALSE` cleanly!
    - **Hardware GPU Execution Note:** Executing D3D12 hardware tests and benchmarks requires direct access to the local GPU adapter.
+   - **NEVER** read/write/stage/revert `.github/**`, `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, or `SUPPORT.md`. Keep `project governance documentation` and all M1–M4 runtime headers/sources untouched (`0` diffs in `include/pz/{core,platform,memory,exec,kernel}/` and `src/{core,platform,memory,exec,kernel}/`).
+
 ### 1.3 Disjoint File & Build Directory Ownership Matrix
 
 | Worker | Model | Owned Paths (Write Access) | Isolated Build Directories |

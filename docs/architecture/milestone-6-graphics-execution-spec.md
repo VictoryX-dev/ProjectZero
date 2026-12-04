@@ -13,6 +13,10 @@
 
 ## 1. Repository Coexistence & Disjoint File Ownership
 
+
+| Worker | Model | Owned Paths (Write Access) | Isolated Build Directories |
+| :--- | :--- | :--- | :--- |
+
 ---
 
 ## 2. Core Architectural Decisions (`ADR-027`–`ADR-031` & M5 Benchmark Correction)

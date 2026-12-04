@@ -7,7 +7,7 @@ namespace pz::core {
 
 namespace {
 
-constexpr std::array<CompatibilityFeatureEntry, 43> kCompatibilityMatrix{{
+constexpr std::array<CompatibilityFeatureEntry, 48> kCompatibilityMatrix{{
     // --- CpuExecutionAndAbi ---
     {
         .id = "exec.win64_native_abi",
@@ -86,11 +86,11 @@ constexpr std::array<CompatibilityFeatureEntry, 43> kCompatibilityMatrix{{
     {
         .id = "pe.delay_imports",
         .domain = CompatibilityDomain::PeModuleLoader,
-        .feature_name = "PE Delay-Load Import Directory",
-        .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
+        .feature_name = "PE Delay-Load Import Directory (Eager W^X Opt-In Binding)",
+        .support_level = CompatibilitySupportLevel::SupportedWithConstraints,
         .rejection_category = ErrorCategory::UnsupportedFeature,
-        .notes = "All imports must be eagerly bound through deny-by-default HostImportRegistry.",
-        .verified_by_test = "pz_exec_tests: PeParserTest.UnsupportedFeatureMatrixDetection",
+        .notes = "Rejected by default; when ModuleLoadOptions::allow_delay_imports=true, eagerly resolves and writes delay-IAT slots during Phase 1 W^X staging (ADR-045).",
+        .verified_by_test = "pz_m9_tests: M9PeDelayForwardWin32Test.*",
     },
     {
         .id = "pe.ordinal_imports",
@@ -104,11 +104,20 @@ constexpr std::array<CompatibilityFeatureEntry, 43> kCompatibilityMatrix{{
     {
         .id = "pe.forwarded_exports",
         .domain = CompatibilityDomain::PeModuleLoader,
-        .feature_name = "PE Forwarded Exports",
-        .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
-        .rejection_category = ErrorCategory::UnsupportedFeature,
-        .notes = "Export targets must resolve directly inside the loaded module image.",
-        .verified_by_test = "pz_exec_tests: PeParserTest.UnsupportedFeatureMatrixDetection",
+        .feature_name = "PE Forwarded Exports (Transitive Depth <= 8 with Cycle Detection)",
+        .support_level = CompatibilitySupportLevel::SupportedWithConstraints,
+        .rejection_category = ErrorCategory::InvalidArgument,
+        .notes = "Rejected by default; when ModuleLoadOptions::allow_forwarded_exports=true, resolves DLL.Symbol and DLL.#Ordinal forwarders up to depth 8 with cycle rejection (ADR-045).",
+        .verified_by_test = "pz_m9_tests: M9PeDelayForwardWin32Test.*",
+    },
+    {
+        .id = "pe.win32_ucrt_xinput_shim_abi",
+        .domain = CompatibilityDomain::PeModuleLoader,
+        .feature_name = "Budgeted & Sandboxed Win32 / UCRT / XInput Shim ABI",
+        .support_level = CompatibilitySupportLevel::SupportedWithConstraints,
+        .rejection_category = ErrorCategory::PermissionDenied,
+        .notes = "Routes KERNEL32/KERNELBASE/ucrtbase/VCRUNTIME140/XInput1_4 calls to GuestVaManager, KernelRuntime, SandboxedFileSystem (assets/), SaveContainerService (saves/), and InputService (ADR-045).",
+        .verified_by_test = "pz_m9_tests: M9PeDelayForwardWin32Test.*",
     },
     {
         .id = "pe.relocations_dir64",
@@ -229,11 +238,29 @@ constexpr std::array<CompatibilityFeatureEntry, 43> kCompatibilityMatrix{{
     {
         .id = "gfx.pzsh_shader_ir_and_dxil",
         .domain = CompatibilityDomain::GraphicsD3d12,
-        .feature_name = "Clean-Room PZSH Shader IR (VS/PS/CS) -> Live In-Process Signed SM 6.0 DXIL",
+        .feature_name = "Clean-Room PZSH Shader IR (VS/PS/CS) -> Live In-Process Signed SM 6.0/6.6 DXIL",
         .support_level = CompatibilitySupportLevel::Supported,
         .rejection_category = ErrorCategory::UnsupportedFeature,
         .notes = "Structural IR verification, reflection, PipelineReconstructor, dynamic dxil.dll+dxcompiler.dll IDxcCompiler3 (-WX -Ges -O3), 128-bit IR cache (ADR-037).",
         .verified_by_test = "pz_m8_tests: M8ShaderIrAndPipelineTest.*",
+    },
+    {
+        .id = "gfx.external_dxil_and_sm66_bindless",
+        .domain = CompatibilityDomain::GraphicsD3d12,
+        .feature_name = "External Precompiled DXIL Ingestion (IDxcValidator + PSV0) & SM 6.6 Bindless",
+        .support_level = CompatibilitySupportLevel::Supported,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Validates external DXBC/DXIL (including -Qstrip_reflect), supports ResourceDescriptorHeap[]/SamplerDescriptorHeap[] and NonUniformResourceIndex (ADR-043).",
+        .verified_by_test = "pz_m9_tests: M9DxilBindlessTiledDiffTest.*",
+    },
+    {
+        .id = "gfx.morton_tiled_and_reserved_resources",
+        .domain = CompatibilityDomain::GraphicsD3d12,
+        .feature_name = "64 KiB 2D Morton Detiling, 16-Bit Packed Conversion & D3D12 Reserved Tiled Resources",
+        .support_level = CompatibilitySupportLevel::Supported,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Supports Standard64KB_MortonTiled (RGBA8/RGBA16F/BC1/BC7), B5G6R5/B5G5R5A1/B4G4R4A4 conversion, and CreateReservedResource+UpdateTileMappings (ADR-044).",
+        .verified_by_test = "pz_m9_tests: M9DxilBindlessTiledDiffTest.*",
     },
     {
         .id = "gfx.unsupported_shader_stages_or_opcodes",
@@ -366,11 +393,29 @@ constexpr std::array<CompatibilityFeatureEntry, 43> kCompatibilityMatrix{{
     {
         .id = "services.audio_48khz_mixer",
         .domain = CompatibilityDomain::SystemServices,
-        .feature_name = "48 kHz Stereo 32-Voice AudioService (Deterministic & Optional WASAPI Shared)",
+        .feature_name = "48 kHz 32-Voice AudioService (5.1/7.1 Downmix, IMA-ADPCM, 3D Spatial & Optional WASAPI)",
         .support_level = CompatibilitySupportLevel::Supported,
         .rejection_category = ErrorCategory::None,
-        .notes = "Bounded lock-ordered ring mixer, [-1, +1] clamp, clean fallback to NullDeterministic when headless (ADR-036).",
-        .verified_by_test = "pz_m7_tests: ServicesAndPacingTest.*",
+        .notes = "Bounded lock-ordered ring mixer, ITU-R BS.775 5.1/7.1 downmixing, IMA-ADPCM 4:1 codec, 3D spatial panning, zero hot-path allocs (ADR-036, ADR-046).",
+        .verified_by_test = "pz_m9_tests: M9SpatialAdpcmAudioTest.*",
+    },
+    {
+        .id = "services.audio_xma2_proprietary",
+        .domain = CompatibilityDomain::SystemServices,
+        .feature_name = "Proprietary Hardware XMA2 Audio Bitstreams",
+        .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Deterministically rejected with UnsupportedResourceFormatOrLayout diagnostic; use PCM float32 or IMA-ADPCM (ADR-046).",
+        .verified_by_test = "pz_m9_tests: M9SpatialAdpcmAudioTest.*",
+    },
+    {
+        .id = "services.external_app_8stage_gate",
+        .domain = CompatibilityDomain::SystemServices,
+        .feature_name = "8-Stage External Untailored Application Compatibility Gate",
+        .support_level = CompatibilitySupportLevel::Supported,
+        .rejection_category = ErrorCategory::InvalidState,
+        .notes = "Validates zero-pz-header external .exe + /DELAYLOAD + forwarder DLL + offline SM 6.6 .dxil across Stages 1..8 with 0 fallbacks (ADR-048).",
+        .verified_by_test = "pz_m9_tests: M9FullBudgetAnd8StageGateTest.*",
     },
     {
         .id = "services.system_info",

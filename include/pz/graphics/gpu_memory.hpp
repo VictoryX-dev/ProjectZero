@@ -22,7 +22,7 @@ struct GpuMemoryConfig {
     std::uint64_t default_placed_heap_size_bytes{64ULL * 1024ULL * 1024ULL};
     std::uint64_t upload_ring_capacity_bytes{32ULL * 1024ULL * 1024ULL};
     bool enable_gpu_upload_heap{true};
-    std::uint32_t max_placed_heaps{128u};
+    std::uint32_t max_placed_heaps{256u};
 };
 
 struct GpuBufferDesc {
@@ -106,6 +106,16 @@ struct GpuHeapFragmentationStats {
     double external_fragmentation_ratio{0.0};
 };
 
+// ADR-047: Explicit accounting separating logical placed-heap residency from live OS/DXGI
+// local/non-local usage and WDDM/driver metadata overhead.
+struct ResidencyOverheadBreakdown {
+    std::uint64_t logical_resident_placed_heap_bytes{0};
+    std::uint64_t non_placed_committed_gpu_bytes{0};
+    std::uint64_t actual_dxgi_local_usage_bytes{0};
+    std::uint64_t actual_dxgi_non_local_usage_bytes{0};
+    std::uint64_t driver_and_metadata_overhead_bytes{0};
+};
+
 struct GpuMemoryMetrics {
     std::uint64_t persistent_heap_reserved_bytes{0};
     std::uint64_t placed_in_use_bytes{0};
@@ -155,12 +165,19 @@ public:
     [[nodiscard]] core::Status make_resource_resident(GpuResourceId id) noexcept;
     [[nodiscard]] core::Status evict_resource(GpuResourceId id) noexcept;
 
-    // Heap-level residency primitives for multi-heap GpuResidencyManager (ADR-033).
+    // Heap-level residency & tiled-resource primitives (ADR-033, ADR-044).
     [[nodiscard]] core::Status make_heap_resident(GpuHeapId heap_id) noexcept;
     [[nodiscard]] core::Status evict_heap(GpuHeapId heap_id) noexcept;
     [[nodiscard]] bool is_heap_resident(GpuHeapId heap_id) const noexcept;
     [[nodiscard]] std::vector<GpuHeapId> active_placed_heaps() const;
     [[nodiscard]] std::size_t placed_heap_count() const noexcept;
+    [[nodiscard]] ID3D12Heap* native_heap(GpuHeapId heap_id) const noexcept;
+    [[nodiscard]] core::Result<GpuHeapId> create_tile_pool_heap(
+        std::uint64_t size_bytes,
+        bool allow_textures = true) noexcept;
+    [[nodiscard]] core::Status retire_tile_pool_heap(
+        GpuHeapId heap_id,
+        std::span<const memory::FenceDependency> deps = {}) noexcept;
 
     // Creates a placed buffer aliasing the exact physical [heap, offset] range of an
     // existing placed buffer (for explicit D3D12 Aliasing barrier verification).
@@ -196,6 +213,8 @@ public:
     [[nodiscard]] GpuHeapFragmentationStats fragmentation_stats() const noexcept;
     [[nodiscard]] memory::MemoryFootprintSnapshot memory_footprint(
         std::uint64_t resident_gpu_heap_bytes = 0) const noexcept;
+    [[nodiscard]] ResidencyOverheadBreakdown residency_overhead_breakdown(
+        std::uint64_t logical_resident_placed_heap_bytes = 0) const noexcept;
 
     // Must be called after GPU idle + retirement poll so all D3D12 heaps/resources drop cleanly.
     void shutdown() noexcept;

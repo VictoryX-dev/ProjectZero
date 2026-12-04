@@ -50,6 +50,9 @@ struct RootParamDesc {
     std::uint32_t register_space{0};
     std::uint32_t count{1};  // num 32-bit values for Constants32Bit, or descriptor count for Table
     ShaderVisibility visibility{ShaderVisibility::All};
+    // Milestone 9 (ADR-043): Root Signature 1.1 bindless descriptor table flags.
+    bool unbounded_descriptor_table{false};
+    bool volatile_descriptors{false};
 };
 
 struct StaticSamplerDesc {
@@ -67,6 +70,11 @@ struct RootSignatureDesc {
     std::vector<StaticSamplerDesc> static_samplers{};
     bool allow_input_assembler{true};
     std::string debug_name{};
+    // Milestone 9 (ADR-043): SM 6.6 dynamic heap indexing root signature flags:
+    //   0x400 = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+    //   0x800 = D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+    bool cbv_srv_uav_heap_directly_indexed{false};
+    bool sampler_heap_directly_indexed{false};
 };
 
 struct InputElementDesc {

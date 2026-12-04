@@ -154,6 +154,8 @@ Executed `msvc-release/pz_m8_benchmarks.exe` (`BENCH_EXIT=0`) independently and 
 ## 7. Regression & Ownership Isolation Audit (`git diff v0.7.0-scale-compatibility`)
 
 - `[VERIFIED]` **Zero M1–M7 Test Weakening:** `git diff --name-status v0.7.0-scale-compatibility` confirmed **0 modifications** to any M1–M7 test source file (`tests/core/`, `tests/memory/`, `tests/exec/*.cpp`, `tests/kernel/`, `tests/graphics/`, `tests/m7/`).
+- `[VERIFIED]` **Verifier Read-Only Discipline:** independent verification authored exclusively [milestone-8-verification.md](../verification/milestone-8-verification.md), [milestone-8-multigb-endurance.json](../benchmarks/milestone-8-multigb-endurance.json), and isolated `build/msvc-*` build directories.
+
 ---
 
 ## 8. Final Sign-Off

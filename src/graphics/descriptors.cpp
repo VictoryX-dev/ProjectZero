@@ -887,6 +887,53 @@ core::Status DescriptorSystem::retire_persistent_gpu_range(
     return {};
 }
 
+core::Result<std::uint32_t> DescriptorSystem::resolve_gpu_heap_index(
+    DescriptorHeapKind kind,
+    const GpuDescriptorTableHandle& table,
+    std::uint32_t slot_offset) const noexcept {
+    if (!impl_ || !table.is_valid() || slot_offset >= table.count) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "invalid GpuDescriptorTableHandle or slot_offset for SM 6.6 heap index resolution"));
+    }
+    ShaderVisibleHeap* sv = impl_->shader_heap(kind);
+    if (sv == nullptr || !sv->heap) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "resolve_gpu_heap_index requires CbvSrvUav or Sampler shader-visible heap"));
+    }
+
+    std::lock_guard lock(sv->mutex);
+    const std::uint64_t total_cap =
+        static_cast<std::uint64_t>(sv->persistent_cap) + static_cast<std::uint64_t>(sv->ring_cap);
+    const std::uint64_t abs_idx =
+        static_cast<std::uint64_t>(table.base_index) + static_cast<std::uint64_t>(slot_offset);
+    if (abs_idx >= total_cap) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfBounds,
+            "resolved GPU descriptor heap index exceeds heap capacity"));
+    }
+
+    const std::uint64_t expected_gpu_ptr =
+        sv->gpu_start.ptr + static_cast<UINT64>(table.base_index) * static_cast<UINT64>(sv->stride);
+    if (table.gpu_handle_ptr != expected_gpu_ptr) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState,
+            "GpuDescriptorTableHandle does not belong to this shader-visible heap"));
+    }
+
+    if (table.base_index < sv->persistent_cap) {
+        const auto it = sv->persistent_active.find(table.generation);
+        if (it == sv->persistent_active.end() || it->second.retired ||
+            it->second.offset != table.base_index || slot_offset >= it->second.count) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidState,
+                "stale or retired persistent GpuDescriptorTableHandle"));
+        }
+    }
+    return static_cast<std::uint32_t>(abs_idx);
+}
+
 core::Result<GpuDescriptorTableHandle> DescriptorSystem::publish_transient_table(
     DescriptorHeapKind kind,
     std::span<const CpuDescriptorHandle> src_handles,

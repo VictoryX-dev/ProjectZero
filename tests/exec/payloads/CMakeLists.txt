@@ -154,3 +154,45 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/payload_m8_complex_app.c"
         )
     endif()
 endif()
+
+# Milestone 9 untailored external application (zero pz_* headers, /DELAYLOAD + forwarder + .tls)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external_app/external_render_bridge.c"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external_app/external_forwarder_api.c"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external_app/external_untailored_app.c")
+    pz_add_freestanding_payload(external_render_bridge
+        external_app/external_render_bridge.c
+        external_app/external_render_bridge.def
+    )
+    pz_add_freestanding_payload(external_forwarder_api
+        external_app/external_forwarder_api.c
+        external_app/external_forwarder_api.def
+    )
+    target_link_libraries(external_forwarder_api PRIVATE external_render_bridge)
+
+    pz_add_freestanding_payload(xinput1_4_stub
+        external_app/xinput1_4_stub.c
+        external_app/xinput1_4_stub.def
+    )
+    set_target_properties(xinput1_4_stub PROPERTIES OUTPUT_NAME "XInput1_4")
+
+    add_executable(external_untailored_app
+        external_app/external_untailored_app.c
+    )
+    set_target_properties(external_untailored_app PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/payloads"
+        OUTPUT_NAME "external_untailored_app"
+    )
+    target_link_libraries(external_untailored_app PRIVATE
+        kernel32
+        xinput1_4_stub
+        external_forwarder_api
+    )
+    if(MSVC)
+        target_compile_options(external_untailored_app PRIVATE
+            $<$<COMPILE_LANGUAGE:C,CXX>:/W4 /WX /GS- /Zl /Gy /Oi /O2 /Gd>
+        )
+        target_link_options(external_untailored_app PRIVATE
+            /NODEFAULTLIB /ENTRY:ext_app_exe_entry /INCREMENTAL /DYNAMICBASE /HIGHENTROPYVA /GUARD:NO /MANIFEST:NO /SUBSYSTEM:CONSOLE /DELAYLOAD:external_forwarder_api.dll
+        )
+    endif()
+endif()

@@ -3,12 +3,15 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "pz/core/error.hpp"
+#include "pz/graphics/dxil_ingestion.hpp"
 #include "pz/graphics/graphics_runtime.hpp"
 #include "pz/graphics/pipeline_cache.hpp"
 #include "pz/graphics/shader_translation.hpp"
+#include "pz/graphics/tiled_textures.hpp"
 
 namespace pz::graphics {
 
@@ -55,6 +58,19 @@ public:
     [[nodiscard]] static core::Result<DifferentialSuiteReport> run_full_suite(
         GraphicsRuntime& runtime,
         ShaderTranslator& translator,
+        std::uint32_t width = 256u,
+        std::uint32_t height = 256u,
+        bool test_command_ir = true) noexcept;
+
+    // Milestone 9 External SM 6.6 Bindless, NonUniformResourceIndex, Morton-Detiled +
+    // Native D3D12 Reserved Tiled Textures & Placed Aliasing differential suite (ADR-043/044).
+    // If external_shader_dir is non-empty, loads precompiled offline .dxil files from disk;
+    // otherwise compiles shaders/m9_external_bindless_sm66.hlsl via SM 6.6 DXC and ingests.
+    [[nodiscard]] static core::Result<DifferentialSuiteReport> run_m9_bindless_and_tiled_suite(
+        GraphicsRuntime& runtime,
+        ExternalDxilIngestor& ingestor,
+        TiledTextureManager& tiled_mgr,
+        std::string_view external_shader_dir = {},
         std::uint32_t width = 256u,
         std::uint32_t height = 256u,
         bool test_command_ir = true) noexcept;

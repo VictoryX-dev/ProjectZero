@@ -155,6 +155,8 @@ Executed `msvc-release/pz_m7_benchmarks.exe` and `msvc-release/pz_exec_benchmark
 ## 7. Regression & Ownership Isolation Audit (`git diff v0.6.0-graphics-execution`)
 
 - `[VERIFIED]` **Zero M1–M6 Test Weakening:** `git diff --name-status v0.6.0-graphics-execution` confirmed **0 modifications** to any M1–M6 test source files (`tests/core/`, `tests/memory/`, `tests/exec/*.cpp`, `tests/kernel/`, `tests/graphics/`).
+- `[VERIFIED]` **Verifier Read-Only Discipline:** independent verification authored exclusively [milestone-7-verification.md](../verification/milestone-7-verification.md), [milestone-7-heavy-endurance.json](../benchmarks/milestone-7-heavy-endurance.json), and isolated `build/msvc-*` build directories.
+
 ---
 
 ## 8. Final Sign-Off

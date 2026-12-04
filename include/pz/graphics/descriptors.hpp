@@ -180,6 +180,13 @@ public:
         const GpuDescriptorTableHandle& handle,
         std::span<const memory::FenceDependency> fence_deps) noexcept;
 
+    // Milestone 9 (ADR-043): Resolves a generation- and bounds-validated shader-visible
+    // heap index for SM 6.6 ResourceDescriptorHeap[idx] / SamplerDescriptorHeap[idx].
+    [[nodiscard]] core::Result<std::uint32_t> resolve_gpu_heap_index(
+        DescriptorHeapKind kind,
+        const GpuDescriptorTableHandle& table,
+        std::uint32_t slot_offset = 0) const noexcept;
+
     // Shader-visible Submission Transient Ring Region (reclaimed strictly by multi-queue fence
     // watermarks; returns OutOfMemory on exhaustion — NEVER overwrites live GPU descriptors!).
     [[nodiscard]] core::Result<GpuDescriptorTableHandle> publish_transient_table(

@@ -270,8 +270,14 @@ core::Status parse_exports(
 
             const bool forwarded =
                 (fn_rva.value() >= exp_start && static_cast<std::uint64_t>(fn_rva.value()) < exp_end);
+            std::string fwd_target{};
             if (forwarded) {
                 img.features.has_forwarded_exports = true;
+                auto fwd_str = read_rva_cstr(img, file_bytes, fn_rva.value());
+                if (!fwd_str.has_value()) {
+                    return std::unexpected(fwd_str.error());
+                }
+                fwd_target = std::move(fwd_str.value());
             } else if (fn_rva.value() >= img.size_of_image) {
                 return std::unexpected(core::Error::make(
                     core::ErrorCategory::OutOfBounds, "PE export target RVA exceeds SizeOfImage"));
@@ -283,6 +289,7 @@ core::Status parse_exports(
                 .ordinal = static_cast<std::uint16_t>(base_ord.value() + ord_idx.value()),
                 .target_rva = Rva{fn_rva.value()},
                 .is_forwarded = forwarded,
+                .forwarder_target = std::move(fwd_target),
             });
         }
     }
@@ -302,8 +309,14 @@ core::Status parse_exports(
         }
         const bool forwarded =
             (fn_rva.value() >= exp_start && static_cast<std::uint64_t>(fn_rva.value()) < exp_end);
+        std::string fwd_target{};
         if (forwarded) {
             img.features.has_forwarded_exports = true;
+            auto fwd_str = read_rva_cstr(img, file_bytes, fn_rva.value());
+            if (!fwd_str.has_value()) {
+                return std::unexpected(fwd_str.error());
+            }
+            fwd_target = std::move(fwd_str.value());
         } else if (fn_rva.value() >= img.size_of_image) {
             return std::unexpected(core::Error::make(
                 core::ErrorCategory::OutOfBounds, "PE ordinal export target RVA exceeds SizeOfImage"));
@@ -313,6 +326,7 @@ core::Status parse_exports(
             .ordinal = static_cast<std::uint16_t>(base_ord.value() + f),
             .target_rva = Rva{fn_rva.value()},
             .is_forwarded = forwarded,
+            .forwarder_target = std::move(fwd_target),
         });
     }
 
@@ -850,6 +864,123 @@ core::Status parse_load_config(
     return core::Status{};
 }
 
+core::Status parse_delay_imports(
+    ParsedPeImage& img,
+    std::span<const std::byte> file_bytes) {
+    const auto& dir = img.data_directories[kDirDelayImport];
+    if (dir.empty()) {
+        return core::Status{};
+    }
+    img.features.has_delay_imports = true;
+    if (dir.size < 32u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "PE delay-import directory truncated"));
+    }
+
+    const auto desc_base_off =
+        rva_to_file_offset(img, file_bytes.size(), dir.virtual_address.value, dir.size);
+    if (!desc_base_off.has_value()) {
+        return std::unexpected(desc_base_off.error());
+    }
+
+    const std::uint32_t max_descs = std::min<std::uint32_t>(dir.size / 32u, kMaxImportModules);
+    std::size_t total_symbols = 0;
+
+    for (std::uint32_t d = 0; d < max_descs; ++d) {
+        const std::uint64_t off = desc_base_off.value() + (static_cast<std::uint64_t>(d) * 32ULL);
+        const auto attrs = read_pod<std::uint32_t>(file_bytes, off + 0u);
+        const auto name_rva = read_pod<std::uint32_t>(file_bytes, off + 4u);
+        const auto iat_rva = read_pod<std::uint32_t>(file_bytes, off + 12u);
+        const auto int_rva = read_pod<std::uint32_t>(file_bytes, off + 16u);
+        if (!attrs || !name_rva || !iat_rva || !int_rva) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::OutOfBounds, "failed to read PE delay-import descriptor"));
+        }
+        if (name_rva.value() == 0u && iat_rva.value() == 0u && int_rva.value() == 0u) {
+            break;
+        }
+        // Only RVA-based delay descriptors (dlattrRva == 1) are valid in PE32+ x64.
+        if ((attrs.value() & 1u) == 0u) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::UnsupportedFeature,
+                "legacy VA-based PE delay-import descriptors (dlattrRva == 0) are unsupported"));
+        }
+        if (name_rva.value() == 0u || iat_rva.value() == 0u || int_rva.value() == 0u) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument,
+                "PE delay-import descriptor missing DLL name, rvaIAT, or rvaINT"));
+        }
+
+        auto mod_name = read_rva_cstr(img, file_bytes, name_rva.value());
+        if (!mod_name.has_value()) {
+            return std::unexpected(mod_name.error());
+        }
+
+        PeDelayImportModule mod{};
+        mod.attributes = attrs.value();
+        mod.module_name = std::move(mod_name.value());
+        mod.iat_rva = Rva{iat_rva.value()};
+        mod.int_rva = Rva{int_rva.value()};
+
+        constexpr std::uint32_t kMaxDelayImportSymbols = 4096u;
+        for (std::uint32_t t = 0; t < kMaxDelayImportSymbols; ++t) {
+            const auto thunk_rva_res =
+                core::checked_add<std::uint64_t>(int_rva.value(), static_cast<std::uint64_t>(t) * 8ULL);
+            const auto iat_slot_res =
+                core::checked_add<std::uint64_t>(iat_rva.value(), static_cast<std::uint64_t>(t) * 8ULL);
+            if (!thunk_rva_res || !iat_slot_res ||
+                thunk_rva_res.value() > 0xFFFFFFFFULL || iat_slot_res.value() > 0xFFFFFFFFULL) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::OutOfBounds, "PE delay-import thunk RVA overflow"));
+            }
+
+            const auto thunk_foff = rva_to_file_offset(
+                img, file_bytes.size(), static_cast<std::uint32_t>(thunk_rva_res.value()), 8u);
+            if (!thunk_foff.has_value()) {
+                return std::unexpected(thunk_foff.error());
+            }
+            const auto thunk = read_pod<std::uint64_t>(file_bytes, thunk_foff.value());
+            if (!thunk) {
+                return std::unexpected(thunk.error());
+            }
+            if (thunk.value() == 0ULL) {
+                break;
+            }
+
+            if (++total_symbols > kMaxDelayImportSymbols) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::InvalidArgument, "PE delay-import symbol count exceeds cap"));
+            }
+
+            PeImportSymbol sym{};
+            sym.iat_rva = Rva{static_cast<std::uint32_t>(iat_slot_res.value())};
+            constexpr std::uint64_t kOrdinalFlag64 = 0x8000'0000'0000'0000ULL;
+            if ((thunk.value() & kOrdinalFlag64) != 0ULL) {
+                sym.by_ordinal = true;
+                sym.ordinal = static_cast<std::uint16_t>(thunk.value() & 0xFFFFULL);
+                img.features.has_ordinal_imports = true;
+            } else {
+                const std::uint64_t ibn_rva = thunk.value() & 0x7FFF'FFFFULL;
+                if (ibn_rva + 2ULL >= img.size_of_image) {
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::OutOfBounds,
+                        "PE delay-import IMAGE_IMPORT_BY_NAME RVA out of bounds"));
+                }
+                auto sym_name = read_rva_cstr(img, file_bytes, static_cast<std::uint32_t>(ibn_rva + 2ULL));
+                if (!sym_name.has_value()) {
+                    return std::unexpected(sym_name.error());
+                }
+                sym.name = std::move(sym_name.value());
+            }
+            mod.symbols.push_back(std::move(sym));
+        }
+
+        img.delay_imports.push_back(std::move(mod));
+    }
+
+    return core::Status{};
+}
+
 }  // namespace
 
 core::Result<ParsedPeImage> parse_pe_image(std::span<const std::byte> file_bytes) noexcept {
@@ -1122,17 +1253,18 @@ core::Result<ParsedPeImage> parse_pe_image(std::span<const std::byte> file_bytes
         if (const auto st = parse_load_config(img, file_bytes); !st.has_value()) {
             return std::unexpected(st.error());
         }
-
-        if (!img.data_directories[kDirDelayImport].empty()) {
-            img.features.has_delay_imports = true;
+        if (const auto st = parse_delay_imports(img, file_bytes); !st.has_value()) {
+            return std::unexpected(st.error());
         }
+
         if (!img.data_directories[kDirClrRuntime].empty()) {
             img.features.has_clr_runtime = true;
         }
 
         // Evaluate execution feature support matrix cleanly and deterministically.
-        // M3 regression guard: keep supported_for_execution == false for ordinal imports,
-        // while marking supported_with_extended_loader == true when only ordinal imports are present.
+        // M3 regression guard: keep supported_for_execution == false for delay imports,
+        // forwarded exports, and ordinal imports, while marking supported_with_extended_loader == true
+        // so opt-in ModuleLoadOptions can load and bind them safely (ADR-039, ADR-045).
         if (img.features.has_wx_section) {
             img.features.supported_for_execution = false;
             img.features.supported_with_extended_loader = false;
@@ -1150,12 +1282,12 @@ core::Result<ParsedPeImage> parse_pe_image(std::span<const std::byte> file_bytes
                     : img.tls.tls_rejection_reason;
         } else if (img.features.has_delay_imports) {
             img.features.supported_for_execution = false;
-            img.features.supported_with_extended_loader = false;
-            img.features.unsupported_reason = "PE delay-load imports are unsupported";
+            img.features.supported_with_extended_loader = true;
+            img.features.unsupported_reason = "PE delay-load imports require allow_delay_imports=true";
         } else if (img.features.has_forwarded_exports) {
             img.features.supported_for_execution = false;
-            img.features.supported_with_extended_loader = false;
-            img.features.unsupported_reason = "PE forwarded exports are unsupported";
+            img.features.supported_with_extended_loader = true;
+            img.features.unsupported_reason = "PE forwarded exports require allow_forwarded_exports=true";
         } else if (img.features.has_ordinal_imports) {
             img.features.supported_for_execution = false;
             img.features.supported_with_extended_loader = true;

@@ -162,6 +162,8 @@ void set_debug_name_utf8(ID3D12Object* obj, std::string_view name) noexcept {
 [[nodiscard]] std::uint64_t hash_root_signature_desc(const RootSignatureDesc& desc) noexcept {
     DualHash128 h{};
     h.feed_pod(desc.allow_input_assembler);
+    h.feed_pod(desc.cbv_srv_uav_heap_directly_indexed);
+    h.feed_pod(desc.sampler_heap_directly_indexed);
     const std::uint64_t pc = desc.params.size();
     h.feed_pod(pc);
     for (const auto& p : desc.params) {
@@ -170,6 +172,8 @@ void set_debug_name_utf8(ID3D12Object* obj, std::string_view name) noexcept {
         h.feed_pod(p.register_space);
         h.feed_pod(p.count);
         h.feed_pod(p.visibility);
+        h.feed_pod(p.unbounded_descriptor_table);
+        h.feed_pod(p.volatile_descriptors);
     }
     const std::uint64_t sc = desc.static_samplers.size();
     h.feed_pod(sc);
@@ -981,66 +985,31 @@ core::Result<RootSignatureHandle> PipelineCache::create_root_signature(
             core::ErrorCategory::InvalidState, "PipelineCache is not initialized"));
     }
 
-    std::vector<D3D12_ROOT_PARAMETER> params{};
-    std::vector<D3D12_DESCRIPTOR_RANGE> ranges{};
-    std::vector<D3D12_STATIC_SAMPLER_DESC> samplers{};
-    try {
-        // Pre-reserve ranges so pointers inside D3D12_ROOT_PARAMETER stay valid!
-        ranges.reserve(desc.params.size());
-        params.reserve(desc.params.size());
-        for (const auto& p : desc.params) {
-            D3D12_ROOT_PARAMETER rp{};
-            rp.ShaderVisibility = to_d3d_visibility(p.visibility);
-            switch (p.kind) {
-                case RootParamKind::Constants32Bit:
-                    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-                    rp.Constants.ShaderRegister = p.shader_register;
-                    rp.Constants.RegisterSpace = p.register_space;
-                    rp.Constants.Num32BitValues = p.count;
-                    break;
-                case RootParamKind::Cbv:
-                    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-                    rp.Descriptor.ShaderRegister = p.shader_register;
-                    rp.Descriptor.RegisterSpace = p.register_space;
-                    break;
-                case RootParamKind::Srv:
-                    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-                    rp.Descriptor.ShaderRegister = p.shader_register;
-                    rp.Descriptor.RegisterSpace = p.register_space;
-                    break;
-                case RootParamKind::Uav:
-                    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-                    rp.Descriptor.ShaderRegister = p.shader_register;
-                    rp.Descriptor.RegisterSpace = p.register_space;
-                    break;
-                case RootParamKind::DescriptorTableSrv:
-                case RootParamKind::DescriptorTableUav:
-                case RootParamKind::DescriptorTableCbv:
-                case RootParamKind::DescriptorTableSampler: {
-                    D3D12_DESCRIPTOR_RANGE r{};
-                    if (p.kind == RootParamKind::DescriptorTableSrv) {
-                        r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-                    } else if (p.kind == RootParamKind::DescriptorTableUav) {
-                        r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-                    } else if (p.kind == RootParamKind::DescriptorTableCbv) {
-                        r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
-                    } else {
-                        r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
-                    }
-                    r.NumDescriptors = p.count;
-                    r.BaseShaderRegister = p.shader_register;
-                    r.RegisterSpace = p.register_space;
-                    r.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
-                    ranges.push_back(r);
-                    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-                    rp.DescriptorTable.NumDescriptorRanges = 1;
-                    rp.DescriptorTable.pDescriptorRanges = &ranges.back();
-                    break;
-                }
-            }
-            params.push_back(rp);
+    bool needs_v1_1 = desc.cbv_srv_uav_heap_directly_indexed || desc.sampler_heap_directly_indexed;
+    for (const auto& p : desc.params) {
+        if (p.unbounded_descriptor_table || p.volatile_descriptors) {
+            needs_v1_1 = true;
+            break;
         }
+    }
 
+    D3D12_ROOT_SIGNATURE_FLAGS rs_flags =
+        desc.allow_input_assembler
+            ? D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+            : D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    if (desc.cbv_srv_uav_heap_directly_indexed) {
+        rs_flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+    }
+    if (desc.sampler_heap_directly_indexed) {
+        rs_flags |= D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    }
+
+    std::vector<D3D12_STATIC_SAMPLER_DESC> samplers{};
+    ComPtr<ID3DBlob> serialized{};
+    ComPtr<ID3DBlob> error_blob{};
+    HRESULT shr = E_FAIL;
+
+    try {
         samplers.reserve(desc.static_samplers.size());
         for (const auto& s : desc.static_samplers) {
             D3D12_STATIC_SAMPLER_DESC sd{};
@@ -1068,24 +1037,153 @@ core::Result<RootSignatureHandle> PipelineCache::create_root_signature(
             sd.ShaderVisibility = to_d3d_visibility(s.visibility);
             samplers.push_back(sd);
         }
+
+        if (needs_v1_1) {
+            std::vector<D3D12_ROOT_PARAMETER1> params1{};
+            std::vector<D3D12_DESCRIPTOR_RANGE1> ranges1{};
+            ranges1.reserve(desc.params.size());
+            params1.reserve(desc.params.size());
+            for (const auto& p : desc.params) {
+                D3D12_ROOT_PARAMETER1 rp{};
+                rp.ShaderVisibility = to_d3d_visibility(p.visibility);
+                switch (p.kind) {
+                    case RootParamKind::Constants32Bit:
+                        rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                        rp.Constants.ShaderRegister = p.shader_register;
+                        rp.Constants.RegisterSpace = p.register_space;
+                        rp.Constants.Num32BitValues = p.count;
+                        break;
+                    case RootParamKind::Cbv:
+                        rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+                        rp.Descriptor.ShaderRegister = p.shader_register;
+                        rp.Descriptor.RegisterSpace = p.register_space;
+                        rp.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+                        break;
+                    case RootParamKind::Srv:
+                        rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                        rp.Descriptor.ShaderRegister = p.shader_register;
+                        rp.Descriptor.RegisterSpace = p.register_space;
+                        rp.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+                        break;
+                    case RootParamKind::Uav:
+                        rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+                        rp.Descriptor.ShaderRegister = p.shader_register;
+                        rp.Descriptor.RegisterSpace = p.register_space;
+                        rp.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+                        break;
+                    case RootParamKind::DescriptorTableSrv:
+                    case RootParamKind::DescriptorTableUav:
+                    case RootParamKind::DescriptorTableCbv:
+                    case RootParamKind::DescriptorTableSampler: {
+                        D3D12_DESCRIPTOR_RANGE1 r{};
+                        if (p.kind == RootParamKind::DescriptorTableSrv) {
+                            r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                        } else if (p.kind == RootParamKind::DescriptorTableUav) {
+                            r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+                        } else if (p.kind == RootParamKind::DescriptorTableCbv) {
+                            r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+                        } else {
+                            r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+                        }
+                        r.NumDescriptors = p.unbounded_descriptor_table ? UINT_MAX : p.count;
+                        r.BaseShaderRegister = p.shader_register;
+                        r.RegisterSpace = p.register_space;
+                        r.Flags = (p.volatile_descriptors || p.unbounded_descriptor_table)
+                                      ? D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                                      : D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+                        r.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+                        ranges1.push_back(r);
+                        rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                        rp.DescriptorTable.NumDescriptorRanges = 1;
+                        rp.DescriptorTable.pDescriptorRanges = &ranges1.back();
+                        break;
+                    }
+                }
+                params1.push_back(rp);
+            }
+
+            D3D12_VERSIONED_ROOT_SIGNATURE_DESC vdesc{};
+            vdesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+            vdesc.Desc_1_1.NumParameters = static_cast<UINT>(params1.size());
+            vdesc.Desc_1_1.pParameters = params1.empty() ? nullptr : params1.data();
+            vdesc.Desc_1_1.NumStaticSamplers = static_cast<UINT>(samplers.size());
+            vdesc.Desc_1_1.pStaticSamplers = samplers.empty() ? nullptr : samplers.data();
+            vdesc.Desc_1_1.Flags = rs_flags;
+
+            shr = D3D12SerializeVersionedRootSignature(&vdesc, &serialized, &error_blob);
+        } else {
+            std::vector<D3D12_ROOT_PARAMETER> params{};
+            std::vector<D3D12_DESCRIPTOR_RANGE> ranges{};
+            ranges.reserve(desc.params.size());
+            params.reserve(desc.params.size());
+            for (const auto& p : desc.params) {
+                D3D12_ROOT_PARAMETER rp{};
+                rp.ShaderVisibility = to_d3d_visibility(p.visibility);
+                switch (p.kind) {
+                    case RootParamKind::Constants32Bit:
+                        rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                        rp.Constants.ShaderRegister = p.shader_register;
+                        rp.Constants.RegisterSpace = p.register_space;
+                        rp.Constants.Num32BitValues = p.count;
+                        break;
+                    case RootParamKind::Cbv:
+                        rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+                        rp.Descriptor.ShaderRegister = p.shader_register;
+                        rp.Descriptor.RegisterSpace = p.register_space;
+                        break;
+                    case RootParamKind::Srv:
+                        rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                        rp.Descriptor.ShaderRegister = p.shader_register;
+                        rp.Descriptor.RegisterSpace = p.register_space;
+                        break;
+                    case RootParamKind::Uav:
+                        rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+                        rp.Descriptor.ShaderRegister = p.shader_register;
+                        rp.Descriptor.RegisterSpace = p.register_space;
+                        break;
+                    case RootParamKind::DescriptorTableSrv:
+                    case RootParamKind::DescriptorTableUav:
+                    case RootParamKind::DescriptorTableCbv:
+                    case RootParamKind::DescriptorTableSampler: {
+                        D3D12_DESCRIPTOR_RANGE r{};
+                        if (p.kind == RootParamKind::DescriptorTableSrv) {
+                            r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                        } else if (p.kind == RootParamKind::DescriptorTableUav) {
+                            r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+                        } else if (p.kind == RootParamKind::DescriptorTableCbv) {
+                            r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+                        } else {
+                            r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+                        }
+                        r.NumDescriptors = p.count;
+                        r.BaseShaderRegister = p.shader_register;
+                        r.RegisterSpace = p.register_space;
+                        r.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+                        ranges.push_back(r);
+                        rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                        rp.DescriptorTable.NumDescriptorRanges = 1;
+                        rp.DescriptorTable.pDescriptorRanges = &ranges.back();
+                        break;
+                    }
+                }
+                params.push_back(rp);
+            }
+
+            D3D12_ROOT_SIGNATURE_DESC rs_desc{};
+            rs_desc.NumParameters = static_cast<UINT>(params.size());
+            rs_desc.pParameters = params.empty() ? nullptr : params.data();
+            rs_desc.NumStaticSamplers = static_cast<UINT>(samplers.size());
+            rs_desc.pStaticSamplers = samplers.empty() ? nullptr : samplers.data();
+            rs_desc.Flags = rs_flags;
+
+            shr = D3D12SerializeRootSignature(
+                &rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &error_blob);
+        }
     } catch (const std::bad_alloc&) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::OutOfMemory, "failed to build root signature parameters"));
     }
 
-    D3D12_ROOT_SIGNATURE_DESC rs_desc{};
-    rs_desc.NumParameters = static_cast<UINT>(params.size());
-    rs_desc.pParameters = params.empty() ? nullptr : params.data();
-    rs_desc.NumStaticSamplers = static_cast<UINT>(samplers.size());
-    rs_desc.pStaticSamplers = samplers.empty() ? nullptr : samplers.data();
-    rs_desc.Flags = desc.allow_input_assembler
-                        ? D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-                        : D3D12_ROOT_SIGNATURE_FLAG_NONE;
-
-    ComPtr<ID3DBlob> serialized{};
-    ComPtr<ID3DBlob> error_blob{};
-    const HRESULT shr = D3D12SerializeRootSignature(
-        &rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &error_blob);
     if (FAILED(shr)) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::PlatformWin32,

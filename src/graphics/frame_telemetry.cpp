@@ -356,6 +356,11 @@ core::Status FrameTelemetryCollector::export_json(
                 << ", \"heap_largest_free_block_bytes\": " << s.heap_largest_free_block_bytes
                 << ", \"heap_ext_frag_ratio\": " << s.heap_external_fragmentation_ratio
                 << ", \"compat_diag_count\": " << s.compat_diagnostic_count
+                << ", \"logical_res_placed_bytes\": " << s.logical_resident_placed_heap_bytes
+                << ", \"non_placed_committed_bytes\": " << s.non_placed_committed_gpu_bytes
+                << ", \"dxgi_local_bytes\": " << s.actual_dxgi_local_usage_bytes
+                << ", \"dxgi_non_local_bytes\": " << s.actual_dxgi_non_local_usage_bytes
+                << ", \"driver_meta_overhead_bytes\": " << s.driver_and_metadata_overhead_bytes
                 << "}" << (i + 1u < recent.size() ? "," : "") << "\n";
         }
         ofs << "  ]\n";

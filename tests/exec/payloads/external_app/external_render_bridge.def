@@ -1,0 +1,8 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+LIBRARY external_render_bridge
+EXPORTS
+    ExtBridgeInit
+    ExtBridgeBuildMortonTexture
+    ExtBridgeEncodeImaAdpcm
+    ExtBridgeFnv1a64
+    ExtBridgeUpdateBindlessScene

@@ -76,6 +76,9 @@ enum class GuestTextureLayout : std::uint8_t {
     BlockCompressed4x4 = 1,
     ConsoleTiledUnsupported = 2,
     PlanarVideoUnsupported = 3,
+    // Milestone 9 (ADR-044): Standard 64 KiB Morton-swizzled texture layout (detiled cleanly
+    // into D3D12 linear/reserved textures; proprietary console swizzles remain rejected!).
+    Standard64KB_MortonTiled = 4,
 };
 
 // Numeric values for supported formats match documented DXGI_FORMAT enumerants.
@@ -121,6 +124,11 @@ enum class GuestTextureFormat : std::uint32_t {
     R16_TYPELESS = 53u,
     D16_UNORM = 55u,
 
+    // Supported Packed 16-bit Formats (ADR-044: deterministic software conversion -> RGBA8_UNORM)
+    B5G6R5_UNORM = 85u,
+    B5G5R5A1_UNORM = 86u,
+    B4G4R4A4_UNORM = 115u,
+
     // Deterministically rejected formats (ADR-038)
     NV12_UNSUPPORTED = 103u,
     P010_UNSUPPORTED = 104u,
@@ -145,6 +153,7 @@ struct FormatCompatibilityInfo {
     bool supported{false};
     std::string_view name{};
     std::string_view rejection_reason{};
+    bool requires_software_conversion{false};
 };
 
 struct BlockTextureFootprint {

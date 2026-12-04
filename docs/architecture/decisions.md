@@ -586,3 +586,76 @@
   - *Claiming retail Xbox game compatibility from clean-room synthetic `.exe` execution:* Strictly prohibited (`ADR-007`).
 - **Invariants:** Every gate records pass/fail, duration, memory breakdown, and diagnostic counts; failure at Gate $N$ halts progression to Gate $N+1$ deterministically.
 - **Unresolved Questions:** Authorized GDK/retail binary container & system-DLL ABI research boundaries (`[UNKNOWN]`, documented in `retail-readiness-blockers.md`).
+
+
+---
+
+## ADR-043: External Precompiled DXIL Ingestion (`IDxcValidator` + `PSV0`/`RDEF` Reflection) & Shader Model 6.6+ Bindless Resource Semantics
+- **Status:** Accepted (Milestone 9 — Specified in [milestone-9-external-compat-spec.md](milestone-9-external-compat-spec.md))
+- **Context:** External Windows/GDK applications supply precompiled DXIL containers (`vs_6_x`, `ps_6_x`, `cs_6_x`, often stripped of `RDEF` debug reflection) and rely on Shader Model 6.6+ direct descriptor heap indexing (`ResourceDescriptorHeap[]`, `SamplerDescriptorHeap[]`) and dynamic descriptor indexing (`NonUniformResourceIndex`).
+- **Decision:**
+  1. Introduce `ExternalDxilIngestor` (`Lock Level 0.46` cache) parsing documented `DXBC` containers, verifying structural/LLVM bitcode validity in-process via Windows SDK `dxil.dll` `IDxcValidator::Validate`, and extracting shader stage, SM `6.0`–`6.7` version, `PSV0` runtime flags (`UsesResourceDescriptorHeap`, `UsesSamplerDescriptorHeap`), `ISG1`/`OSG1` signatures, and `RDEF`/`ID3D12ShaderReflection` bindings (with full `PSV0`+`ISG1`+`OSG1` fallback when `-Qstrip_reflect` was used). Unsupported stages (`Geometry`, `Hull`, `Domain`, `Library`/`DXR`, `Mesh`, `Amplification`) fail deterministically (`UnsupportedFeature` + `CompatibilityDiagnostics`).
+  2. Extend `RootSignatureDesc` with `cbv_srv_uav_heap_directly_indexed` (`0x400`), `sampler_heap_directly_indexed` (`0x800`), and volatile/unbounded descriptor table ranges, and expose generation/bounds-validated `DescriptorSystem::resolve_gpu_heap_index()` for safe SM 6.6 bindless root-constant indexing.
+- **Rejected Alternatives:**
+  - *Passing unvalidated external DXIL bytes directly to `Create*PipelineState`:* Rejected because malformed or unsupported-stage DXIL containers can trigger driver crashes rather than deterministic diagnostics (`ADR-007`).
+- **Invariants:** Every external DXIL blob passes `IDxcValidator` prior to PSO creation; `PipelineFallbackPolicy::StrictExactOnly` (`0` fallbacks) remains mandatory across all compatibility and differential gates.
+- **Unresolved Questions:** Console-proprietary shader binary formats / custom RDNA2 ISA microcode remain out of clean-room scope (`[UNKNOWN]`).
+
+---
+
+## ADR-044: Documented `64 KiB` Morton-Tiled Texture Detiling, Packed Format Conversion & Hardware D3D12 Reserved Tiled Resources
+- **Status:** Accepted (Milestone 9)
+- **Context:** Applications frequently store textures in `64 KiB` Morton (Z-order) tiled layouts or legacy 16-bit packed formats (`B5G6R5`, `B5G5R5A1`, `B4G4R4A4`) and bind virtual sparse `64 KiB` tiles onto persistent GPU heaps.
+- **Decision:** Introduce `TiledTextureManager` supporting: (1) deterministic 2D Morton (`8×8` micro-tile within `64 KiB` standard tile) encoding and detiling to 256-byte row-pitch D3D12 linear upload footprints for `RGBA8`, `RGBA16F`, `BC1`, and `BC7`; (2) deterministic conversion of 16-bit packed formats to `RGBA8_UNORM`; and (3) capability-gated native D3D12 `CreateReservedResource` + queue-fenced `UpdateTileMappings` (`D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE`). Undocumented console-proprietary macro-tile modes (`ConsoleTiledUnsupported`) remain deterministically rejected with `CompatibilityDiagnostics`.
+- **Rejected Alternatives:**
+  - *Guessing undocumented vendor/console macro-tile equations:* Rejected per `ADR-007` clean-room discipline.
+- **Invariants:** Tile mappings and detiled uploads obey multi-queue `RetirementManager` epochs; differential validation enforces `0` ULP on integer/lookup passes and documented `<= 1` ULP (`<= 1/255`) on float32 filtered/transcendental passes.
+- **Unresolved Questions:** Hardware `DirectStorage` `GDeflate` GPU decompression (`[INFERRED]`, Milestone 10+).
+
+---
+
+## ADR-045: Eager W^X Delay-Load PE Imports, Bounded Forwarded Exports & Budgeted/Sandboxed Win32/UCRT Shim ABI
+- **Status:** Accepted (Milestone 9)
+- **Context:** Untailored external PE32+ executables and companion DLLs use `/DELAYLOAD` (`IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT`), forwarded DLL exports (`"DLL.Symbol"`), and standard documented Win32/UCRT imports (`KERNEL32.dll`, `KERNELBASE.dll`, `ucrtbase.dll`, `XInput1_4.dll`).
+- **Decision:**
+  1. Parse delay-load descriptors and export forwarder strings in `PeParser` (preserving M3 default `supported_for_execution` via `supported_with_extended_loader` + opt-in `ModuleLoadOptions::{allow_delay_imports, allow_forwarded_exports}`). Eagerly resolve and write delay-IAT slots during Phase 1 W^X staging (before sealing `.data`/`.rdata`) and resolve transitive export forwarders up to depth `8` (detecting cycles deterministically).
+  2. Introduce `Win32ShimContext` (`Lock Level 1.80`) routing guest `HeapAlloc`/`VirtualAlloc`/`malloc` strictly into `GuestVaManager` + `PhysicalMemoryManager` (`MemoryBudgetTracker` charged), `CreateEventW`/`WaitForSingleObject`/`SRWLock`/`CriticalSection`/`Tls*` into `pz_kernel`/`GuestTlsManager`, `XInputGetState` into `InputService`, and `CreateFileW`/`ReadFile`/`WriteFile` strictly into `SandboxedFileSystem` (`assets\...`) and `SaveContainerService` (`saves\...`), rejecting any host path escape with `ERROR_ACCESS_DENIED` + `CompatibilityDiagnostics`.
+- **Rejected Alternatives:**
+  - *Forwarding guest `CreateFileW` or `VirtualAlloc` directly to raw unsandboxed host Win32 APIs:* Rejected because it bypasses guest path containment (`ADR-022`) and console memory budget accounting (`ADR-011`).
+- **Invariants:** Zero writable IAT pages after W^X seal; zero unbudgeted host heap leaks; zero unsandboxed guest file access.
+- **Unresolved Questions:** Undocumented Xbox-exclusive `kernelx.dll` / `xgameruntime.dll` monolithic vtables remain documented in `application-compatibility-readiness.md`.
+
+---
+
+## ADR-046: Multichannel (`5.1`/`7.1`) ITU-R BS.775 Downmixing, Clean-Room `IMA-ADPCM` Decoding & 3D Spatial Audio
+- **Status:** Accepted (Milestone 9)
+- **Context:** Roadmap Milestones 7–9 require multichannel surround, compressed audio decoding, and spatial audio foundations beyond M7's 2-channel PCM mixer.
+- **Decision:** Extend `AudioService` (`Lock Level 5.60`) with `Mono`, `Stereo`, `Surround5_1` (`6ch`), and `Surround7_1` (`8ch`) voice pipelines, deterministic ITU-R BS.775 energy-preserving downmix matrices, clean-room `IMA-ADPCM` (`4:1` nibble block) decoding, and 3D `SpatialAudioListener`/`SpatialAudioEmitter` distance attenuation and multi-speaker panning, while deterministically rejecting proprietary `XMA2` hardware bitstreams (`UnsupportedFeature` + diagnostic).
+- **Rejected Alternatives:**
+  - *Bundling patent-encumbered or undocumented console hardware audio decoders:* Rejected per clean-room constraints.
+- **Invariants:** Zero hot-path heap allocations during mixing; bounded `[-1.0f, +1.0f]` output clamping; `0` underruns on continuously fed voices.
+- **Unresolved Questions:** Object-based HRTF / Dolby Atmos spatialization (`[UNKNOWN]`).
+
+---
+
+## ADR-047: Full-Budget Active Working-Set Memory Validation & Explicit Logical Residency vs. DXGI Overhead Accounting
+- **Status:** Accepted (Milestone 9)
+- **Context:** Validating console-scale memory behavior requires pushing **actively accessed** CPU+GPU working sets (not merely reserved or idle committed memory) close to the full Series S (`7.6 GB`) and Series X (`13.5 GB`) budgets and explaining any difference between runtime-tracked heap residency and OS/driver DXGI VRAM usage.
+- **Decision:**
+  1. Execute full-budget active CPU+GPU compute sweep workloads on the `31.19 GiB` RAM / `15.42 GiB` VRAM host approaching **Series S (`~6.95–7.03 GiB` / `7.46–7.55 GB` = `~98.5%` of `7.6 GB` cap)** and **Series X (`~12.00–12.25 GiB` / `12.88–13.15 GB` = `~96%–97.4%` of `13.5 GB` cap)** with multi-gigabyte `ActivelyAccessed` working sets verified by CPU and GPU compute checksums.
+  2. Introduce `ResidencyOverheadBreakdown` reporting `logical_resident_placed_heap_bytes`, `non_placed_committed_gpu_bytes`, `actual_dxgi_local_usage_bytes`, `actual_dxgi_non_local_usage_bytes`, and `driver_and_metadata_overhead_bytes` separately.
+- **Rejected Alternatives:**
+  - *Counting untouched `VirtualAlloc` / `ID3D12Heap` allocations as active working set:* Prohibited (`ADR-007`, `ADR-041`).
+- **Invariants:** Separate disclosure of logical residency vs. actual DXGI usage and fixed driver/WDDM metadata overhead; `0 B` leaked post-teardown.
+- **Unresolved Questions:** Behavior on `8 GiB` VRAM PC GPUs where Series X (`13.5 GB`) requires heavy `NON_LOCAL` PCIe aperture spill (`[INFERRED]`).
+
+---
+
+## ADR-048: 8-Stage Untailored External Application Compatibility Gate & Readiness Disclosure
+- **Status:** Accepted (Milestone 9)
+- **Context:** Assessing whether Project Zero is ready for external software requires testing an untailored application compiled independently of Project Zero's internal headers and publishing an objective readiness assessment.
+- **Decision:** Implement `ExternalAppCompatibilityHarness` measuring 8 ordered gates (`1. ExecutableLoading` -> `2. DependencyAndImportResolution` -> `3. EntryPointExecution` -> `4. SystemAndGraphicsInitialization` -> `5. ExternalShaderIngestion` -> `6. FirstValidRenderedFrame` -> `7. InteractiveApplicationLoop` -> `8. SustainedExecutionWithAudioInputStorage`) on `external_untailored_app.exe` + companion `/DELAYLOAD` & forwarder DLLs + standalone `.dxil` shaders, and publish [application-compatibility-readiness.md](application-compatibility-readiness.md) at milestone completion.
+- **Rejected Alternatives:**
+  - *Declaring blanket external or retail readiness from synthetic FPS or roadmap completion:* Strictly prohibited.
+- **Invariants:** Zero `pz_*` header inclusions in `external_untailored_app`; `StrictExactOnly` (`0` fallbacks) enforced across Stages `5`–`8`.
+- **Unresolved Questions:** Scope of Milestone 10 Production DXR, Mesh Shaders, and VRS (`ADR-027`).

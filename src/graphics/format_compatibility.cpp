@@ -88,6 +88,31 @@ namespace {
     };
 }
 
+[[nodiscard]] FormatCompatibilityInfo make_supported_packed_16bit(
+    GuestTextureFormat fmt,
+    std::string_view name) noexcept {
+    const auto dxgi = static_cast<std::uint32_t>(fmt);
+    return FormatCompatibilityInfo{
+        .guest_format = fmt,
+        .dxgi_format = dxgi,
+        .resource_typeless_dxgi_format = 28u,  // Converted to RGBA8_UNORM for universal GPU SRV
+        .srv_dxgi_format = 28u,
+        .dsv_dxgi_format = 0u,
+        .block_width = 1u,
+        .block_height = 1u,
+        .bytes_per_block_or_pixel = 2u,
+        .is_block_compressed = false,
+        .is_srgb = false,
+        .is_depth_stencil = false,
+        .supports_rtv = false,
+        .supports_uav = false,
+        .supported = true,
+        .name = name,
+        .rejection_reason = {},
+        .requires_software_conversion = true,
+    };
+}
+
 [[nodiscard]] FormatCompatibilityInfo make_rejected(
     GuestTextureFormat fmt,
     std::string_view name,
@@ -224,6 +249,17 @@ FormatCompatibilityInfo query_format_compatibility(
             info = make_supported_depth(format, 19u, 21u, 20u, 8u, "D32_FLOAT_S8X24_UINT/R32G8X24_TYPELESS");
             break;
 
+        // Packed 16-bit formats (ADR-044: deterministic software conversion -> RGBA8_UNORM)
+        case GuestTextureFormat::B5G6R5_UNORM:
+            info = make_supported_packed_16bit(format, "B5G6R5_UNORM");
+            break;
+        case GuestTextureFormat::B5G5R5A1_UNORM:
+            info = make_supported_packed_16bit(format, "B5G5R5A1_UNORM");
+            break;
+        case GuestTextureFormat::B4G4R4A4_UNORM:
+            info = make_supported_packed_16bit(format, "B4G4R4A4_UNORM");
+            break;
+
         // Deterministically rejected formats
         case GuestTextureFormat::NV12_UNSUPPORTED:
             return make_rejected(format, "NV12", "planar video format NV12 is deterministically rejected in M8 (ADR-038)");
@@ -243,6 +279,22 @@ FormatCompatibilityInfo query_format_compatibility(
             format,
             info.name,
             "BlockCompressed4x4 layout specified for non-block-compressed format");
+    }
+    if (layout == GuestTextureLayout::Standard64KB_MortonTiled) {
+        const bool morton_supported =
+            format == GuestTextureFormat::RGBA8_UNORM ||
+            format == GuestTextureFormat::RGBA8_UNORM_SRGB ||
+            format == GuestTextureFormat::RGBA16_FLOAT ||
+            format == GuestTextureFormat::BC1_UNORM ||
+            format == GuestTextureFormat::BC1_UNORM_SRGB ||
+            format == GuestTextureFormat::BC7_UNORM ||
+            format == GuestTextureFormat::BC7_UNORM_SRGB;
+        if (!morton_supported) {
+            return make_rejected(
+                format,
+                info.name,
+                "Standard64KB_MortonTiled layout is supported for RGBA8/RGBA16F/BC1/BC7 only (ADR-044)");
+        }
     }
     return info;
 }

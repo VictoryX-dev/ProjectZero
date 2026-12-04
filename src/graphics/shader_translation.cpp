@@ -1343,19 +1343,32 @@ core::Result<std::string> ShaderTranslator::lower_ir_to_hlsl(
 core::Result<std::vector<std::byte>> ShaderTranslator::compile_hlsl_in_process(
     std::string_view hlsl_source,
     GuestShaderStage stage,
-    std::string_view entry_point) noexcept {
+    std::string_view entry_point,
+    std::uint32_t shader_model_minor) noexcept {
     if (!impl_ || !impl_->dxc_loaded) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::InvalidState, "in-process DXC compiler is not loaded"));
     }
-    const wchar_t* target_profile = nullptr;
-    switch (stage) {
-        case GuestShaderStage::Vertex: target_profile = L"vs_6_0"; break;
-        case GuestShaderStage::Pixel: target_profile = L"ps_6_0"; break;
-        case GuestShaderStage::Compute: target_profile = L"cs_6_0"; break;
-        default:
-            return std::unexpected(core::Error::make(
-                core::ErrorCategory::UnsupportedFeature, "unsupported shader stage for DXC SM 6.0 compile"));
+    if (shader_model_minor > 7u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::UnsupportedFeature,
+            "unsupported DXC Shader Model 6.x minor version (supported: 6.0..6.7)"));
+    }
+    std::wstring target_profile;
+    try {
+        const wchar_t* prefix = nullptr;
+        switch (stage) {
+            case GuestShaderStage::Vertex: prefix = L"vs_6_"; break;
+            case GuestShaderStage::Pixel: prefix = L"ps_6_"; break;
+            case GuestShaderStage::Compute: prefix = L"cs_6_"; break;
+            default:
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::UnsupportedFeature, "unsupported shader stage for DXC SM 6.x compile"));
+        }
+        target_profile = std::wstring(prefix) + std::to_wstring(shader_model_minor);
+    } catch (...) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory, "failed to format DXC target profile"));
     }
 
     auto& dxc = InProcessDxcRuntime::instance();
@@ -1375,14 +1388,16 @@ core::Result<std::vector<std::byte>> ShaderTranslator::compile_hlsl_in_process(
         }
 
         std::wstring entry_w(entry_point.begin(), entry_point.end());
-        std::array<LPCWSTR, 8> args = {
+        std::vector<LPCWSTR> args = {
             L"-E", entry_w.c_str(),
-            L"-T", target_profile,
+            L"-T", target_profile.c_str(),
             L"-WX",
             L"-Ges",
             L"-O3",
-            L"-Qstrip_reflect",
         };
+        if (shader_model_minor == 0u) {
+            args.push_back(L"-Qstrip_reflect");
+        }
 
         DxcBuffer src_buf{};
         src_buf.Ptr = hlsl_source.data();

@@ -1,0 +1,8 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+LIBRARY external_forwarder_api
+EXPORTS
+    ExtApiInit                 = external_render_bridge.ExtBridgeInit
+    ExtApiBuildMortonTexture   = external_render_bridge.ExtBridgeBuildMortonTexture
+    ExtApiEncodeImaAdpcm       = external_render_bridge.ExtBridgeEncodeImaAdpcm
+    ExtApiFnv1a64              = external_render_bridge.ExtBridgeFnv1a64
+    ExtApiUpdateBindlessScene  = external_render_bridge.ExtBridgeUpdateBindlessScene

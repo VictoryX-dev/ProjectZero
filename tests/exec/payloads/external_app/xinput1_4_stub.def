@@ -1,0 +1,5 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+LIBRARY XInput1_4
+EXPORTS
+    XInputGetState
+    XInputSetState

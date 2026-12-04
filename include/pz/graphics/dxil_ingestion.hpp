@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "pz/core/error.hpp"
+#include "pz/graphics/d3d12_device.hpp"
+#include "pz/graphics/shader_translation.hpp"
+#include "pz/memory/os_memory_interface.hpp"
+
+namespace pz::graphics {
+
+// =============================================================================
+// Milestone 9 External Precompiled DXIL Ingestion & SM 6.6+ Reflection (ADR-043)
+// =============================================================================
+
+struct DxilBoundResource {
+    IrResourceKind kind{IrResourceKind::ConstantBuffer};
+    std::uint32_t shader_register{0};
+    std::uint32_t register_space{0};
+    std::uint32_t bind_count{1};
+    bool unbounded{false};
+    std::string name{};
+};
+
+struct DxilSignatureElement {
+    std::string semantic_name{};
+    std::uint32_t semantic_index{0};
+    std::uint32_t component_type{3};  // D3D_REGISTER_COMPONENT_FLOAT32 = 3
+    std::uint8_t mask{0x0Fu};
+    std::uint32_t system_value_type{0};
+};
+
+struct DxilShaderMetadata {
+    GuestShaderStage stage{GuestShaderStage::Vertex};
+    std::uint32_t shader_model_major{6};
+    std::uint32_t shader_model_minor{0};
+    std::uint64_t dxil_hash_lo{0};
+    std::uint64_t dxil_hash_hi{0};
+    std::vector<DxilSignatureElement> input_signature{};
+    std::vector<DxilSignatureElement> output_signature{};
+    std::vector<DxilBoundResource> bound_resources{};
+    std::array<std::uint32_t, 3> compute_threads{1, 1, 1};
+    bool uses_resource_descriptor_heap{false};
+    bool uses_sampler_descriptor_heap{false};
+    bool uses_wave_intrinsics{false};
+    bool uses_native_16bit{false};
+    bool reflection_stripped{false};
+    bool writes_depth{false};
+    std::uint8_t rtv_output_mask{0};
+    std::uint32_t min_expected_wave_lane_count{0};
+};
+
+struct IngestedDxilArtifact {
+    std::vector<std::byte> dxil_bytes{};
+    DxilShaderMetadata metadata{};
+    std::uint64_t validation_time_ns{0};
+    bool cache_hit{false};
+    bool validator_passed{false};
+};
+
+struct ExternalDxilIngestorMetrics {
+    std::uint64_t cache_hits{0};
+    std::uint64_t cache_misses{0};
+    std::uint64_t validations_succeeded{0};
+    std::uint64_t validations_failed{0};
+    std::uint64_t unsupported_stage_rejections{0};
+    std::uint64_t stripped_reflection_ingested{0};
+    std::uint64_t total_validation_time_ns{0};
+    std::uint64_t cached_entries{0};
+    bool dxil_validator_loaded{false};
+    memory::LockContentionSnapshot contention{};
+};
+
+// Lock Level 0.46 cache (never held across IDxcValidator::Validate or reflection).
+// Ingests externally compiled DXBC/DXIL containers (SM 6.0 through SM 6.7, VS/PS/CS),
+// validates cryptographically via in-process Windows SDK dxil.dll IDxcValidator, extracts
+// shader metadata via IDxcContainerReflection/ID3D12ShaderReflection + PSV0/ISG1/OSG1
+// chunk fallback (handling -Qstrip_reflect binaries cleanly), and deterministically rejects
+// unsupported stages (GS/HS/DS/DXR Library/Mesh/Amplification) with CompatibilityDiagnostics.
+class ExternalDxilIngestor {
+public:
+    [[nodiscard]] static core::Result<std::unique_ptr<ExternalDxilIngestor>> create(
+        const D3d12DeviceContext* device = nullptr) noexcept;
+
+    ~ExternalDxilIngestor() noexcept;
+
+    ExternalDxilIngestor(const ExternalDxilIngestor&) = delete;
+    ExternalDxilIngestor& operator=(const ExternalDxilIngestor&) = delete;
+
+    [[nodiscard]] core::Result<IngestedDxilArtifact> ingest_dxil_bytes(
+        std::span<const std::byte> dxil_bytes,
+        std::string_view debug_label = {}) noexcept;
+
+    [[nodiscard]] core::Result<IngestedDxilArtifact> ingest_dxil_file(
+        std::string_view file_path) noexcept;
+
+    [[nodiscard]] bool is_validator_loaded() const noexcept;
+    [[nodiscard]] ExternalDxilIngestorMetrics metrics() const noexcept;
+    void clear_cache() noexcept;
+
+private:
+    struct Impl;
+    struct ImplDeleter {
+        void operator()(Impl* p) const noexcept;
+    };
+
+    explicit ExternalDxilIngestor(std::unique_ptr<Impl, ImplDeleter> impl) noexcept;
+
+    std::unique_ptr<Impl, ImplDeleter> impl_{nullptr};
+};
+
+// Reconstructs canonical RootSignatureDesc + GraphicsPipelineDesc/ComputePipelineDesc directly
+// from externally ingested DXIL artifacts (auto-enabling SM 6.6 dynamic heap indexing flags).
+[[nodiscard]] core::Result<ReconstructedGraphicsPipeline> reconstruct_graphics_from_dxil(
+    const IngestedDxilArtifact& vs,
+    const IngestedDxilArtifact& ps,
+    const GuestRenderStateDesc& state,
+    std::uint32_t root_constant_dwords = 0) noexcept;
+
+[[nodiscard]] core::Result<ReconstructedComputePipeline> reconstruct_compute_from_dxil(
+    const IngestedDxilArtifact& cs,
+    std::uint32_t root_constant_dwords = 0,
+    std::string_view debug_name = {}) noexcept;
+
+}  // namespace pz::graphics

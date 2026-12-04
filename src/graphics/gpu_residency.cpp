@@ -574,4 +574,16 @@ ResidencyFrameDeltas GpuResidencyManager::consume_frame_deltas() noexcept {
     return d;
 }
 
+ResidencyOverheadBreakdown GpuResidencyManager::residency_overhead_breakdown() const noexcept {
+    if (!impl_) {
+        return {};
+    }
+    std::uint64_t logical_resident = 0;
+    {
+        std::unique_lock lock{impl_->mutex};
+        logical_resident = impl_->resident_heap_bytes;
+    }
+    return impl_->gpu_memory.residency_overhead_breakdown(logical_resident);
+}
+
 }  // namespace pz::graphics

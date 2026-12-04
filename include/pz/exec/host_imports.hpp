@@ -90,20 +90,52 @@ public:
         std::string_view module_name,
         std::uint16_t ordinal) const noexcept;
 
+    // Registers a PE export forwarder entry (e.g., "external_forwarder_api.dll"!"ExtApiInit" ->
+    // "external_render_bridge.dll"!"ExtBridgeInit" or "#<ordinal>"). Resolution follows chains up
+    // to max_forward_depth (default 8) and rejects cycles deterministically with InvalidArgument.
+    [[nodiscard]] core::Status register_forwarder(
+        std::string_view module_name,
+        std::string_view symbol_name,
+        std::string_view target_module,
+        std::string_view target_symbol_or_ordinal,
+        std::uint16_t export_ordinal = 0);
+
     [[nodiscard]] std::size_t registered_count() const noexcept;
     [[nodiscard]] std::size_t registered_ordinal_count() const noexcept;
+    [[nodiscard]] std::size_t registered_forwarder_count() const noexcept;
 
 private:
+    struct ForwarderEntry {
+        std::string target_module{};
+        std::string target_symbol{};
+        std::uint16_t target_ordinal{0};
+        bool target_by_ordinal{false};
+    };
+
+    [[nodiscard]] core::Result<core::HostVirtAddr> resolve_internal_unlocked(
+        std::string_view module_name,
+        std::string_view symbol_name,
+        std::uint16_t ordinal,
+        bool by_ordinal,
+        std::uint32_t depth_remaining) const noexcept;
+
     using SymbolMap = std::map<std::string, core::HostVirtAddr, std::less<>>;
     using ModuleMap = std::map<std::string, SymbolMap, detail::AsciiICaseLess>;
     using OrdinalMap = std::map<std::uint16_t, core::HostVirtAddr>;
     using ModuleOrdinalMap = std::map<std::string, OrdinalMap, detail::AsciiICaseLess>;
+    using ForwarderNameMap = std::map<std::string, ForwarderEntry, std::less<>>;
+    using ModuleForwarderNameMap = std::map<std::string, ForwarderNameMap, detail::AsciiICaseLess>;
+    using ForwarderOrdinalMap = std::map<std::uint16_t, ForwarderEntry>;
+    using ModuleForwarderOrdinalMap = std::map<std::string, ForwarderOrdinalMap, detail::AsciiICaseLess>;
 
     mutable memory::ContentionSharedMutex mutex_{};
     ModuleMap modules_{};
     ModuleOrdinalMap module_ordinals_{};
+    ModuleForwarderNameMap forwarder_names_{};
+    ModuleForwarderOrdinalMap forwarder_ordinals_{};
     std::size_t total_count_{0};
     std::size_t total_ordinal_count_{0};
+    std::size_t total_forwarder_count_{0};
 };
 
 #if defined(_MSC_VER)

@@ -90,6 +90,7 @@ struct GpuMemoryManager::Impl {
         std::vector<FreeRange> free_ranges{};
         bool allows_textures{false};
         bool resident{true};
+        bool is_tile_pool{false};
     };
 
     // Shared across aliased placed resources so the 64 KiB suballocator block is only
@@ -1293,6 +1294,192 @@ std::size_t GpuMemoryManager::placed_heap_count() const noexcept {
     return impl_->placed_heaps.size();
 }
 
+ID3D12Heap* GpuMemoryManager::native_heap(GpuHeapId heap_id) const noexcept {
+    if (!impl_ || !heap_id.is_valid()) {
+        return nullptr;
+    }
+    std::unique_lock lock{impl_->mutex};
+    for (const auto& h : impl_->placed_heaps) {
+        if (h.id == heap_id) {
+            return h.heap.Get();
+        }
+    }
+    return nullptr;
+}
+
+core::Result<GpuHeapId> GpuMemoryManager::create_tile_pool_heap(
+    std::uint64_t size_bytes,
+    bool allow_textures) noexcept {
+    if (!impl_ || impl_->device.native_device() == nullptr) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "GpuMemoryManager is not initialized"));
+    }
+    if (size_bytes == 0u) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "tile pool heap size must be non-zero"));
+    }
+    const auto aligned = core::align_up(size_bytes, kPlacedAlignment);
+    if (!aligned.has_value()) {
+        return std::unexpected(aligned.error());
+    }
+
+    std::unique_lock lock{impl_->mutex};
+    if (impl_->config.max_placed_heaps > 0u &&
+        impl_->placed_heaps.size() >= impl_->config.max_placed_heaps) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory, "GpuMemoryConfig::max_placed_heaps limit reached"));
+    }
+
+    const auto charge = impl_->budget.try_charge_physical_backing(
+        core::ByteSize{aligned.value()}, false, true);
+    if (!charge.has_value()) {
+        return std::unexpected(charge.error());
+    }
+
+    const bool tier2 = (impl_->device.capabilities().resource_heap_tier >= 2u);
+    D3D12_HEAP_DESC hd{};
+    hd.SizeInBytes = aligned.value();
+    hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    hd.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+    hd.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+    hd.Properties.CreationNodeMask = 1;
+    hd.Properties.VisibleNodeMask = 1;
+    hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    if (tier2) {
+        hd.Flags = D3D12_HEAP_FLAG_NONE;
+    } else {
+        hd.Flags = allow_textures ? D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES
+                                  : D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    }
+
+    ComPtr<ID3D12Heap> new_heap{};
+    const HRESULT hr = impl_->device.native_device()->CreateHeap(&hd, IID_PPV_ARGS(&new_heap));
+    if (FAILED(hr)) {
+        impl_->budget.release_physical_backing(core::ByteSize{aligned.value()}, false, true);
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::PlatformWin32,
+            "ID3D12Device::CreateHeap(TilePool) failed",
+            static_cast<std::uint32_t>(hr)));
+    }
+    const GpuHeapId new_id{impl_->next_heap_id.fetch_add(1, std::memory_order_relaxed)};
+    set_d3d12_debug_name(new_heap.Get(), "PZ_TilePoolHeap");
+
+    try {
+        Impl::PlacedHeap ph{};
+        ph.id = new_id;
+        ph.heap = std::move(new_heap);
+        ph.capacity = aligned.value();
+        ph.allows_textures = tier2 || allow_textures;
+        ph.resident = true;
+        ph.is_tile_pool = true;
+        // Dedicated tile pool: leave free_ranges empty so suballocator does not overlap tiles.
+        impl_->placed_heaps.push_back(std::move(ph));
+        impl_->persistent_heap_reserved_bytes += aligned.value();
+        return new_id;
+    } catch (const std::bad_alloc&) {
+        impl_->budget.release_physical_backing(core::ByteSize{aligned.value()}, false, true);
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory, "failed to record tile pool heap"));
+    }
+}
+
+core::Status GpuMemoryManager::retire_tile_pool_heap(
+    GpuHeapId heap_id,
+    std::span<const memory::FenceDependency> deps) noexcept {
+    if (!impl_ || !heap_id.is_valid()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "invalid GpuHeapId"));
+    }
+
+    Impl::PlacedHeap extracted{};
+    {
+        std::unique_lock lock{impl_->mutex};
+        auto it = impl_->placed_heaps.end();
+        for (auto cur = impl_->placed_heaps.begin(); cur != impl_->placed_heaps.end(); ++cur) {
+            if (cur->id == heap_id) {
+                it = cur;
+                break;
+            }
+        }
+        if (it == impl_->placed_heaps.end()) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument,
+                "GpuHeapId not found or already retired"));
+        }
+        if (!it->is_tile_pool) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument,
+                "GpuHeapId is not a dedicated tile pool heap"));
+        }
+        extracted = std::move(*it);
+        impl_->placed_heaps.erase(it);
+        if (impl_->persistent_heap_reserved_bytes >= extracted.capacity) {
+            impl_->persistent_heap_reserved_bytes -= extracted.capacity;
+        } else {
+            impl_->persistent_heap_reserved_bytes = 0;
+        }
+    }
+
+    auto release_heap_outside_lock = [&](Impl::PlacedHeap&& h) noexcept {
+        const std::uint64_t cap = h.capacity;
+        h.heap.Reset();
+        if (cap > 0) {
+            impl_->budget.release_physical_backing(core::ByteSize{cap}, false, true);
+        }
+    };
+
+    if (deps.empty()) {
+        release_heap_outside_lock(std::move(extracted));
+        return core::Status{};
+    }
+
+    const std::uint64_t retire_key =
+        (0xA600'0000'0000'0000ULL) | impl_->next_retire_key.fetch_add(1, std::memory_order_relaxed);
+    Impl* const raw_impl = impl_.get();
+    auto alive = impl_->alive_flag;
+
+    auto restore_or_drop = [&](Impl::PlacedHeap&& h) noexcept {
+        std::unique_lock lock{impl_->mutex};
+        try {
+            const std::uint64_t cap = h.capacity;
+            impl_->placed_heaps.push_back(std::move(h));
+            impl_->persistent_heap_reserved_bytes += cap;
+        } catch (const std::bad_alloc&) {
+            lock.unlock();
+            release_heap_outside_lock(std::move(h));
+        }
+    };
+
+    std::shared_ptr<Impl::PlacedHeap> holder{};
+    try {
+        holder = std::make_shared<Impl::PlacedHeap>(std::move(extracted));
+        auto ret_res = impl_->retirement.retire(
+            retire_key,
+            deps,
+            [raw_impl, alive = std::move(alive), holder]() mutable noexcept {
+                const std::uint64_t cap = holder->capacity;
+                holder->heap.Reset();
+                if (alive->load(std::memory_order_acquire) && cap > 0) {
+                    raw_impl->budget.release_physical_backing(core::ByteSize{cap}, false, true);
+                }
+            });
+        if (!ret_res.has_value()) {
+            restore_or_drop(std::move(*holder));
+            return std::unexpected(ret_res.error());
+        }
+    } catch (const std::bad_alloc&) {
+        if (holder) {
+            restore_or_drop(std::move(*holder));
+        } else {
+            restore_or_drop(std::move(extracted));
+        }
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory, "failed to enqueue tile pool heap retirement"));
+    }
+
+    return core::Status{};
+}
+
 core::Result<GpuResourceId> GpuMemoryManager::create_aliased_buffer_in_heap(
     GpuResourceId existing_placed_resource,
     core::ByteSize size,
@@ -1750,6 +1937,37 @@ memory::MemoryFootprintSnapshot GpuMemoryManager::memory_footprint(
         dxgi_usage,
         gpu_mapped,
         gpu_reserved_heaps);
+}
+
+ResidencyOverheadBreakdown GpuMemoryManager::residency_overhead_breakdown(
+    std::uint64_t logical_resident_placed_heap_bytes) const noexcept {
+    ResidencyOverheadBreakdown out{};
+    if (!impl_) {
+        return out;
+    }
+    {
+        std::unique_lock lock{impl_->mutex};
+        if (logical_resident_placed_heap_bytes > 0ULL) {
+            out.logical_resident_placed_heap_bytes = logical_resident_placed_heap_bytes;
+        } else {
+            for (const auto& h : impl_->placed_heaps) {
+                if (h.resident) {
+                    out.logical_resident_placed_heap_bytes += h.capacity;
+                }
+            }
+        }
+        out.non_placed_committed_gpu_bytes = impl_->committed_resource_bytes;
+    }
+    if (const auto dxgi = impl_->device.query_dxgi_memory_budget(); dxgi.has_value()) {
+        out.actual_dxgi_local_usage_bytes = dxgi->local_current_usage_bytes;
+        out.actual_dxgi_non_local_usage_bytes = dxgi->non_local_current_usage_bytes;
+    }
+    const std::uint64_t tracked =
+        out.logical_resident_placed_heap_bytes + out.non_placed_committed_gpu_bytes;
+    if (out.actual_dxgi_local_usage_bytes > tracked) {
+        out.driver_and_metadata_overhead_bytes = out.actual_dxgi_local_usage_bytes - tracked;
+    }
+    return out;
 }
 
 void GpuMemoryManager::shutdown() noexcept {

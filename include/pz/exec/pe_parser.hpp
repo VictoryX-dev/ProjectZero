@@ -59,11 +59,20 @@ struct PeImportModule {
     std::vector<PeImportSymbol> symbols{};
 };
 
+struct PeDelayImportModule {
+    std::uint32_t attributes{0};
+    std::string module_name{};
+    Rva iat_rva{0};
+    Rva int_rva{0};
+    std::vector<PeImportSymbol> symbols{};
+};
+
 struct PeExportSymbol {
     std::string name{};
     std::uint16_t ordinal{0};
     Rva target_rva{0};
     bool is_forwarded{false};
+    std::string forwarder_target{};
 };
 
 struct PeRuntimeFunction {
@@ -128,6 +137,7 @@ struct ParsedPeImage {
     std::vector<PeSectionDesc> sections{};
     std::vector<PeRelocationEntry> relocations{};
     std::vector<PeImportModule> imports{};
+    std::vector<PeDelayImportModule> delay_imports{};
     std::vector<PeExportSymbol> exports{};
     std::vector<PeRuntimeFunction> runtime_functions{};
     PeTlsMetadata tls{};

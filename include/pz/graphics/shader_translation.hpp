@@ -331,11 +331,13 @@ public:
     [[nodiscard]] core::Result<TranslatedShaderArtifact> translate_pzsh_binary(
         std::span<const std::byte> pzsh_bytes) noexcept;
 
-    // Direct in-process DXC SM 6.0 compilation helper (returns signed DXIL container bytes).
+    // Direct in-process DXC SM 6.x compilation helper (returns signed DXIL container bytes).
+    // shader_model_minor: 0 -> SM 6.0 (default, backward compatible), 6 -> SM 6.6, 7 -> SM 6.7.
     [[nodiscard]] core::Result<std::vector<std::byte>> compile_hlsl_in_process(
         std::string_view hlsl_source,
         GuestShaderStage stage,
-        std::string_view entry_point = "main") noexcept;
+        std::string_view entry_point = "main",
+        std::uint32_t shader_model_minor = 0u) noexcept;
 
     [[nodiscard]] bool is_dxc_loaded() const noexcept;
     [[nodiscard]] ShaderTranslatorMetrics metrics() const noexcept;

@@ -28,6 +28,10 @@ Per [development-roadmap.md](development-roadmap.md) (*Milestones 7–9: Audio/I
    - Strict C++23 (`/W4 /WX`, zero warnings across `Debug`, `Release`, `RelWithDebInfo`, `ASan`).
    - **Production DXR stays deferred to Milestone 10 (`ADR-027`).**
    - **Class 7 coherency (`UnsynchronizedConcurrentCpuGpuAliased`) is NOT relaxed (`ADR-024`).**
+5. **Two-Wave Independent Verification:**
+   - **Wave 1:** Build all 4 presets (`msvc-debug`, `msvc-release`, `msvc-relwithdebinfo`, `msvc-asan`), pass 100% of M1–M7 CTest suites + 5× stress repeats under D3D12 Debug Layer + GBV (`0` errors, `0` leaks), and audit every M7 line to `0` substantive defects.
+   - **Wave 2:** Execute a sustained **`>= 15-minute` (`>= 900 s`) materially heavier hardware endurance run** (`pz_m7_heavy_workload_app.exe` with `4,096` resources/draws, active async streaming + `Evict`/`MakeResident` residency churn, periodic async PSO compilation waves, concurrent Async Compute simulation, static-TLS guest worker threads, and live audio/input processing) verifying flat RAM/VRAM envelopes, `0` validation errors, and bounded P99/P99.9 pacing.
+
 ---
 
 ## 2. Extended Global Lock Hierarchy (`ADR-010` / `ADR-018` / `ADR-023` Update)
