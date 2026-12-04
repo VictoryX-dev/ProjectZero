@@ -13,6 +13,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.9.0-external-compat] — External Application Compatibility, Precompiled DXIL, SM 6.6 Bindless & Full-Budget Validation
+
+### Added
+- **Precompiled DXIL Ingestion (`ExternalDxilIngestor`, `ADR-043`):**
+  - Added `ExternalDxilIngestor` for clean-room ingestion of precompiled DXIL shader blobs with `IDxcValidator` verification and `PSV0` reflection fallback.
+- **Shader Model 6.6 Bindless & Direct Descriptor Heap Indexing (`ADR-044`):**
+  - Extended `pz_graphics` descriptor and shader binding pipelines to support SM 6.6 dynamic resources (`ResourceDescriptorHeap` / `SamplerDescriptorHeap`) and direct descriptor heap indexing.
+- **Morton-Tiled Textures & Hardware Reserved Resources (`TiledTextureManager`, `ADR-045`):**
+  - Added `TiledTextureManager` supporting `64 KiB` Morton-tiled textures backed by hardware D3D12 `CreateReservedResource` and `UpdateTileMappings`.
+- **Delay-Loaded PE Imports, Forwarded Exports & Budgeted Win32/UCRT ABI Shims (`pz_win32_shim`, `ADR-046`):**
+  - Extended PE32+ loading and import resolution with delay-loaded imports (`.didat`) and forwarded exports.
+  - Added `pz_win32_shim` providing budgeted Win32 and UCRT ABI shims for external-style native payloads.
+- **Spatial/Multichannel Audio Downmixing & `IMA-ADPCM` Decoding (`ADR-047`):**
+  - Added multichannel (`5.1`/`7.1`) ITU-R BS.775 spatial downmixing and `IMA-ADPCM` decoding in `pz_services`, while explicitly rejecting `Xma2Unsupported`.
+- **External Application Compatibility Harness & Readiness Assessment (`ExternalAppCompatibilityHarness`, `ADR-048`):**
+  - Added `ExternalAppCompatibilityHarness` and `pz_m9_external_app_runner` executing **`8/8`** external-style application compatibility gates with zero Project Zero headers included by the guest payloads.
+  - Accepted `ADR-043` through `ADR-048` in `docs/architecture/decisions.md` and published `docs/architecture/application-compatibility-readiness.md`.
+
+### Benchmarks & Endurance (`pz_m9_benchmarks.exe`, `pz_m9_external_app_runner.exe`, `msvc-release`, AMD Ryzen 9 9950X3D + AMD Radeon RX 9070 XT)
+- **SM 6.6 Differential Render Parity:** **`8/8` bit-exact** SM 6.6 differential passes with **`0` fallback PSOs**.
+- **`ExternalAppCompatibilityHarness`:** **`8/8` gates** passing (zero Project Zero headers).
+- **Full-Budget Active Working-Set Sweeps:** Validated **`12.250 GiB`** active working set on Xbox Series X and **`7.000 GiB`** active working set on Xbox Series S with **`0 B` leaks**.
+- **15.5-Minute Endurance Run:** **`17,529,418` frames** executed at **`6.014 GiB`** active working set, with **`143,883` `Evict` / `143,859` `MakeResident`** operations, **`93/93` saves**, **`0` errors**, **`0` leaks**, **`0` fallbacks**, and **`0` audio underruns**.
+
+### Verified
+- **Hardware Reference Run (`AMD Ryzen 9 9950X3D` + `AMD Radeon RX 9070 XT`, Windows 11):** **109 distinct CTest entries** (`78` CPU-only + `31` GPU-dependent: `10` `pz_graphics_tests` + `9` `pz_m6_tests` + `3` M7 GPU tests + `6` M8 GPU tests + `3` M9 GPU tests) passing across **2,180 / 2,180** repeated runs spanning 4 MSVC configurations.
+- **Correctness Hardening:** **6 substantive correctness issues** resolved during Milestone 9 verification.
+
+---
+
 ## [0.8.0-translation-compat] — Translation Completeness, Multi-Module Execution & Multi-GB Compatibility
 
 ### Added

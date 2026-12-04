@@ -27,7 +27,7 @@ Accordingly, **"guest code can escape the runtime or call host OS facilities"** 
 
 In-scope security issues include:
 
-- Memory corruption, integer overflows, or out-of-bounds reads/writes in Project Zero's parsers (such as the PE32+ parser, `PZSH` shader IR parser in `ShaderTranslator`, or `PZSV` atomic save container parser / `FNV-1a64` CRC validation in `SaveContainerService`), memory manager, kernel object/handle services, or build/test tooling when processing malformed inputs prior to execution.
+- Memory corruption, integer overflows, or out-of-bounds reads/writes in Project Zero's parsers (such as the PE32+ parser including `.didat` delay-load imports and forwarded exports, `PZSH` shader IR parser in `ShaderTranslator`, precompiled DXIL / `PSV0` parser in `ExternalDxilIngestor`, `IMA-ADPCM` decoder, or `PZSV` atomic save container parser / `FNV-1a64` CRC validation in `SaveContainerService`), memory manager, kernel object/handle services, `pz_win32_shim`, or build/test tooling when processing malformed inputs prior to execution.
 - Regressions violating Project Zero's documented `W^X` invariants (`ADR-014`, `ADR-017`).
 
 ---
@@ -36,7 +36,8 @@ In-scope security issues include:
 
 | Version / Branch | Status | Notes |
 | :--- | :--- | :--- |
-| `v0.8.0-translation-compat` / `master` | Supported | Active development (`HEAD`) |
+| `v0.9.0-external-compat` / `master` | Supported | Active development (`HEAD`) |
+| `v0.8.0-translation-compat` | Unsupported | Superseded by `v0.9.0-external-compat` |
 | `v0.7.0-scale-compatibility` | Unsupported | Superseded by `v0.8.0-translation-compat` |
 | `v0.6.0-graphics-execution` | Unsupported | Superseded by `v0.7.0-scale-compatibility` |
 | `v0.5.0-graphics-foundation` | Unsupported | Superseded by `v0.6.0-graphics-execution` |
@@ -60,8 +61,8 @@ Please **do not** disclose security vulnerabilities, parser exploits, or memory-
 
 To help maintainers reproduce and triage your report quickly, please include:
 
-1. **Affected Target & Commit:** Subsystem (`pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, `pz_kernel`, `pz_graphics`, `pz_services`), file paths, and commit hash / tag (e.g., `v0.8.0-translation-compat`).
-2. **Environment Details:** Windows build, MSVC 2022 version, Windows SDK `dxc.exe` version, CMake preset (`msvc-debug`, `msvc-release`, `msvc-asan`), and D3D12 hardware GPU adapter/driver (if reporting a `pz_graphics` issue; `pz_graphics_tests`, `pz_m6_tests`, `pz_m7_tests`, `pz_m8_tests`, `pz_synthetic_scene_app`, `pz_m7_heavy_workload_app`, `pz_m8_app_harness`, and `pz_m8_complex_app_runner` require `dxc.exe` and a physical D3D12 GPU).
+1. **Affected Target & Commit:** Subsystem (`pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, `pz_win32_shim`, `pz_kernel`, `pz_graphics`, `pz_services`), file paths, and commit hash / tag (e.g., `v0.9.0-external-compat`).
+2. **Environment Details:** Windows build, MSVC 2022 version, Windows SDK `dxc.exe` version, CMake preset (`msvc-debug`, `msvc-release`, `msvc-asan`), and D3D12 hardware GPU adapter/driver (if reporting a `pz_graphics` issue; `pz_graphics_tests`, `pz_m6_tests`, `pz_m7_tests`, `pz_m8_tests`, `pz_m9_tests`, `pz_synthetic_scene_app`, `pz_m7_heavy_workload_app`, `pz_m8_app_harness`, `pz_m8_complex_app_runner`, `pz_m9_app_harness`, and `pz_m9_external_app_runner` require `dxc.exe` and a physical D3D12 GPU).
 3. **Minimal Reproducer:** A minimal synthetic test case (for example, malformed PE32+ input bytes or unit test snippet) — **never** include retail binaries or proprietary files.
 4. **Observed Output:** Sanitizer report (`msvc-asan`), crash dump summary, or CTest failure output.
 
