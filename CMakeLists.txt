@@ -346,6 +346,17 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/buffer_hash_cs.hlsl")
     pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/offscreen_tri_vs_ps.hlsl" "ps_6_0" "ps_main" "offscreen_tri_ps.hpp" "kOffscreenTriPsDxil")
     pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/textured_quad_vs_ps.hlsl" "vs_6_0" "vs_main" "textured_quad_vs.hpp" "kTexturedQuadVsDxil")
     pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/textured_quad_vs_ps.hlsl" "ps_6_0" "ps_main" "textured_quad_ps.hpp" "kTexturedQuadPsDxil")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene_mesh_vs_ps.hlsl")
+        pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/scene_mesh_vs_ps.hlsl" "vs_6_0" "vs_main" "scene_mesh_vs.hpp" "kSceneMeshVsDxil")
+        pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/scene_mesh_vs_ps.hlsl" "ps_6_0" "ps_main" "scene_mesh_ps.hpp" "kSceneMeshPsDxil")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene_cull_indirect_cs.hlsl")
+        pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/scene_cull_indirect_cs.hlsl" "cs_6_0" "main" "scene_cull_indirect_cs.hpp" "kSceneCullIndirectCsDxil")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/hud_overlay_vs_ps.hlsl")
+        pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/hud_overlay_vs_ps.hlsl" "vs_6_0" "vs_main" "hud_overlay_vs.hpp" "kHudOverlayVsDxil")
+        pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/hud_overlay_vs_ps.hlsl" "ps_6_0" "ps_main" "hud_overlay_ps.hpp" "kHudOverlayPsDxil")
+    endif()
 
     add_custom_target(pz_generated_shaders DEPENDS ${PZ_SHADER_HEADERS})
 endif()
@@ -353,7 +364,7 @@ endif()
 if(TARGET pz_kernel
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/d3d12_device.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/graphics_runtime.cpp")
-    add_library(pz_graphics STATIC
+    set(PZ_GRAPHICS_SOURCES
         src/graphics/d3d12_device.cpp
         src/graphics/gpu_memory.cpp
         src/graphics/gpu_coherency.cpp
@@ -361,7 +372,17 @@ if(TARGET pz_kernel
         src/graphics/descriptors.cpp
         src/graphics/command_submission.cpp
         src/graphics/graphics_runtime.cpp
+        src/graphics/subresource_state.cpp
+        src/graphics/pipeline_cache.cpp
+        src/graphics/execute_indirect.cpp
+        src/graphics/guest_command_stream.cpp
+        src/graphics/asset_streamer.cpp
+        src/graphics/swapchain_presenter.cpp
+        src/graphics/frame_pacer.cpp
+        src/graphics/frame_telemetry.cpp
     )
+
+    add_library(pz_graphics STATIC ${PZ_GRAPHICS_SOURCES})
     add_dependencies(pz_graphics pz_generated_shaders)
     target_include_directories(pz_graphics PUBLIC
         "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
@@ -377,6 +398,9 @@ if(TARGET pz_kernel
         d3d12
         dxgi
         dxguid
+        windowscodecs
+        ole32
+        user32
     )
     pz_set_compiler_warnings(pz_graphics)
     pz_configure_sanitizers(pz_graphics)
@@ -420,5 +444,77 @@ if(TARGET pz_kernel
         )
         pz_set_compiler_warnings(pz_graphics_benchmarks)
         pz_configure_sanitizers(pz_graphics_benchmarks)
+    endif()
+
+    # Milestone 6: Graphics Execution, Presentation, Frame Pacing & Synthetic Scene App
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/synthetic_scene_app.cpp")
+        add_executable(pz_synthetic_scene_app
+            src/app/synthetic_scene_app.cpp
+        )
+        add_dependencies(pz_synthetic_scene_app
+            pz_generated_shaders
+            payload_m6_scene_app
+        )
+        target_include_directories(pz_synthetic_scene_app PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        target_link_libraries(pz_synthetic_scene_app PRIVATE
+            pz_graphics
+        )
+        target_compile_definitions(pz_synthetic_scene_app PRIVATE
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+        )
+        pz_set_compiler_warnings(pz_synthetic_scene_app)
+        pz_configure_sanitizers(pz_synthetic_scene_app)
+    endif()
+
+    if(PZ_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/graphics/m6_command_and_pso_tests.cpp")
+        set(PZ_M6_TEST_SOURCES
+            tests/graphics/m6_command_and_pso_tests.cpp
+        )
+        foreach(m6_test_src
+            tests/graphics/m6_subresource_and_indirect_tests.cpp
+            tests/graphics/m6_streaming_and_coherency_tests.cpp
+            tests/graphics/m6_swapchain_pacing_and_scene_tests.cpp
+        )
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${m6_test_src}")
+                list(APPEND PZ_M6_TEST_SOURCES "${m6_test_src}")
+            endif()
+        endforeach()
+
+        add_executable(pz_m6_tests ${PZ_M6_TEST_SOURCES})
+        add_dependencies(pz_m6_tests
+            pz_generated_shaders
+            payload_m6_scene_app
+        )
+        target_include_directories(pz_m6_tests PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        target_link_libraries(pz_m6_tests PRIVATE
+            pz_graphics
+            GTest::gtest_main
+        )
+        target_compile_definitions(pz_m6_tests PRIVATE
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+        )
+        pz_set_compiler_warnings(pz_m6_tests)
+        pz_configure_sanitizers(pz_m6_tests)
+
+        gtest_discover_tests(pz_m6_tests)
+    endif()
+
+    if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/m6_execution_pacing_bench.cpp")
+        add_executable(pz_m6_benchmarks
+            benchmarks/m6_execution_pacing_bench.cpp
+        )
+        add_dependencies(pz_m6_benchmarks pz_generated_shaders)
+        target_include_directories(pz_m6_benchmarks PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        target_link_libraries(pz_m6_benchmarks PRIVATE
+            pz_graphics
+        )
+        pz_set_compiler_warnings(pz_m6_benchmarks)
+        pz_configure_sanitizers(pz_m6_benchmarks)
     endif()
 endif()

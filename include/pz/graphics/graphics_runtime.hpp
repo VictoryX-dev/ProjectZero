@@ -8,6 +8,7 @@
 #include "pz/graphics/command_submission.hpp"
 #include "pz/graphics/d3d12_device.hpp"
 #include "pz/graphics/descriptors.hpp"
+#include "pz/graphics/frame_telemetry.hpp"
 #include "pz/graphics/gpu_coherency.hpp"
 #include "pz/graphics/gpu_memory.hpp"
 #include "pz/graphics/gpu_queues.hpp"
@@ -23,6 +24,7 @@ struct GraphicsRuntimeConfig {
     GpuMemoryConfig memory{};
     DescriptorSystemConfig descriptors{};
     memory::MemoryBudgetConfig budget{};
+    FrameTelemetryConfig telemetry{};
     bool enable_experimental_command_ir{false};
 };
 
@@ -68,6 +70,9 @@ public:
 
     [[nodiscard]] GpuCoherencyManager& coherency() noexcept;
     [[nodiscard]] const GpuCoherencyManager& coherency() const noexcept;
+
+    [[nodiscard]] FrameTelemetryCollector& telemetry() noexcept;
+    [[nodiscard]] const FrameTelemetryCollector& telemetry() const noexcept;
 
     // Polls all 3 GPU queues, advances timelines, polls RetirementManager, and reclaims
     // completed descriptor ring slots, upload ring slices, and command allocators.

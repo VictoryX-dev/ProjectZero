@@ -30,6 +30,7 @@ struct GraphicsRuntime::Impl {
     std::unique_ptr<DescriptorSystem> descriptors{};
     std::unique_ptr<CommandContextPool> command_pool{};
     std::unique_ptr<GpuCoherencyManager> coherency{};
+    std::unique_ptr<FrameTelemetryCollector> telemetry{};
 };
 
 #if defined(_MSC_VER)
@@ -114,6 +115,8 @@ core::Result<std::unique_ptr<GraphicsRuntime>> GraphicsRuntime::create(
         impl->coherency = std::make_unique<GpuCoherencyManager>(
             *impl->device, *impl->gpu_memory, *impl->timelines);
 
+        impl->telemetry = std::make_unique<FrameTelemetryCollector>(config.telemetry);
+
         return std::unique_ptr<GraphicsRuntime>(new GraphicsRuntime(std::move(impl)));
     } catch (...) {
         return std::unexpected(core::Error::make(
@@ -150,6 +153,9 @@ const CommandContextPool& GraphicsRuntime::command_pool() const noexcept { retur
 
 GpuCoherencyManager& GraphicsRuntime::coherency() noexcept { return *impl_->coherency; }
 const GpuCoherencyManager& GraphicsRuntime::coherency() const noexcept { return *impl_->coherency; }
+
+FrameTelemetryCollector& GraphicsRuntime::telemetry() noexcept { return *impl_->telemetry; }
+const FrameTelemetryCollector& GraphicsRuntime::telemetry() const noexcept { return *impl_->telemetry; }
 
 core::Status GraphicsRuntime::poll_and_reclaim() noexcept {
     if (!impl_ || impl_->shut_down.load(std::memory_order_acquire)) {

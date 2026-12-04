@@ -115,6 +115,11 @@ struct GpuMemoryManager::Impl {
         bool charged_staging{false};
         bool committed_stats_accounted{false};
         GpuResourceState initial_state{GpuResourceState::Common};
+        std::uint32_t width{0};
+        std::uint32_t height{0};
+        std::uint32_t dxgi_format{0};
+        std::uint16_t mip_levels{1};
+        std::uint16_t array_size{1};
     };
 
     struct PendingUploadSpan {
@@ -761,9 +766,11 @@ core::Result<GpuResourceId> GpuMemoryManager::create_texture_2d(
         return std::unexpected(core::Error::make(
             core::ErrorCategory::InvalidState, "GpuMemoryManager is not initialized"));
     }
-    if (desc.width == 0 || desc.height == 0 || desc.dxgi_format == 0) {
+    if (desc.width == 0 || desc.height == 0 || desc.dxgi_format == 0 ||
+        desc.mip_levels == 0 || desc.array_size == 0) {
         return std::unexpected(core::Error::make(
-            core::ErrorCategory::InvalidArgument, "invalid 2D texture dimensions or format"));
+            core::ErrorCategory::InvalidArgument,
+            "invalid 2D texture dimensions, format, mip_levels, or array_size"));
     }
     if (desc.allow_render_target && desc.allow_depth_stencil) {
         return std::unexpected(core::Error::make(
@@ -776,8 +783,8 @@ core::Result<GpuResourceId> GpuMemoryManager::create_texture_2d(
     rd.Alignment = 0;
     rd.Width = desc.width;
     rd.Height = desc.height;
-    rd.DepthOrArraySize = 1;
-    rd.MipLevels = 1;
+    rd.DepthOrArraySize = desc.array_size;
+    rd.MipLevels = desc.mip_levels;
     rd.Format = static_cast<DXGI_FORMAT>(desc.dxgi_format);
     rd.SampleDesc = {1, 0};
     rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -836,6 +843,11 @@ core::Result<GpuResourceId> GpuMemoryManager::create_texture_2d(
     rec.aligned_size_bytes = aligned_sz.value();
     rec.is_texture = true;
     rec.initial_state = init_state_enum;
+    rec.width = desc.width;
+    rec.height = desc.height;
+    rec.dxgi_format = desc.dxgi_format;
+    rec.mip_levels = desc.mip_levels;
+    rec.array_size = desc.array_size;
 
     const bool can_place =
         desc.use_placed_suballocation &&
@@ -929,6 +941,206 @@ core::Result<GpuResourceId> GpuMemoryManager::create_texture_2d(
         }
     }
     return id;
+}
+
+core::Result<std::uint64_t> GpuMemoryManager::query_texture_footprints(
+    const GpuTexture2DDesc& desc,
+    std::span<SubresourceFootprintInfo> out_footprints) const noexcept {
+    if (!impl_ || impl_->device.native_device() == nullptr) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "GpuMemoryManager is not initialized"));
+    }
+    if (desc.width == 0 || desc.height == 0 || desc.dxgi_format == 0 ||
+        desc.mip_levels == 0 || desc.array_size == 0) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "invalid 2D texture description for footprint query"));
+    }
+
+    const std::uint32_t subresource_count =
+        static_cast<std::uint32_t>(desc.mip_levels) * static_cast<std::uint32_t>(desc.array_size);
+    if (!out_footprints.empty() && out_footprints.size() < subresource_count) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "out_footprints span smaller than mip_levels * array_size"));
+    }
+
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Alignment = 0;
+    rd.Width = desc.width;
+    rd.Height = desc.height;
+    rd.DepthOrArraySize = desc.array_size;
+    rd.MipLevels = desc.mip_levels;
+    rd.Format = static_cast<DXGI_FORMAT>(desc.dxgi_format);
+    rd.SampleDesc = {1, 0};
+    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    if (desc.allow_render_target) {
+        rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    }
+    if (desc.allow_depth_stencil) {
+        rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    }
+    if (desc.allow_uav) {
+        rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    }
+
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts{};
+    std::vector<UINT> num_rows{};
+    std::vector<UINT64> row_sizes{};
+    try {
+        layouts.resize(subresource_count);
+        num_rows.resize(subresource_count);
+        row_sizes.resize(subresource_count);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory, "failed to allocate footprint scratch buffers"));
+    }
+
+    UINT64 total_bytes = 0;
+    impl_->device.native_device()->GetCopyableFootprints(
+        &rd, 0, subresource_count, 0, layouts.data(), num_rows.data(), row_sizes.data(), &total_bytes);
+
+    if (total_bytes == (std::numeric_limits<UINT64>::max)()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "GetCopyableFootprints rejected texture description"));
+    }
+
+    if (!out_footprints.empty()) {
+        for (std::uint32_t i = 0; i < subresource_count; ++i) {
+            out_footprints[i] = SubresourceFootprintInfo{
+                .offset = layouts[i].Offset,
+                .width = layouts[i].Footprint.Width,
+                .height = layouts[i].Footprint.Height,
+                .row_pitch = layouts[i].Footprint.RowPitch,
+                .num_rows = num_rows[i],
+                .total_bytes =
+                    static_cast<std::uint64_t>(layouts[i].Footprint.RowPitch) *
+                    static_cast<std::uint64_t>(num_rows[i]),
+            };
+        }
+    }
+    return static_cast<std::uint64_t>(total_bytes);
+}
+
+core::Result<PlacedBlockMetadataHandle> GpuMemoryManager::allocate_placed_block_metadata_only(
+    std::uint64_t size_bytes) noexcept {
+    if (!impl_ || impl_->device.native_device() == nullptr) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "GpuMemoryManager is not initialized"));
+    }
+    if (size_bytes == 0) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "metadata block size must be non-zero"));
+    }
+    const auto aligned_sz = core::align_up(size_bytes, kPlacedAlignment);
+    if (!aligned_sz.has_value()) {
+        return std::unexpected(aligned_sz.error());
+    }
+    std::unique_lock lock{impl_->mutex};
+    auto blk = impl_->allocate_placed_block_unlocked(aligned_sz.value(), false);
+    if (!blk.has_value()) {
+        return std::unexpected(blk.error());
+    }
+    return PlacedBlockMetadataHandle{
+        .heap_id = blk->second->heap_id,
+        .offset = blk->second->offset,
+        .size = blk->second->size,
+    };
+}
+
+core::Status GpuMemoryManager::free_placed_block_metadata_only(
+    PlacedBlockMetadataHandle handle) noexcept {
+    if (!impl_ || !handle.is_valid()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "invalid PlacedBlockMetadataHandle"));
+    }
+    std::unique_lock lock{impl_->mutex};
+    impl_->return_placed_block_unlocked(
+        Impl::PlacedBlockToken{handle.heap_id, handle.offset, handle.size});
+    return core::Status{};
+}
+
+core::Status GpuMemoryManager::make_resource_resident(GpuResourceId id) noexcept {
+    if (!impl_ || impl_->device.native_device() == nullptr || !id.is_valid()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "invalid GpuResourceId"));
+    }
+    ComPtr<ID3D12Pageable> pageable{};
+    {
+        std::unique_lock lock{impl_->mutex};
+        const auto it = impl_->resources.find(id.value());
+        if (it == impl_->resources.end()) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument, "GpuResourceId not found"));
+        }
+        const Impl::ResourceRecord& rec = it->second;
+        if (rec.is_placed && rec.placed_block) {
+            for (const auto& h : impl_->placed_heaps) {
+                if (h.id == rec.placed_block->heap_id) {
+                    pageable = h.heap;
+                    break;
+                }
+            }
+        } else {
+            pageable = rec.resource;
+        }
+    }
+    if (!pageable) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "backing pageable object not found"));
+    }
+    ID3D12Pageable* raw = pageable.Get();
+    const HRESULT hr = impl_->device.native_device()->MakeResident(1, &raw);
+    if (FAILED(hr)) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::PlatformWin32,
+            "ID3D12Device::MakeResident failed",
+            static_cast<std::uint32_t>(hr)));
+    }
+    return core::Status{};
+}
+
+core::Status GpuMemoryManager::evict_resource(GpuResourceId id) noexcept {
+    if (!impl_ || impl_->device.native_device() == nullptr || !id.is_valid()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "invalid GpuResourceId"));
+    }
+    ComPtr<ID3D12Pageable> pageable{};
+    {
+        std::unique_lock lock{impl_->mutex};
+        const auto it = impl_->resources.find(id.value());
+        if (it == impl_->resources.end()) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument, "GpuResourceId not found"));
+        }
+        const Impl::ResourceRecord& rec = it->second;
+        if (rec.is_placed && rec.placed_block) {
+            for (const auto& h : impl_->placed_heaps) {
+                if (h.id == rec.placed_block->heap_id) {
+                    pageable = h.heap;
+                    break;
+                }
+            }
+        } else {
+            pageable = rec.resource;
+        }
+    }
+    if (!pageable) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "backing pageable object not found"));
+    }
+    ID3D12Pageable* raw = pageable.Get();
+    const HRESULT hr = impl_->device.native_device()->Evict(1, &raw);
+    if (FAILED(hr)) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::PlatformWin32,
+            "ID3D12Device::Evict failed",
+            static_cast<std::uint32_t>(hr)));
+    }
+    return core::Status{};
 }
 
 core::Result<GpuResourceId> GpuMemoryManager::create_aliased_buffer_in_heap(
@@ -1192,6 +1404,11 @@ core::Result<GpuResourceInfo> GpuMemoryManager::query_resource(GpuResourceId id)
         .is_texture = r.is_texture,
         .is_aliased = r.is_aliased,
         .initial_state = r.initial_state,
+        .width = r.width,
+        .height = r.height,
+        .dxgi_format = r.dxgi_format,
+        .mip_levels = r.mip_levels,
+        .array_size = r.array_size,
     };
 }
 

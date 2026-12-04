@@ -1,0 +1,873 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "pz/graphics/guest_command_stream.hpp"
+
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#include <d3d12.h>
+
+#include <cstring>
+#include <new>
+#include <utility>
+
+#include "pz/core/checked_math.hpp"
+#include "pz/graphics/command_submission.hpp"
+
+namespace pz::graphics {
+
+// ---------------------------------------------------------------------------
+// Layer 1: GuestCommandStreamBuilder
+// ---------------------------------------------------------------------------
+
+void GuestCommandStreamBuilder::append_packet(
+    GuestCommandOpcode op,
+    const void* payload,
+    std::uint32_t payload_bytes) {
+    const std::uint32_t padded = (payload_bytes + 3u) & ~3u;
+    const GuestCommandHeader hdr{
+        .opcode = static_cast<std::uint16_t>(op),
+        .flags = 0u,
+        .payload_bytes = padded,
+    };
+    const std::size_t off = bytes_.size();
+    bytes_.resize(off + sizeof(hdr) + padded, std::byte{0});
+    std::memcpy(bytes_.data() + off, &hdr, sizeof(hdr));
+    if (payload != nullptr && payload_bytes > 0) {
+        std::memcpy(bytes_.data() + off + sizeof(hdr), payload, payload_bytes);
+    }
+}
+
+void GuestCommandStreamBuilder::append_nop() {
+    append_packet(GuestCommandOpcode::Nop, nullptr, 0);
+}
+
+void GuestCommandStreamBuilder::append_set_graphics_pipeline(
+    PipelineHandle pso,
+    std::uint32_t topology) {
+    const GuestCmdSetPipeline p{pso.value(), topology, 0u};
+    append_packet(GuestCommandOpcode::SetGraphicsPipeline, &p, sizeof(p));
+}
+
+void GuestCommandStreamBuilder::append_set_compute_pipeline(PipelineHandle pso) {
+    const GuestCmdSetPipeline p{pso.value(), 0u, 0u};
+    append_packet(GuestCommandOpcode::SetComputePipeline, &p, sizeof(p));
+}
+
+void GuestCommandStreamBuilder::append_set_viewport_scissor(const GuestCmdSetViewportScissor& vp) {
+    append_packet(GuestCommandOpcode::SetViewportScissor, &vp, sizeof(vp));
+}
+
+void GuestCommandStreamBuilder::append_set_root_constants(
+    bool is_compute,
+    std::uint32_t root_index,
+    std::span<const std::uint32_t> values,
+    std::uint32_t dest_offset) {
+    const GuestCmdSetRootConstantsHeader hdr{
+        .is_compute = is_compute ? 1u : 0u,
+        .root_index = root_index,
+        .dest_offset = dest_offset,
+        .num_32bit_values = static_cast<std::uint32_t>(values.size()),
+    };
+    const std::uint32_t total =
+        static_cast<std::uint32_t>(sizeof(hdr) + values.size() * sizeof(std::uint32_t));
+    std::vector<std::byte> buf(total);
+    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+    if (!values.empty()) {
+        std::memcpy(buf.data() + sizeof(hdr), values.data(), values.size() * sizeof(std::uint32_t));
+    }
+    append_packet(GuestCommandOpcode::SetRootConstants, buf.data(), total);
+}
+
+void GuestCommandStreamBuilder::append_set_root_cbv(
+    bool is_compute,
+    std::uint32_t root_index,
+    GpuResourceId resource_id,
+    std::uint64_t byte_offset) {
+    const GuestCmdSetRootCbv p{is_compute ? 1u : 0u, root_index, resource_id.value(), byte_offset};
+    append_packet(GuestCommandOpcode::SetRootCbv, &p, sizeof(p));
+}
+
+void GuestCommandStreamBuilder::append_set_root_table(
+    bool is_compute,
+    std::uint32_t root_index,
+    std::uint64_t gpu_descriptor_ptr) {
+    const GuestCmdSetRootTable p{is_compute ? 1u : 0u, root_index, gpu_descriptor_ptr};
+    append_packet(GuestCommandOpcode::SetRootDescriptorTable, &p, sizeof(p));
+}
+
+void GuestCommandStreamBuilder::append_set_vertex_buffer(
+    std::uint32_t slot,
+    GpuResourceId resource_id,
+    std::uint64_t byte_offset,
+    std::uint32_t size_bytes,
+    std::uint32_t stride_bytes) {
+    const GuestCmdSetVertexBuffer p{
+        slot, stride_bytes, resource_id.value(), byte_offset, size_bytes, 0u};
+    append_packet(GuestCommandOpcode::SetVertexBuffer, &p, sizeof(p));
+}
+
+void GuestCommandStreamBuilder::append_set_index_buffer(
+    GpuResourceId resource_id,
+    std::uint64_t byte_offset,
+    std::uint32_t size_bytes,
+    bool is_uint32) {
+    const GuestCmdSetIndexBuffer p{
+        resource_id.value(), byte_offset, size_bytes, is_uint32 ? 1u : 0u};
+    append_packet(GuestCommandOpcode::SetIndexBuffer, &p, sizeof(p));
+}
+
+void GuestCommandStreamBuilder::append_draw_instanced(
+    std::uint32_t vertex_count,
+    std::uint32_t instance_count,
+    std::uint32_t start_vertex,
+    std::uint32_t start_instance) {
+    const GuestCmdDrawInstanced p{vertex_count, instance_count, start_vertex, start_instance};
+    append_packet(GuestCommandOpcode::DrawInstanced, &p, sizeof(p));
+}
+
+void GuestCommandStreamBuilder::append_draw_indexed_instanced(
+    std::uint32_t index_count,
+    std::uint32_t instance_count,
+    std::uint32_t start_index,
+    std::int32_t base_vertex,
+    std::uint32_t start_instance) {
+    const GuestCmdDrawIndexedInstanced p{
+        index_count, instance_count, start_index, base_vertex, start_instance, 0u};
+    append_packet(GuestCommandOpcode::DrawIndexedInstanced, &p, sizeof(p));
+}
+
+void GuestCommandStreamBuilder::append_dispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+    const GuestCmdDispatch p{x, y, z, 0u};
+    append_packet(GuestCommandOpcode::Dispatch, &p, sizeof(p));
+}
+
+void GuestCommandStreamBuilder::append_execute_indirect(const GuestCmdExecuteIndirect& cmd) {
+    append_packet(GuestCommandOpcode::ExecuteIndirect, &cmd, sizeof(cmd));
+}
+
+void GuestCommandStreamBuilder::append_resource_transition(
+    GpuResourceId resource_id,
+    GpuResourceState before_state,
+    GpuResourceState after_state,
+    std::uint32_t subresource) {
+    const GuestCmdResourceTransition p{
+        resource_id.value(),
+        static_cast<std::uint32_t>(before_state),
+        static_cast<std::uint32_t>(after_state),
+        subresource,
+        0u};
+    append_packet(GuestCommandOpcode::ResourceTransition, &p, sizeof(p));
+}
+
+void GuestCommandStreamBuilder::append_uav_barrier(GpuResourceId resource_id) {
+    const GuestCmdUavBarrier p{resource_id.value()};
+    append_packet(GuestCommandOpcode::UavBarrier, &p, sizeof(p));
+}
+
+void GuestCommandStreamBuilder::append_begin_marker(std::string_view label) {
+    const std::uint32_t len = static_cast<std::uint32_t>(label.size());
+    append_packet(GuestCommandOpcode::BeginMarker, label.data(), len);
+}
+
+void GuestCommandStreamBuilder::append_end_marker() {
+    append_packet(GuestCommandOpcode::EndMarker, nullptr, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2 & 3: GuestCommandValidator
+// ---------------------------------------------------------------------------
+
+core::Result<ValidatedCommandStream> GuestCommandValidator::validate_stream(
+    std::span<const std::byte> packet_bytes,
+    GpuQueueType target_queue,
+    const PipelineCache& pipelines,
+    const GpuMemoryManager& gpu_mem,
+    const IndirectExecutionManager* indirect_mgr) const noexcept {
+    if (target_queue >= GpuQueueType::Count) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "invalid target_queue for command stream"));
+    }
+
+    ValidatedCommandStream out{};
+    out.target_queue = target_queue;
+
+    RootSignatureHandle bound_gfx_rs{};
+    RootSignatureHandle bound_cmp_rs{};
+
+    std::size_t cursor = 0;
+    try {
+        while (cursor < packet_bytes.size()) {
+            if (packet_bytes.size() - cursor < sizeof(GuestCommandHeader)) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::InvalidArgument,
+                    "truncated GuestCommandHeader at end of packet stream"));
+            }
+            GuestCommandHeader hdr{};
+            std::memcpy(&hdr, packet_bytes.data() + cursor, sizeof(hdr));
+            cursor += sizeof(hdr);
+
+            if ((hdr.payload_bytes % 4u) != 0u) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::AlignmentViolation,
+                    "guest command packet payload_bytes must be 4-byte aligned"));
+            }
+            if (hdr.payload_bytes > packet_bytes.size() - cursor) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::OutOfBounds,
+                    "guest command packet payload_bytes exceeds stream bounds"));
+            }
+
+            const std::byte* const payload = packet_bytes.data() + cursor;
+            cursor += hdr.payload_bytes;
+            ++out.source_packet_count;
+
+            const auto op = static_cast<GuestCommandOpcode>(hdr.opcode);
+            switch (op) {
+                case GuestCommandOpcode::Nop:
+                    break;
+
+                case GuestCommandOpcode::DispatchRaysUnsupportedInM6:
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::UnsupportedFeature,
+                        "DispatchRays is deferred to Milestone 10 (ADR-027)"));
+
+                case GuestCommandOpcode::SetGraphicsPipeline: {
+                    if (target_queue != GpuQueueType::Direct) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetGraphicsPipeline is valid only on Direct queue"));
+                    }
+                    if (hdr.payload_bytes < sizeof(GuestCmdSetPipeline)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetGraphicsPipeline payload too small"));
+                    }
+                    GuestCmdSetPipeline p{};
+                    std::memcpy(&p, payload, sizeof(p));
+                    const PipelineHandle ph{p.pipeline_handle};
+                    ID3D12PipelineState* const pso = pipelines.native_pipeline(ph);
+                    const RootSignatureHandle rsh = pipelines.root_signature_of(ph);
+                    ID3D12RootSignature* const rs = pipelines.native_root_signature(rsh);
+                    if (pso == nullptr || rs == nullptr) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetGraphicsPipeline references unknown PipelineHandle"));
+                    }
+                    bound_gfx_rs = rsh;
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.pso = pso;
+                    vc.root_sig = rs;
+                    vc.bound_root_sig_handle = rsh;
+                    vc.u32_a = p.primitive_topology;
+                    out.commands.push_back(std::move(vc));
+                    out.referenced_pipelines.push_back(ph);
+                    break;
+                }
+
+                case GuestCommandOpcode::SetComputePipeline: {
+                    if (target_queue == GpuQueueType::Copy) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetComputePipeline is illegal on Copy queue"));
+                    }
+                    if (hdr.payload_bytes < sizeof(GuestCmdSetPipeline)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetComputePipeline payload too small"));
+                    }
+                    GuestCmdSetPipeline p{};
+                    std::memcpy(&p, payload, sizeof(p));
+                    const PipelineHandle ph{p.pipeline_handle};
+                    ID3D12PipelineState* const pso = pipelines.native_pipeline(ph);
+                    const RootSignatureHandle rsh = pipelines.root_signature_of(ph);
+                    ID3D12RootSignature* const rs = pipelines.native_root_signature(rsh);
+                    if (pso == nullptr || rs == nullptr) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetComputePipeline references unknown PipelineHandle"));
+                    }
+                    bound_cmp_rs = rsh;
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.pso = pso;
+                    vc.root_sig = rs;
+                    vc.bound_root_sig_handle = rsh;
+                    out.commands.push_back(std::move(vc));
+                    out.referenced_pipelines.push_back(ph);
+                    break;
+                }
+
+                case GuestCommandOpcode::SetViewportScissor: {
+                    if (target_queue != GpuQueueType::Direct) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetViewportScissor is valid only on Direct queue"));
+                    }
+                    if (hdr.payload_bytes < sizeof(GuestCmdSetViewportScissor)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetViewportScissor payload too small"));
+                    }
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    std::memcpy(&vc.viewport, payload, sizeof(vc.viewport));
+                    if (vc.viewport.width <= 0.0f || vc.viewport.height <= 0.0f) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "viewport dimensions must be positive"));
+                    }
+                    out.commands.push_back(std::move(vc));
+                    break;
+                }
+
+                case GuestCommandOpcode::SetRootConstants: {
+                    if (target_queue == GpuQueueType::Copy) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetRootConstants is illegal on Copy queue"));
+                    }
+                    if (hdr.payload_bytes < sizeof(GuestCmdSetRootConstantsHeader)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetRootConstants header too small"));
+                    }
+                    GuestCmdSetRootConstantsHeader ch{};
+                    std::memcpy(&ch, payload, sizeof(ch));
+                    const std::uint64_t need =
+                        sizeof(ch) + static_cast<std::uint64_t>(ch.num_32bit_values) * 4ULL;
+                    if (ch.num_32bit_values == 0 || need > hdr.payload_bytes) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::OutOfBounds,
+                            "SetRootConstants data exceeds packet bounds"));
+                    }
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.u32_a = ch.is_compute;
+                    vc.u32_b = ch.root_index;
+                    vc.u32_c = ch.dest_offset;
+                    vc.constants.resize(ch.num_32bit_values);
+                    std::memcpy(
+                        vc.constants.data(),
+                        payload + sizeof(ch),
+                        static_cast<std::size_t>(ch.num_32bit_values) * 4u);
+                    out.commands.push_back(std::move(vc));
+                    break;
+                }
+
+                case GuestCommandOpcode::SetRootCbv: {
+                    if (target_queue == GpuQueueType::Copy ||
+                        hdr.payload_bytes < sizeof(GuestCmdSetRootCbv)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetRootCbv invalid queue or payload size"));
+                    }
+                    GuestCmdSetRootCbv p{};
+                    std::memcpy(&p, payload, sizeof(p));
+                    if ((p.byte_offset % 256ULL) != 0ULL) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::AlignmentViolation,
+                            "SetRootCbv byte_offset must be 256-byte aligned"));
+                    }
+                    const GpuResourceId rid{p.resource_id};
+                    const auto info = gpu_mem.query_resource(rid);
+                    if (!info.has_value() || info->is_texture || p.byte_offset >= info->size_bytes) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::OutOfBounds,
+                            "SetRootCbv resource invalid or offset out of bounds"));
+                    }
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.u32_a = p.is_compute;
+                    vc.u32_b = p.root_index;
+                    vc.gpu_va = info->gpu_va + p.byte_offset;
+                    out.commands.push_back(std::move(vc));
+                    out.referenced_resources.push_back(rid);
+                    break;
+                }
+
+                case GuestCommandOpcode::SetRootDescriptorTable: {
+                    if (target_queue == GpuQueueType::Copy ||
+                        hdr.payload_bytes < sizeof(GuestCmdSetRootTable)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetRootDescriptorTable invalid queue or payload size"));
+                    }
+                    GuestCmdSetRootTable p{};
+                    std::memcpy(&p, payload, sizeof(p));
+                    if (p.gpu_descriptor_ptr == 0) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetRootDescriptorTable requires non-zero GPU descriptor pointer"));
+                    }
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.u32_a = p.is_compute;
+                    vc.u32_b = p.root_index;
+                    vc.u64_a = p.gpu_descriptor_ptr;
+                    out.commands.push_back(std::move(vc));
+                    break;
+                }
+
+                case GuestCommandOpcode::SetVertexBuffer: {
+                    if (target_queue != GpuQueueType::Direct ||
+                        hdr.payload_bytes < sizeof(GuestCmdSetVertexBuffer)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetVertexBuffer invalid queue or payload size"));
+                    }
+                    GuestCmdSetVertexBuffer p{};
+                    std::memcpy(&p, payload, sizeof(p));
+                    if (p.slot >= 16u || p.stride_bytes == 0u || p.size_bytes == 0u) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetVertexBuffer invalid slot, stride, or size"));
+                    }
+                    const GpuResourceId rid{p.resource_id};
+                    const auto info = gpu_mem.query_resource(rid);
+                    if (!info.has_value() || info->is_texture) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetVertexBuffer resource must be a valid GPU buffer"));
+                    }
+                    if (const auto vr =
+                            core::validate_subrange(info->size_bytes, p.byte_offset, p.size_bytes);
+                        !vr.has_value()) {
+                        return std::unexpected(vr.error());
+                    }
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.gpu_va = info->gpu_va + p.byte_offset;
+                    vc.u32_a = p.slot;
+                    vc.u32_b = p.size_bytes;
+                    vc.u32_c = p.stride_bytes;
+                    out.commands.push_back(std::move(vc));
+                    out.referenced_resources.push_back(rid);
+                    break;
+                }
+
+                case GuestCommandOpcode::SetIndexBuffer: {
+                    if (target_queue != GpuQueueType::Direct ||
+                        hdr.payload_bytes < sizeof(GuestCmdSetIndexBuffer)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetIndexBuffer invalid queue or payload size"));
+                    }
+                    GuestCmdSetIndexBuffer p{};
+                    std::memcpy(&p, payload, sizeof(p));
+                    const std::uint64_t elem_align = (p.is_uint32 != 0u) ? 4ULL : 2ULL;
+                    if (p.size_bytes == 0u || (p.byte_offset % elem_align) != 0ULL ||
+                        (p.size_bytes % elem_align) != 0ULL) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::AlignmentViolation,
+                            "SetIndexBuffer offset/size alignment violation"));
+                    }
+                    const GpuResourceId rid{p.resource_id};
+                    const auto info = gpu_mem.query_resource(rid);
+                    if (!info.has_value() || info->is_texture) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "SetIndexBuffer resource must be a valid GPU buffer"));
+                    }
+                    if (const auto vr =
+                            core::validate_subrange(info->size_bytes, p.byte_offset, p.size_bytes);
+                        !vr.has_value()) {
+                        return std::unexpected(vr.error());
+                    }
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.gpu_va = info->gpu_va + p.byte_offset;
+                    vc.u32_a = p.size_bytes;
+                    vc.u32_b = p.is_uint32;
+                    out.commands.push_back(std::move(vc));
+                    out.referenced_resources.push_back(rid);
+                    break;
+                }
+
+                case GuestCommandOpcode::DrawInstanced: {
+                    if (target_queue != GpuQueueType::Direct ||
+                        hdr.payload_bytes < sizeof(GuestCmdDrawInstanced)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "DrawInstanced invalid queue or payload size"));
+                    }
+                    GuestCmdDrawInstanced p{};
+                    std::memcpy(&p, payload, sizeof(p));
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.u32_a = p.vertex_count;
+                    vc.u32_b = p.instance_count;
+                    vc.u32_c = p.start_vertex;
+                    vc.u32_d = p.start_instance;
+                    out.commands.push_back(std::move(vc));
+                    break;
+                }
+
+                case GuestCommandOpcode::DrawIndexedInstanced: {
+                    if (target_queue != GpuQueueType::Direct ||
+                        hdr.payload_bytes < sizeof(GuestCmdDrawIndexedInstanced)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "DrawIndexedInstanced invalid queue or payload size"));
+                    }
+                    GuestCmdDrawIndexedInstanced p{};
+                    std::memcpy(&p, payload, sizeof(p));
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.u32_a = p.index_count;
+                    vc.u32_b = p.instance_count;
+                    vc.u32_c = p.start_index;
+                    vc.u32_d = p.start_instance;
+                    vc.i32_a = p.base_vertex;
+                    out.commands.push_back(std::move(vc));
+                    break;
+                }
+
+                case GuestCommandOpcode::Dispatch: {
+                    if (target_queue == GpuQueueType::Copy ||
+                        hdr.payload_bytes < sizeof(GuestCmdDispatch)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "Dispatch invalid queue or payload size"));
+                    }
+                    GuestCmdDispatch p{};
+                    std::memcpy(&p, payload, sizeof(p));
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.u32_a = p.group_x;
+                    vc.u32_b = p.group_y;
+                    vc.u32_c = p.group_z;
+                    out.commands.push_back(std::move(vc));
+                    break;
+                }
+
+                case GuestCommandOpcode::ExecuteIndirect: {
+                    if (indirect_mgr == nullptr) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidState,
+                            "ExecuteIndirect packet requires an IndirectExecutionManager"));
+                    }
+                    if (hdr.payload_bytes < sizeof(GuestCmdExecuteIndirect)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "ExecuteIndirect payload too small"));
+                    }
+                    GuestCmdExecuteIndirect p{};
+                    std::memcpy(&p, payload, sizeof(p));
+
+                    IndirectExecutionDesc desc{};
+                    desc.signature = IndirectSignatureHandle{p.indirect_signature_handle};
+                    desc.bound_root_signature =
+                        indirect_mgr->is_dispatch_signature(desc.signature)
+                            ? bound_cmp_rs
+                            : bound_gfx_rs;
+                    desc.max_command_count = p.max_command_count;
+                    desc.argument_buffer = GpuResourceId{p.argument_buffer_id};
+                    desc.argument_buffer_offset = p.argument_buffer_offset;
+                    desc.count_buffer = GpuResourceId{p.count_buffer_id};
+                    desc.count_buffer_offset = p.count_buffer_offset;
+                    desc.queue = target_queue;
+
+                    if (const auto iv = indirect_mgr->validate_execution(desc); !iv.has_value()) {
+                        return std::unexpected(iv.error());
+                    }
+
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.indirect_exec = desc;
+                    out.commands.push_back(std::move(vc));
+                    out.referenced_resources.push_back(desc.argument_buffer);
+                    if (desc.count_buffer.is_valid()) {
+                        out.referenced_resources.push_back(desc.count_buffer);
+                    }
+                    break;
+                }
+
+                case GuestCommandOpcode::ResourceTransition: {
+                    if (hdr.payload_bytes < sizeof(GuestCmdResourceTransition)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "ResourceTransition payload too small"));
+                    }
+                    GuestCmdResourceTransition p{};
+                    std::memcpy(&p, payload, sizeof(p));
+                    auto check_queue_legal = [&](std::uint32_t state_bits) noexcept -> bool {
+                        if (target_queue == GpuQueueType::Copy) {
+                            constexpr std::uint32_t kCopyLegal =
+                                static_cast<std::uint32_t>(GpuResourceState::CopyDest) |
+                                static_cast<std::uint32_t>(GpuResourceState::CopySource);
+                            return (state_bits & ~kCopyLegal) == 0u;
+                        }
+                        if (target_queue == GpuQueueType::Compute) {
+                            constexpr std::uint32_t kComputeIllegal =
+                                static_cast<std::uint32_t>(GpuResourceState::RenderTarget) |
+                                static_cast<std::uint32_t>(GpuResourceState::DepthWrite) |
+                                static_cast<std::uint32_t>(GpuResourceState::DepthRead) |
+                                static_cast<std::uint32_t>(GpuResourceState::PixelShaderResource);
+                            return (state_bits & kComputeIllegal) == 0u;
+                        }
+                        return true;
+                    };
+                    if (!check_queue_legal(p.before_state) || !check_queue_legal(p.after_state)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "ResourceTransition state is illegal for target_queue"));
+                    }
+                    const GpuResourceId rid{p.resource_id};
+                    ID3D12Resource* const res = gpu_mem.native_resource(rid);
+                    if (res == nullptr) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "ResourceTransition references unknown GpuResourceId"));
+                    }
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.resource = res;
+                    vc.u32_a = p.before_state;
+                    vc.u32_b = p.after_state;
+                    vc.u32_c = p.subresource;
+                    out.commands.push_back(std::move(vc));
+                    out.referenced_resources.push_back(rid);
+                    break;
+                }
+
+                case GuestCommandOpcode::UavBarrier: {
+                    if (hdr.payload_bytes < sizeof(GuestCmdUavBarrier)) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument, "UavBarrier payload too small"));
+                    }
+                    GuestCmdUavBarrier p{};
+                    std::memcpy(&p, payload, sizeof(p));
+                    const GpuResourceId rid{p.resource_id};
+                    ID3D12Resource* const res = gpu_mem.native_resource(rid);
+                    if (res == nullptr) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidArgument,
+                            "UavBarrier references unknown GpuResourceId"));
+                    }
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    vc.resource = res;
+                    out.commands.push_back(std::move(vc));
+                    out.referenced_resources.push_back(rid);
+                    break;
+                }
+
+                case GuestCommandOpcode::BeginMarker: {
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    if (hdr.payload_bytes > 0) {
+                        const char* c = reinterpret_cast<const char*>(payload);
+                        std::size_t n = 0;
+                        while (n < hdr.payload_bytes && c[n] != '\0') {
+                            ++n;
+                        }
+                        vc.marker.assign(c, n);
+                    }
+                    out.commands.push_back(std::move(vc));
+                    break;
+                }
+
+                case GuestCommandOpcode::EndMarker: {
+                    ValidatedCommand vc{};
+                    vc.opcode = op;
+                    out.commands.push_back(std::move(vc));
+                    break;
+                }
+
+                default:
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::InvalidArgument,
+                        "unknown GuestCommandOpcode in synthetic guest command stream"));
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory, "failed to allocate ValidatedCommandStream"));
+    }
+
+    return out;
+}
+
+core::Status GuestCommandValidator::execute_validated_stream(
+    const ValidatedCommandStream& stream,
+    ICommandRecorder& recorder,
+    SubresourceStateTracker* state_tracker,
+    const IndirectExecutionManager* indirect_mgr) const noexcept {
+    if (recorder.queue_type() != stream.target_queue) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "ValidatedCommandStream queue_type does not match ICommandRecorder queue_type"));
+    }
+
+    for (const ValidatedCommand& cmd : stream.commands) {
+        switch (cmd.opcode) {
+            case GuestCommandOpcode::Nop:
+                break;
+
+            case GuestCommandOpcode::SetGraphicsPipeline:
+                recorder.set_graphics_pipeline(
+                    cmd.root_sig,
+                    cmd.pso,
+                    static_cast<D3D12_PRIMITIVE_TOPOLOGY>(cmd.u32_a));
+                break;
+
+            case GuestCommandOpcode::SetComputePipeline:
+                recorder.set_compute_pipeline(cmd.root_sig, cmd.pso);
+                break;
+
+            case GuestCommandOpcode::SetViewportScissor: {
+                const D3D12_VIEWPORT vp{
+                    cmd.viewport.top_left_x,
+                    cmd.viewport.top_left_y,
+                    cmd.viewport.width,
+                    cmd.viewport.height,
+                    cmd.viewport.min_depth,
+                    cmd.viewport.max_depth,
+                };
+                const D3D12_RECT sc{
+                    cmd.viewport.scissor_left,
+                    cmd.viewport.scissor_top,
+                    cmd.viewport.scissor_right,
+                    cmd.viewport.scissor_bottom,
+                };
+                recorder.set_viewport_and_scissor(vp, sc);
+                break;
+            }
+
+            case GuestCommandOpcode::SetRootConstants:
+                if (cmd.u32_a != 0u) {
+                    recorder.set_compute_root_32bit_constants(
+                        cmd.u32_b,
+                        static_cast<std::uint32_t>(cmd.constants.size()),
+                        cmd.constants.data(),
+                        cmd.u32_c);
+                } else {
+                    recorder.set_graphics_root_32bit_constants(
+                        cmd.u32_b,
+                        static_cast<std::uint32_t>(cmd.constants.size()),
+                        cmd.constants.data(),
+                        cmd.u32_c);
+                }
+                break;
+
+            case GuestCommandOpcode::SetRootCbv:
+                if (cmd.u32_a != 0u) {
+                    recorder.set_compute_root_cbv(cmd.u32_b, cmd.gpu_va);
+                } else {
+                    recorder.set_graphics_root_cbv(cmd.u32_b, cmd.gpu_va);
+                }
+                break;
+
+            case GuestCommandOpcode::SetRootDescriptorTable: {
+                const D3D12_GPU_DESCRIPTOR_HANDLE h{cmd.u64_a};
+                if (cmd.u32_a != 0u) {
+                    recorder.set_compute_root_descriptor_table(cmd.u32_b, h);
+                } else {
+                    recorder.set_graphics_root_descriptor_table(cmd.u32_b, h);
+                }
+                break;
+            }
+
+            case GuestCommandOpcode::SetVertexBuffer: {
+                const D3D12_VERTEX_BUFFER_VIEW vbv{cmd.gpu_va, cmd.u32_b, cmd.u32_c};
+                recorder.set_vertex_buffers(
+                    cmd.u32_a, std::span<const D3D12_VERTEX_BUFFER_VIEW>{&vbv, 1});
+                break;
+            }
+
+            case GuestCommandOpcode::SetIndexBuffer: {
+                const D3D12_INDEX_BUFFER_VIEW ibv{
+                    cmd.gpu_va,
+                    cmd.u32_a,
+                    (cmd.u32_b != 0u) ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT,
+                };
+                recorder.set_index_buffer(&ibv);
+                break;
+            }
+
+            case GuestCommandOpcode::DrawInstanced:
+                recorder.draw_instanced(cmd.u32_a, cmd.u32_b, cmd.u32_c, cmd.u32_d);
+                break;
+
+            case GuestCommandOpcode::DrawIndexedInstanced:
+                recorder.draw_indexed_instanced(
+                    cmd.u32_a, cmd.u32_b, cmd.u32_c, cmd.i32_a, cmd.u32_d);
+                break;
+
+            case GuestCommandOpcode::Dispatch:
+                recorder.dispatch(cmd.u32_a, cmd.u32_b, cmd.u32_c);
+                break;
+
+            case GuestCommandOpcode::ExecuteIndirect: {
+                if (indirect_mgr == nullptr) {
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::InvalidState,
+                        "IndirectExecutionManager required to lower ExecuteIndirect"));
+                }
+                if (const auto st = indirect_mgr->validate_and_record_indirect(
+                        cmd.indirect_exec, recorder, state_tracker);
+                    !st.has_value()) {
+                    return st;
+                }
+                break;
+            }
+
+            case GuestCommandOpcode::ResourceTransition:
+                if (state_tracker != nullptr &&
+                    state_tracker->query_state(cmd.resource, 0).has_value()) {
+                    if (const auto st = state_tracker->require_state(
+                            cmd.resource,
+                            static_cast<GpuResourceState>(cmd.u32_b),
+                            stream.target_queue,
+                            cmd.u32_c);
+                        !st.has_value()) {
+                        return st;
+                    }
+                    (void)state_tracker->emit_barriers(recorder);
+                } else {
+                    recorder.transition_resource(
+                        cmd.resource,
+                        static_cast<D3D12_RESOURCE_STATES>(cmd.u32_a),
+                        static_cast<D3D12_RESOURCE_STATES>(cmd.u32_b),
+                        cmd.u32_c);
+                    recorder.flush_barriers();
+                }
+                break;
+
+            case GuestCommandOpcode::UavBarrier:
+                if (state_tracker != nullptr) {
+                    (void)state_tracker->record_uav_write(cmd.resource);
+                    (void)state_tracker->emit_barriers(recorder);
+                } else {
+                    recorder.uav_barrier(cmd.resource);
+                    recorder.flush_barriers();
+                }
+                break;
+
+            case GuestCommandOpcode::BeginMarker:
+                recorder.begin_event_marker(cmd.marker);
+                break;
+
+            case GuestCommandOpcode::EndMarker:
+                recorder.end_event_marker();
+                break;
+
+            case GuestCommandOpcode::DispatchRaysUnsupportedInM6:
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::UnsupportedFeature,
+                    "DispatchRays is deferred to Milestone 10 (ADR-027)"));
+        }
+    }
+
+    return core::Status{};
+}
+
+}  // namespace pz::graphics

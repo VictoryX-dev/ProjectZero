@@ -41,6 +41,8 @@ Compares individual `CreateCommittedResource` calls (raw D3D12 vs. `pz::graphics
 - `pz_graphics` committed buffer wrapper adds minimal overhead (`+1.3%–3.1%` P50) over raw WDDM kernel/UMD `CreateCommittedResource` (`~488–511 µs` per call, `~2,000 ops/sec`).
 - Persistent `64 MiB` placed-heap suballocation reduces P50 allocation latency to **`800 ns` (`1.26M ops/sec` at both `64 KiB` and `1 MiB`)** — a **610×–630× speedup** over `CreateCommittedResource` with `0.000` steady-state heap fragmentation, directly validating `ADR-023`.
 
+> **Section 14 Methodology Clarification (`ADR-031`, added in Milestone 6):** The `pz/placed_suballoc` rows above measure **heap block suballocation + `ID3D12Device::CreatePlacedResource` inside an already-resident persistent `64 MiB` `ID3D12Heap`** (with zero per-allocation WDDM `MakeResident` syscall and zero GPU buffer data upload/clear). They **must NOT** be conflated with full OS-resident resource creation + initialization. Milestone 6 (`docs/benchmarks/milestone-6-execution-benchmarks.md`) explicitly separates and benchmarks all **6 distinct cost layers**: (1) heap metadata block suballocation only, (2) `ID3D12Device::CreatePlacedResource` in a pre-resident heap, (3) `ID3D12Device::CreateCommittedResource` (implicit heap + `MakeResident`), (4) resource creation + GPU upload/clear data initialization, (5) explicit `MakeResident`/`Evict` residency transitions, and (6) deferred `RetirementManager` reclamation.
+
 ---
 
 ## 3. Descriptor Staging Allocation & Shader-Visible Transient Publication (`[VERIFIED]`)

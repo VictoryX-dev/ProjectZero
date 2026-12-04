@@ -19,7 +19,9 @@ struct ID3D12CommandAllocator;
 struct ID3D12Fence;
 struct ID3D12DescriptorHeap;
 struct ID3D12PipelineState;
+struct ID3D12PipelineLibrary1;
 struct ID3D12RootSignature;
+struct ID3D12CommandSignature;
 struct ID3D12QueryHeap;
 struct IDXGIAdapter3;
 struct IDXGIFactory6;
@@ -31,6 +33,22 @@ using GpuHeapId = core::StrongId<GpuHeapTag, std::uint64_t>;
 
 struct GpuResourceTag {};
 using GpuResourceId = core::StrongId<GpuResourceTag, std::uint64_t>;
+
+struct PipelineTag {};
+using PipelineHandle = core::StrongId<PipelineTag, std::uint64_t>;
+
+struct RootSignatureTag {};
+using RootSignatureHandle = core::StrongId<RootSignatureTag, std::uint64_t>;
+
+struct IndirectSignatureTag {};
+using IndirectSignatureHandle = core::StrongId<IndirectSignatureTag, std::uint64_t>;
+
+enum class PipelineKind : std::uint8_t {
+    Graphics = 0,
+    Compute = 1,
+    // Production DXR is explicitly deferred to Milestone 10 (ADR-027); seam only.
+    RaytracingUnsupportedInM6 = 2,
+};
 
 struct CpuDescriptorTag {};
 using CpuDescriptorHandle = core::StrongId<CpuDescriptorTag, std::uint64_t>;

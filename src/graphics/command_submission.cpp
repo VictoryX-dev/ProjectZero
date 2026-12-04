@@ -287,6 +287,11 @@ public:
         }
     }
 
+    void set_index_buffer(const D3D12_INDEX_BUFFER_VIEW* view) noexcept override {
+        cmd_->IASetIndexBuffer(view);
+        ++command_count_;
+    }
+
     void dispatch(
         std::uint32_t group_count_x,
         std::uint32_t group_count_y,
@@ -303,6 +308,31 @@ public:
         std::uint32_t start_instance) noexcept override {
         flush_barriers();
         cmd_->DrawInstanced(vertex_count, instance_count, start_vertex, start_instance);
+        ++command_count_;
+    }
+
+    void draw_indexed_instanced(
+        std::uint32_t index_count,
+        std::uint32_t instance_count,
+        std::uint32_t start_index,
+        std::int32_t base_vertex,
+        std::uint32_t start_instance) noexcept override {
+        flush_barriers();
+        cmd_->DrawIndexedInstanced(
+            index_count, instance_count, start_index, base_vertex, start_instance);
+        ++command_count_;
+    }
+
+    void execute_indirect(
+        ID3D12CommandSignature* cmd_sig,
+        std::uint32_t max_cmd_count,
+        ID3D12Resource* arg_buffer,
+        std::uint64_t arg_offset,
+        ID3D12Resource* count_buffer,
+        std::uint64_t count_offset) noexcept override {
+        flush_barriers();
+        cmd_->ExecuteIndirect(
+            cmd_sig, max_cmd_count, arg_buffer, arg_offset, count_buffer, count_offset);
         ++command_count_;
     }
 
@@ -325,6 +355,7 @@ public:
 
     [[nodiscard]] std::uint64_t recorded_command_count() const noexcept override { return command_count_; }
     [[nodiscard]] std::uint64_t recorded_barrier_count() const noexcept override { return barrier_count_; }
+    [[nodiscard]] std::uint64_t coalesced_barrier_count() const noexcept override { return 0; }
 
     [[nodiscard]] core::Status close() noexcept override {
         if (closed_) {
@@ -377,8 +408,11 @@ public:
         SetRenderTargets,
         SetViewportScissor,
         SetVertexBuffers,
+        SetIndexBuffer,
         Dispatch,
         DrawInstanced,
+        DrawIndexedInstanced,
+        ExecuteIndirect,
         BeginMarker,
         EndMarker,
     };
@@ -388,12 +422,17 @@ public:
         std::uint32_t payload_bytes{0};
     };
 
-    void reset_for_list(ID3D12GraphicsCommandList* cmd, GpuQueueType qtype) noexcept {
+    void reset_for_list(
+        ID3D12GraphicsCommandList* cmd,
+        GpuQueueType qtype,
+        bool enable_coalescing = false) noexcept {
         sink_.reset_for_list(cmd, qtype);
         queue_type_ = qtype;
+        enable_coalescing_ = enable_coalescing;
         ir_stream_.clear();
         command_count_ = 0;
         barrier_count_ = 0;
+        coalesced_barrier_count_ = 0;
         oom_ = false;
         closed_ = false;
     }
@@ -656,6 +695,16 @@ public:
         ++command_count_;
     }
 
+    void set_index_buffer(const D3D12_INDEX_BUFFER_VIEW* view) noexcept override {
+        struct Payload {
+            bool has_view;
+            D3D12_INDEX_BUFFER_VIEW view;
+        };
+        Payload p{view != nullptr, view != nullptr ? *view : D3D12_INDEX_BUFFER_VIEW{}};
+        append_pod(Op::SetIndexBuffer, p);
+        ++command_count_;
+    }
+
     void dispatch(
         std::uint32_t x,
         std::uint32_t y,
@@ -679,6 +728,43 @@ public:
         ++command_count_;
     }
 
+    void draw_indexed_instanced(
+        std::uint32_t index_count,
+        std::uint32_t instance_count,
+        std::uint32_t start_index,
+        std::int32_t base_vertex,
+        std::uint32_t start_instance) noexcept override {
+        struct Payload {
+            std::uint32_t ic, inst, si, sinst;
+            std::int32_t bv;
+        };
+        append_pod(
+            Op::DrawIndexedInstanced,
+            Payload{index_count, instance_count, start_index, start_instance, base_vertex});
+        ++command_count_;
+    }
+
+    void execute_indirect(
+        ID3D12CommandSignature* cmd_sig,
+        std::uint32_t max_cmd_count,
+        ID3D12Resource* arg_buffer,
+        std::uint64_t arg_offset,
+        ID3D12Resource* count_buffer,
+        std::uint64_t count_offset) noexcept override {
+        struct Payload {
+            ID3D12CommandSignature* sig;
+            std::uint32_t max_count;
+            ID3D12Resource* arg_buf;
+            std::uint64_t arg_off;
+            ID3D12Resource* cnt_buf;
+            std::uint64_t cnt_off;
+        };
+        append_pod(
+            Op::ExecuteIndirect,
+            Payload{cmd_sig, max_cmd_count, arg_buffer, arg_offset, count_buffer, count_offset});
+        ++command_count_;
+    }
+
     void begin_event_marker(std::string_view label) noexcept override {
         struct Payload {
             std::uint32_t len;
@@ -699,6 +785,9 @@ public:
 
     [[nodiscard]] std::uint64_t recorded_command_count() const noexcept override { return command_count_; }
     [[nodiscard]] std::uint64_t recorded_barrier_count() const noexcept override { return barrier_count_; }
+    [[nodiscard]] std::uint64_t coalesced_barrier_count() const noexcept override {
+        return coalesced_barrier_count_;
+    }
 
     [[nodiscard]] core::Status close() noexcept override {
         if (closed_) {
@@ -712,7 +801,28 @@ public:
                 "LinearCommandIrRecorder arena exhausted during recording"));
         }
 
-        // Lower linear IR packet stream verbatim into DirectD3d12CommandRecorder.
+        struct PendingTransition {
+            ID3D12Resource* res;
+            D3D12_RESOURCE_STATES before;
+            D3D12_RESOURCE_STATES after;
+            std::uint32_t sub;
+        };
+        std::vector<PendingTransition> coalesced_batch{};
+        auto flush_coalesced = [&]() noexcept {
+            for (const auto& t : coalesced_batch) {
+                if (t.before != t.after) {
+                    sink_.transition_resource(t.res, t.before, t.after, t.sub);
+                }
+            }
+            if (!coalesced_batch.empty()) {
+                sink_.flush_barriers();
+                coalesced_batch.clear();
+            }
+        };
+
+        // Lower linear IR packet stream into DirectD3d12CommandRecorder.
+        // When enable_coalescing_ == true, conservatively fold adjacent transitions on the
+        // identical (resource, subresource) with zero intervening commands or UAV/Aliasing barriers.
         std::size_t cursor = 0;
         while (cursor + sizeof(PacketHeader) <= ir_stream_.size()) {
             PacketHeader hdr{};
@@ -723,7 +833,81 @@ public:
             }
             const std::byte* payload = ir_stream_.data() + cursor;
             cursor += hdr.payload_bytes;
+
+            if (enable_coalescing_) {
+                if (hdr.op == Op::Transition && hdr.payload_bytes >= sizeof(PendingTransition)) {
+                    PendingTransition next{};
+                    std::memcpy(&next, payload, sizeof(next));
+
+                    // Never fold across mismatched ALL_SUBRESOURCES vs per-subresource scopes.
+                    bool scope_conflict = false;
+                    for (const auto& existing : coalesced_batch) {
+                        if (existing.res == next.res && existing.sub != next.sub &&
+                            (existing.sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
+                             next.sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)) {
+                            scope_conflict = true;
+                            break;
+                        }
+                    }
+                    if (scope_conflict) {
+                        flush_coalesced();
+                    }
+
+                    bool merged = false;
+                    for (auto it = coalesced_batch.begin(); it != coalesced_batch.end(); ++it) {
+                        if (it->res == next.res && it->sub == next.sub) {
+                            if (it->after == next.before) {
+                                // Adjacent chain A -> B -> C folds into A -> C.
+                                // Never drop a UAV -> B -> UAV round-trip without preserving the
+                                // UAV synchronization barrier!
+                                if (it->before == next.after) {
+                                    const bool is_uav_roundtrip =
+                                        (it->before == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                    coalesced_batch.erase(it);
+                                    if (is_uav_roundtrip) {
+                                        flush_coalesced();
+                                        sink_.uav_barrier(next.res);
+                                        sink_.flush_barriers();
+                                        coalesced_barrier_count_ += 1;
+                                    } else {
+                                        coalesced_barrier_count_ += 2;
+                                    }
+                                } else {
+                                    it->after = next.after;
+                                    coalesced_barrier_count_ += 1;
+                                }
+                                merged = true;
+                                break;
+                            }
+                            if (it->before == next.before && it->after == next.after) {
+                                coalesced_barrier_count_ += 1;
+                                merged = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!merged) {
+                        try {
+                            coalesced_batch.push_back(next);
+                        } catch (...) {
+                            flush_coalesced();
+                            sink_.transition_resource(next.res, next.before, next.after, next.sub);
+                        }
+                    }
+                    continue;
+                }
+                if (hdr.op == Op::FlushBarriers) {
+                    // Defer flush across adjacent Transition packets; flush before any real command.
+                    continue;
+                }
+                flush_coalesced();
+            }
+
             replay_packet(hdr.op, payload, hdr.payload_bytes);
+        }
+
+        if (enable_coalescing_) {
+            flush_coalesced();
         }
 
         return sink_.close();
@@ -939,6 +1123,13 @@ private:
                 sink_.set_vertex_buffers(p.start_slot, std::span<const D3D12_VERTEX_BUFFER_VIEW>{p.views, p.count});
                 break;
             }
+            case Op::SetIndexBuffer: {
+                struct Payload { bool has_view; D3D12_INDEX_BUFFER_VIEW view; };
+                Payload p{};
+                std::memcpy(&p, data, sizeof(p));
+                sink_.set_index_buffer(p.has_view ? &p.view : nullptr);
+                break;
+            }
             case Op::Dispatch: {
                 struct Payload { std::uint32_t x, y, z; };
                 Payload p{};
@@ -951,6 +1142,28 @@ private:
                 Payload p{};
                 std::memcpy(&p, data, sizeof(p));
                 sink_.draw_instanced(p.vc, p.ic, p.sv, p.si);
+                break;
+            }
+            case Op::DrawIndexedInstanced: {
+                struct Payload { std::uint32_t ic, inst, si, sinst; std::int32_t bv; };
+                Payload p{};
+                std::memcpy(&p, data, sizeof(p));
+                sink_.draw_indexed_instanced(p.ic, p.inst, p.si, p.bv, p.sinst);
+                break;
+            }
+            case Op::ExecuteIndirect: {
+                struct Payload {
+                    ID3D12CommandSignature* sig;
+                    std::uint32_t max_count;
+                    ID3D12Resource* arg_buf;
+                    std::uint64_t arg_off;
+                    ID3D12Resource* cnt_buf;
+                    std::uint64_t cnt_off;
+                };
+                Payload p{};
+                std::memcpy(&p, data, sizeof(p));
+                sink_.execute_indirect(
+                    p.sig, p.max_count, p.arg_buf, p.arg_off, p.cnt_buf, p.cnt_off);
                 break;
             }
             case Op::BeginMarker: {
@@ -968,9 +1181,11 @@ private:
 
     DirectD3d12CommandRecorder sink_{};
     GpuQueueType queue_type_{GpuQueueType::Direct};
+    bool enable_coalescing_{false};
     std::vector<std::byte> ir_stream_{};
     std::uint64_t command_count_{0};
     std::uint64_t barrier_count_{0};
+    std::uint64_t coalesced_barrier_count_{0};
     bool oom_{false};
     bool closed_{false};
 };
@@ -985,6 +1200,7 @@ struct CommandContextLease::Entry {
     LinearCommandIrRecorder ir_recorder{};
     bool active_ir{false};
     bool is_closed{false};
+    bool is_open_and_clean{false};
 };
 
 CommandContextLease::CommandContextLease(CommandContextPool* pool, Entry* entry) noexcept
@@ -1058,15 +1274,39 @@ struct CommandContextPool::Impl {
         std::uint64_t total_resets{0};
     };
 
-    Impl(D3d12DeviceContext& dev, memory::ITimelineProvider& tl, bool default_ir) noexcept
-        : device(dev), timelines(tl), default_enable_ir(default_ir) {}
+    Impl(
+        D3d12DeviceContext& dev,
+        memory::ITimelineProvider& tl,
+        bool default_ir,
+        bool default_coalesce) noexcept
+        : device(dev),
+          timelines(tl),
+          default_enable_ir(default_ir),
+          default_enable_coalescing(default_coalesce) {}
+
+    void reset_entry_clean_unlocked(CommandContextLease::Entry* entry, PerQueuePool& qp) noexcept {
+        if (entry == nullptr || entry->is_open_and_clean || !entry->allocator || !entry->cmd_list) {
+            return;
+        }
+        // Resetting both allocator and command list strictly after fence completion immediately
+        // releases D3D12's internal COM references to recorded resources (including swapchain
+        // back buffers before ResizeBuffers() or SwapchainPresenter::shutdown()).
+        if (SUCCEEDED(entry->allocator->Reset()) &&
+            SUCCEEDED(entry->cmd_list->Reset(entry->allocator.Get(), nullptr))) {
+            entry->is_open_and_clean = true;
+            entry->is_closed = false;
+            ++qp.total_resets;
+        }
+    }
 
     void reclaim_queue_unlocked(PerQueuePool& qp) noexcept {
         auto it = qp.in_flight.begin();
         while (it != qp.in_flight.end()) {
             if (all_deps_completed(timelines, it->deps)) {
+                CommandContextLease::Entry* entry = it->entry;
+                reset_entry_clean_unlocked(entry, qp);
                 try {
-                    qp.ready.push_back(it->entry);
+                    qp.ready.push_back(entry);
                 } catch (...) {
                     break;
                 }
@@ -1080,6 +1320,7 @@ struct CommandContextPool::Impl {
     D3d12DeviceContext& device;
     memory::ITimelineProvider& timelines;
     bool default_enable_ir{false};
+    bool default_enable_coalescing{false};
     std::array<PerQueuePool, static_cast<std::size_t>(GpuQueueType::Count)> pools{};
 };
 
@@ -1101,14 +1342,16 @@ CommandContextPool::~CommandContextPool() noexcept {
 core::Result<std::unique_ptr<CommandContextPool>> CommandContextPool::create(
     D3d12DeviceContext& device,
     memory::ITimelineProvider& timelines,
-    bool default_enable_command_ir) noexcept {
+    bool default_enable_command_ir,
+    bool default_enable_ir_barrier_coalescing) noexcept {
     if (device.native_device() == nullptr) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::InvalidArgument,
             "CommandContextPool requires valid D3d12DeviceContext"));
     }
     try {
-        std::unique_ptr<Impl, ImplDeleter> impl(new Impl(device, timelines, default_enable_command_ir));
+        std::unique_ptr<Impl, ImplDeleter> impl(
+            new Impl(device, timelines, default_enable_command_ir, default_enable_ir_barrier_coalescing));
         return std::unique_ptr<CommandContextPool>(new CommandContextPool(std::move(impl)));
     } catch (...) {
         return std::unexpected(core::Error::make(
@@ -1119,7 +1362,8 @@ core::Result<std::unique_ptr<CommandContextPool>> CommandContextPool::create(
 
 core::Result<CommandContextLease> CommandContextPool::acquire_context(
     GpuQueueType queue_type,
-    std::optional<bool> override_command_ir) noexcept {
+    std::optional<bool> override_command_ir,
+    std::optional<bool> override_ir_barrier_coalescing) noexcept {
     if (!impl_ || queue_type >= GpuQueueType::Count || impl_->device.native_device() == nullptr) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::InvalidArgument,
@@ -1127,6 +1371,8 @@ core::Result<CommandContextLease> CommandContextPool::acquire_context(
     }
 
     const bool use_ir = override_command_ir.value_or(impl_->default_enable_ir);
+    const bool use_coalesce =
+        override_ir_barrier_coalescing.value_or(impl_->default_enable_coalescing);
     auto& qp = impl_->pools[static_cast<std::size_t>(queue_type)];
 
     CommandContextLease::Entry* entry = nullptr;
@@ -1143,24 +1389,29 @@ core::Result<CommandContextLease> CommandContextPool::acquire_context(
     }
 
     if (was_reused && entry != nullptr) {
-        // Strictly after fence completion: safe to Reset allocator and command list!
-        HRESULT hr = entry->allocator->Reset();
-        if (FAILED(hr)) {
-            return std::unexpected(core::Error::make(
-                core::ErrorCategory::PlatformWin32,
-                "ID3D12CommandAllocator::Reset failed",
-                static_cast<std::uint32_t>(hr)));
-        }
-        hr = entry->cmd_list->Reset(entry->allocator.Get(), nullptr);
-        if (FAILED(hr)) {
-            return std::unexpected(core::Error::make(
-                core::ErrorCategory::PlatformWin32,
-                "ID3D12GraphicsCommandList::Reset failed",
-                static_cast<std::uint32_t>(hr)));
-        }
-        {
-            std::lock_guard lock(qp.mutex);
-            ++qp.total_resets;
+        if (entry->is_open_and_clean) {
+            // Already cleanly reset after fence completion in reclaim_queue_unlocked().
+            entry->is_open_and_clean = false;
+        } else {
+            // Strictly after fence completion: safe to Reset allocator and command list!
+            HRESULT hr = entry->allocator->Reset();
+            if (FAILED(hr)) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::PlatformWin32,
+                    "ID3D12CommandAllocator::Reset failed",
+                    static_cast<std::uint32_t>(hr)));
+            }
+            hr = entry->cmd_list->Reset(entry->allocator.Get(), nullptr);
+            if (FAILED(hr)) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::PlatformWin32,
+                    "ID3D12GraphicsCommandList::Reset failed",
+                    static_cast<std::uint32_t>(hr)));
+            }
+            {
+                std::lock_guard lock(qp.mutex);
+                ++qp.total_resets;
+            }
         }
     } else {
         const D3D12_COMMAND_LIST_TYPE d3d_type = to_d3d12_type(queue_type);
@@ -1202,7 +1453,7 @@ core::Result<CommandContextLease> CommandContextPool::acquire_context(
     entry->active_ir = use_ir;
     entry->is_closed = false;
     if (use_ir) {
-        entry->ir_recorder.reset_for_list(entry->cmd_list.Get(), queue_type);
+        entry->ir_recorder.reset_for_list(entry->cmd_list.Get(), queue_type, use_coalesce);
     } else {
         entry->direct_recorder.reset_for_list(entry->cmd_list.Get(), queue_type);
     }
@@ -1296,7 +1547,8 @@ void CommandContextPool::return_unsubmitted(CommandContextLease::Entry* entry) n
     if (!impl_ || entry == nullptr) {
         return;
     }
-    // Never submitted to GPU -> close if open and return directly to ready pool.
+    // Never submitted to GPU -> close if open and immediately Reset() allocator + command list
+    // so unsubmitted commands cannot retain internal D3D12 references to back buffers/resources.
     const bool closed = entry->active_ir ? entry->ir_recorder.is_closed() : entry->direct_recorder.is_closed();
     if (!closed && !entry->is_closed && entry->cmd_list) {
         (void)entry->cmd_list->Close();
@@ -1304,6 +1556,7 @@ void CommandContextPool::return_unsubmitted(CommandContextLease::Entry* entry) n
     }
     auto& qp = impl_->pools[static_cast<std::size_t>(entry->queue_type)];
     std::lock_guard lock(qp.mutex);
+    impl_->reset_entry_clean_unlocked(entry, qp);
     try {
         qp.ready.push_back(entry);
     } catch (...) {
@@ -1317,6 +1570,9 @@ void CommandContextPool::reclaim_completed() noexcept {
     for (auto& qp : impl_->pools) {
         std::lock_guard lock(qp.mutex);
         impl_->reclaim_queue_unlocked(qp);
+        for (CommandContextLease::Entry* ready_entry : qp.ready) {
+            impl_->reset_entry_clean_unlocked(ready_entry, qp);
+        }
     }
 }
 
@@ -1342,6 +1598,13 @@ void CommandContextPool::shutdown() noexcept {
     }
     for (auto& qp : impl_->pools) {
         std::lock_guard lock(qp.mutex);
+        for (auto& owned_entry : qp.owned) {
+            if (owned_entry && owned_entry->is_open_and_clean && owned_entry->cmd_list) {
+                (void)owned_entry->cmd_list->Close();
+                owned_entry->is_open_and_clean = false;
+                owned_entry->is_closed = true;
+            }
+        }
         qp.in_flight.clear();
         qp.ready.clear();
         qp.owned.clear();

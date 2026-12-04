@@ -88,3 +88,8 @@ pz_add_freestanding_payload(payload_m5_graphics
     payload_m5_graphics.c
 )
 target_link_libraries(payload_m5_graphics PRIVATE pz_guest_imports)
+
+pz_add_freestanding_payload(payload_m6_scene_app
+    payload_m6_scene_app.c
+)
+target_link_libraries(payload_m6_scene_app PRIVATE pz_guest_imports)

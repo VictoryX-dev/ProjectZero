@@ -351,4 +351,87 @@
   - *Mandatory heap-allocated command IR for every draw/dispatch:* Rejected to avoid unnecessary per-command allocation/serialization overhead on simple workloads (`[INFERRED]`, measured directly in `pz_graphics_benchmarks`).
   - *Speculative automatic barrier elision without full subresource hazard graph:* Rejected because missing UAV or aliasing barriers cause GPU TDRs and silent data corruption (`[VERIFIED]`).
 - **Invariants:** Zero `ID3D12CommandAllocator::Reset` prior to completed GPU fence; both `DirectD3d12CommandRecorder` and `LinearCommandIrRecorder` pass identical bit-exact compute/render validation under D3D12 Debug Layer + GBV.
-- **Unresolved Questions:** Crossover workload complexity where IR barrier coalescing beats direct lowering (`[UNKNOWN]` until complex multi-pass Milestone 6 scenes).
+- **Unresolved Questions:** Crossover workload complexity where IR barrier coalescing beats direct lowering (`[INFERRED]`, measured directly in Milestone 6 multi-pass scenes).
+
+---
+
+## ADR-027: Roadmap Reprioritization (Production DXR Deferred to Milestone 10) & 3-Layer Synthetic Guest Command Stream
+- **Status:** Accepted (Milestone 6)
+- **Context:** Milestone 5 established core D3D12 resource, descriptor, queue, and coherency foundations, but advancing directly to hardware raytracing (DXR) before establishing full rasterization/compute execution, PSO caching, `ExecuteIndirect`, async multi-mip asset streaming, windowed flip-model presentation, waitable frame pacing, and sustained endurance testing would invert engineering priorities and risk building DXR atop unvalidated presentation and streaming infrastructure.
+- **Decision:**
+  1. **Roadmap Reprioritization:** Reprioritize Milestone 6 to *Graphics Execution, Streaming, Presentation & Frame Pacing* and **explicitly defer Production DXR (BLAS/TLAS builds, scratch arenas, SBT, `DispatchRays`) to Milestone 10**. Preserve clean enum/interface extensibility seams in Milestone 6 (e.g., `PipelineKind::RaytracingUnsupportedInM6` returning `ErrorCategory::UnsupportedFeature`) without implementing DXR execution prematurely.
+  2. **3-Layer Synthetic Guest Command Architecture:** Strictly separate:
+     - **Layer 1 (`GuestCommandPacket`):** Compact POD packet stream in guest memory — **explicitly documented as an original Project Zero synthetic command vocabulary, NOT undocumented Xbox GPU packets** (`[VERIFIED]` clean-slate boundary).
+     - **Layer 2 (`GuestCommandValidator` -> `ValidatedCommandStream`):** Resolves runtime handles, enforces buffer/subresource/stride/root-signature bounds, captures `RetirementManager` dependencies, and rejects malformed streams deterministically before D3D12 recording.
+     - **Layer 3 (`ICommandRecorder` Lowering):** Lowers validated streams via `DirectD3d12CommandRecorder` (default correctness baseline) or opt-in `LinearCommandIrRecorder` supporting an independently configurable conservative redundant/adjacent barrier-coalescing pass (`enable_ir_barrier_coalescing`) verified bit-equivalent against Direct lowering.
+- **Rejected Alternatives:**
+  - *Implementing DXR in Milestone 6 ahead of swapchain presentation, frame pacing, and asset streaming:* Rejected because sustained multi-pass raster/compute execution and pacing stability are prerequisite foundations for any higher-level rendering feature.
+  - *Speculatively fabricating undocumented Xbox PM4/command-buffer binary opcodes:* Rejected per `ADR-007` honesty discipline (`[UNKNOWN]` platform internals must never be fabricated).
+- **Invariants:** Zero BLAS/TLAS/`DispatchRays` execution in Milestone 6; every guest command packet is validated prior to D3D12 recording; Direct and IR (with or without conservative coalescing) produce bit-exact equivalent output on identical scenes.
+- **Unresolved Questions:** Future shader/command translation layer design in Milestones 7–9 (`[UNKNOWN]`).
+
+---
+
+## ADR-028: Deterministic `PipelineCache` (`ID3D12PipelineLibrary1` + Async Prep) & Validated `ExecuteIndirect`
+- **Status:** Accepted (Milestone 6)
+- **Context:** Uncached runtime PSO compilation causes multi-millisecond frame-time spikes, while unvalidated disk PSO caches corrupt rendering across driver/adapter updates. Similarly, `ExecuteIndirect` is essential for GPU-driven draw/dispatch workloads, but unvalidated indirect signatures, strides, or missing `UAV -> INDIRECT_ARGUMENT` barriers trigger silent corruption or GPU TDRs.
+- **Decision:**
+  1. **`PipelineCache`:** Key Graphics and Compute PSOs + Root Signatures by a canonical 128-bit `PipelineCacheKey` hashing shader DXIL bytes + full pipeline state + root signature layout. Serve concurrent reads via `ContentionSharedMutex` (Level 0.45), support non-blocking background compilation (`compile_graphics_async` running strictly outside all locks, enabling fallback material rendering until ready), and retire replaced/destroyed PSOs through `RetirementManager`.
+  2. **Validated Disk Cache Envelope:** Serialize caches via `ID3D12PipelineLibrary1` (with validated PSO blob fallback) wrapped in a strict binary envelope containing `magic`, `runtime_version`, `vendor_id`, `device_id`, `driver_version`, `arch_bits`, and `fnv1a64_payload_crc`. **Any version/adapter/driver mismatch or CRC corruption deterministically invalidates/rejects the cache blob.**
+  3. **Validated `ExecuteIndirect` (`IndirectExecutionManager`):** Support `Draw`, `DrawIndexed`, `Dispatch`, root constants, and VB/IB/CBV/SRV/UAV argument views. Strictly validate stride, 4-byte alignment, argument ordering (state-changing args before terminal draw/dispatch + matching `ID3D12RootSignature*`), `max_command_count` argument buffer bounds, optional `count_buffer` bounds/non-overlap, explicit `UAV -> INDIRECT_ARGUMENT` transitions, and `Copy -> Compute -> Direct` queue dependencies.
+- **Rejected Alternatives:**
+  - *Trusting raw driver cache blobs without an adapter/driver/CRC envelope:* Rejected because driver updates or partial writes can cause driver crashes or subtle visual corruption (`[VERIFIED]`).
+  - *Synchronous main-thread PSO compilation only:* Rejected because cold shader/PSO creation causes severe frame-pacing hitches (`[VERIFIED]`).
+- **Invariants:** Zero lock held during `CreateGraphicsPipelineState`/`CreateComputePipelineState` worker compilation; corrupted or mismatched cache envelopes are always rejected; invalid `ExecuteIndirect` descriptors/bounds fail closed before recording.
+- **Unresolved Questions:** Cross-process shared PSO cache locking if multiple Project Zero instances run concurrently (`[INFERRED]`).
+
+---
+
+## ADR-029: Per-Subresource Hazard Tracker & 10-State Bounded Async `AssetStreamer`
+- **Status:** Accepted (Milestone 6)
+- **Context:** Streaming multi-mip textures and GPU buffers asynchronously from disk (`AsyncIoEngine`) onto the `Copy` queue while the `Direct` queue renders every frame introduces two classic failure modes: (1) per-mip subresource state drift / missing barriers, and (2) publishing a texture SRV or freeing staging memory before GPU upload and `Copy -> Direct` visibility complete.
+- **Decision:**
+  1. **`SubresourceStateTracker`:** Track D3D12 resource states per `(mip, slice, plane)` with an `ALL_SUBRESOURCES` uniform fast path that splits automatically on per-mip streaming transitions. Track RAW/WAR/WAW (`UAV` barriers), `Aliasing`, `INDIRECT_ARGUMENT`, and `Copy` queue `COMMON`-state decay rules. Legacy D3D12 barriers form the mandatory baseline; Enhanced Barriers remain independently capability-gated behind explicit configuration (`SDK 10.0.22621.0` boundary documented).
+  2. **10-State Bounded `AssetStreamer`:** Connect `pz::kernel::AsyncIoEngine` -> bounded upload staging byte budget (backpressure + `Low/Normal/High` priority without blocking render threads) -> `Copy` queue multi-mip `GetCopyableFootprints` (`512 B` placement, `256 B` row pitch) uploads -> `Copy -> Direct` fence visibility -> `DescriptorSystem` publication across **10 explicit states**:
+     `Requested -> Reading -> CpuDataAvailable -> UploadPending -> GpuTransferSubmitted -> GpuResourceAvailable -> DescriptorPublished -> Retiring -> Reclaimed` (plus `FailedOrCanceled`).
+  3. **Fallback-Before-Published Invariant:** `get_descriptor_or_fallback()` **never** exposes an asset's shader-visible SRV prior to `DescriptorPublished` (which requires GPU transfer completion + visibility synchronization), deterministically returning a pre-published synthetic fallback checkerboard SRV beforehand. Eviction/cancellation always respects in-flight `AsyncIoEngine` completion and multi-queue `RetirementManager` epochs.
+- **Rejected Alternatives:**
+  - *Exposing partial or uploading texture SRVs while `Copy` queue transfers are still in flight:* Rejected because reading partially written VRAM causes visual corruption and D3D12 GBV errors (`[VERIFIED]`).
+  - *Unbounded staging memory allocation during burst streaming:* Rejected because burst asset loads would cause unbounded RAM/VRAM spikes (`[VERIFIED]`).
+- **Invariants:** Zero SRV publication prior to `DescriptorPublished`; zero render-thread blocking on disk I/O or staging backpressure; zero unbounded memory growth under sustained `>= 30-minute` streaming/eviction churn. `ADR-012`/`ADR-024` Class 7 (`UnsynchronizedConcurrentCpuGpuAliased`) remains explicitly unsupported (`UnsupportedFeature`).
+- **Unresolved Questions:** `DirectStorage` hardware decompression integration in future storage/streaming milestones (`[UNKNOWN]`).
+
+---
+
+## ADR-030: Windowed Flip-Model DXGI Presentation & Waitable `FramePacer`
+- **Status:** Accepted (Milestone 6)
+- **Context:** Real-time graphics validation requires windowed DXGI presentation with deterministic frame pacing, clean resize/occlusion/shutdown handling, and honest frame-time statistics that never hide stutter or confuse CPU `Present()` timing with GPU completion or display refresh.
+- **Decision:**
+  1. **`SwapchainPresenter`:** Create a windowed `HWND` (`WS_OVERLAPPEDWINDOW`, `SW_SHOWNOACTIVATE`, never exclusive fullscreen, zero synthetic frame generation) paired with `DXGI_SWAP_EFFECT_FLIP_DISCARD` (`2` or `3` buffers), `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` (`SetMaximumFrameLatency(1..3)`), VSync on/off + capability-gated `DXGI_PRESENT_ALLOW_TEARING`, and minimized / `DXGI_STATUS_OCCLUDED` handling. `resize()` **must** drain swapchain epochs and release **all** back-buffer `ComPtr`s before invoking `IDXGISwapChain::ResizeBuffers`. Capture lossless PNG screenshots via native Windows Imaging Component (`windowscodecs.lib`).
+  2. **Three Distinct Presentation Timing Measurements:** Separately record **(a) GPU Render Completion** (Direct queue fence/timestamp), **(b) CPU `Present()` Call Duration**, and **(c) Observed Display Refresh** (`IDXGISwapChain::GetFrameStatistics`).
+  3. **Waitable `FramePacer`:** Support `1, 2, 3` frames-in-flight and `Uncapped / 30 / 60 / 120` FPS targets using the DXGI frame-latency waitable handle + per-handle `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` (**zero busy-spin loops, zero per-frame `wait_for_gpu_idle()`**). Partition statistics explicitly into `Loading`, `Warmup`, and `SteadyState` windows, **never drop/filter slow frames**, and report **both** percentile-based (`1000.0 / P99_ms`, `1000.0 / P99.9_ms`) AND mean-of-slowest-`1%`/`0.1%` low FPS.
+- **Rejected Alternatives:**
+  - *Exclusive fullscreen (`SetFullscreenState(TRUE)`) or per-frame `wait_for_gpu_idle()`:* Rejected due to modern Windows flip-model guidance and severe GPU pipeline bubbles (`[VERIFIED]`).
+  - *Dropping outlier frames from steady-state FPS averages:* Rejected as statistically dishonest (`ADR-007`).
+- **Invariants:** Zero live back-buffer references during `ResizeBuffers`; zero busy-spin pacing loops; zero locks held across `WaitForSingleObject` or `Present()`.
+- **Unresolved Questions:** Multi-monitor variable-refresh-rate (VRR) dynamic cadence adaptation across mixed refresh rates (`[UNKNOWN]`).
+
+---
+
+## ADR-031: Unified 13-Stage Frame Telemetry & Section 14 GPU Allocation Benchmark Discipline
+- **Status:** Accepted (Milestone 6)
+- **Context:** End-to-end performance analysis requires low-overhead visibility across all CPU, I/O, streaming, submission, GPU, and presentation stages, as well as strict methodological precision when benchmarking D3D12 resource creation costs so suballocation metadata speedups are never conflated with full OS-resident resource creation and data initialization.
+- **Decision:**
+  1. **`FrameTelemetryCollector`:** Maintain a bounded lock-protected ring buffer recording all 13 runtime stages (frame total, pacing wait, guest command stream build/validate, command recording, descriptor publication, coherency sync, asset streamer pump, PSO cache ops, queue submit, GPU compute/direct timestamps, `Present()`, DXGI frame stats, memory/VRAM/handle counters). Support PIX CPU/GPU markers, Windows SDK `TraceLoggingProvider.h` ETW events, a documented zero-dependency compile-time Tracy C-API hook seam, JSON export, and an explicit enable/disable toggle with measured overhead.
+  2. **Section 14 6-Part GPU Allocation Measurement Discipline:** Every GPU allocation benchmark and report (`milestone-5-graphics-benchmarks.md` clarification + `milestone-6-execution-benchmarks.md`) must explicitly distinguish and measure separately:
+     1. **Heap metadata block suballocation** (CPU allocator bookkeeping only, no D3D12 call),
+     2. **`ID3D12Device::CreatePlacedResource`** inside an already-resident persistent `ID3D12Heap`,
+     3. **`ID3D12Device::CreateCommittedResource`** (implicit heap + OS `MakeResident`),
+     4. **Resource creation + upload/clear data initialization**,
+     5. **Explicit `ID3D12Device::MakeResident` / `Evict` residency cost**, and
+     6. **Deferred `RetirementManager` reclamation**.
+- **Rejected Alternatives:**
+  - *Bundling unbounded per-frame heap allocations into telemetry collection:* Rejected because telemetry itself would induce GC/heap jitter and memory growth during 30-minute endurance runs.
+  - *Presenting metadata-only or pre-resident placed suballocation times as if they included WDDM `MakeResident` + initial data upload:* Rejected per `ADR-007` evidence accuracy.
+- **Invariants:** Bounded fixed-capacity telemetry ring (`O(1)` memory over arbitrary runtimes); zero telemetry allocations on hot frame paths; explicit 6-part allocation disclosure in M5 & M6 benchmark reports.
+- **Unresolved Questions:** Live ETW/WPA trace ingestion automation in CI (`[INFERRED]`).

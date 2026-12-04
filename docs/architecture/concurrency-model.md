@@ -1,6 +1,6 @@
 # Project Zero — Concurrency & Synchronization Architecture
 
-> **Authority:** Formalizes `ADR-004`, `ADR-010`, `ADR-017`, `ADR-018`–`ADR-022`, and `ADR-023` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md), [milestone-4-kernel-spec.md](milestone-4-kernel-spec.md), and [milestone-5-graphics-spec.md](milestone-5-graphics-spec.md).
+> **Authority:** Formalizes `ADR-004`, `ADR-010`, `ADR-017`, `ADR-018`–`ADR-022`, `ADR-023`, and `ADR-027`–`ADR-031` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md), [milestone-4-kernel-spec.md](milestone-4-kernel-spec.md), [milestone-5-graphics-spec.md](milestone-5-graphics-spec.md), and [milestone-6-graphics-execution-spec.md](milestone-6-graphics-execution-spec.md).
 > **Goal:** Achieve predictable, deadlock-free multi-core scaling across modern x86-64 CPUs (1–32+ hardware threads) with deterministic frame pacing and zero data races.
 
 ---
@@ -23,8 +23,10 @@ No lock may **ever** be held across a blocking OS wait (`WaitOnAddress`, `GetQue
 
 | Level | Owner | Lock Type | Ordering & Scope Rules |
 | :---: | :--- | :--- | :--- |
-| **Level 0.3 (Outer)** | `GraphicsRuntime`, `D3d12DeviceContext` | `ContentionMutex` | Device lifecycle, shutdown, and DRED/device-loss diagnostic state. Released before blocking `wait_for_gpu_idle()`. |
+| **Level 0.3 (Outer)** | `GraphicsRuntime`, `D3d12DeviceContext`, `SwapchainPresenter` | `ContentionMutex` | Device/swapchain lifecycle, resize, and DRED/device-loss diagnostic state. Released before blocking `wait_for_gpu_idle()`, DXGI `Present()`, or frame-latency waitable object waits (`ADR-030`). |
+| **Level 0.35** | `AssetStreamer` | `ContentionMutex` | 10-state asset lifecycle table, bounded staging budget, and priority queues (`Low/Normal/High`). Never held across `AsyncIoEngine` waits, `Copy` queue submits, or GPU fence waits (`ADR-029`). |
 | **Level 0.4** | `GpuCoherencyManager` | 32× Shard `ContentionMutex` | Strictly ascending `GpuResourceId` shard order. Serializes dirty-page harvest / shadow diff / snapshot copy per resource. |
+| **Level 0.45** | `PipelineCache`, `IndirectExecutionManager` | `ContentionSharedMutex` / `ContentionMutex` | Concurrent PSO cache hits take shared lock; async worker compilation (`compile_graphics_async`) runs strictly **outside** all locks before brief exclusive insertion (`ADR-028`). |
 | **Level 0.5** | `KernelRuntime` | `ContentionMutex` | Lifecycle state transitions (`shutting_down_`). Released before blocking thread/I/O drains. |
 | **Level 0.6** | `GpuQueueContext` (`Direct`, `Compute`, `Copy`) | Per-Queue `ContentionMutex` | Strictly ordered **`Direct (0) < Compute (1) < Copy (2)`**. Pairs `ExecuteCommandLists` + `Signal(fence, next_epoch)` atomically per queue so fence epochs are strictly monotonic in submission order. Never held during CPU fence waits. |
 | **Level 0.65** | `DescriptorSystem` (`CpuDescriptorHeapPool`, `ShaderVisibleDescriptorHeap`) | Per-Heap `ContentionMutex` | Protects generation-checked CPU staging pools and shader-visible bindless/ring head/tail watermarks. |
@@ -40,7 +42,7 @@ No lock may **ever** be held across a blocking OS wait (`WaitOnAddress`, `GetQue
 | **Level 3.0** | `PhysicalMemoryManager` | Shard `ContentionMutex` | Ascending shard index. |
 | **Level 4.0** | `PersistentBackingArena` | Central Shard `ContentionMutex` | Ascending shard index. Thread-local cache (`TLC`) fast path requires **zero locks**. |
 | **Level 5.0** | `RetirementManager` | `ContentionMutex` | **Mandatory Invariant:** Ready reclamation callbacks (`reclaim_fn`) are moved into a local stack vector and invoked **after releasing** `RetirementManager`'s lock so callbacks freeing VA/physical/arena resources (Levels 2–4) can **never** cause lock-order inversion! |
-| **Level 5.5 (Leaf)** | `UnwindRegistry`, `CpuCompletionTimeline` | `ContentionMutex` | Leaf locks around registered `RtlAddFunctionTable` handles and out-of-order CPU ticket sets; never call back into outer subsystems while locked. |
+| **Level 5.5 (Leaf)** | `UnwindRegistry`, `CpuCompletionTimeline`, `FrameTelemetryCollector`, `FramePacer` | `ContentionMutex` | Leaf locks around registered `RtlAddFunctionTable` handles, out-of-order CPU ticket sets, and bounded telemetry rings (`FramePacer` waits strictly outside all locks via DXGI waitable handle + high-res timer). |
 | **Level 6.0 (Leaf)** | `MemoryBudgetTracker`, `OsMemoryCallCounts`, `DiagnosticsSystem`, `GuestTlsManager`, `MultiDomainTimelineHost` | Atomic counters / leaf slot lock | Acquires zero lower locks (`MultiDomainTimelineHost` epochs are lock-free atomics). |
 
 ---

@@ -99,3 +99,21 @@ __declspec(dllexport) uint64_t pz_g_run_compute_and_render(
 __declspec(dllexport) void* pz_g_get_readback_buffer(void) {
     return (void*)0;
 }
+
+__declspec(dllexport) uint64_t pz_g_m6_submit_scene_frame(
+    const void* guest_cmd_stream,
+    uint32_t stream_bytes,
+    uint32_t frame_index) {
+    (void)guest_cmd_stream;
+    (void)stream_bytes;
+    (void)frame_index;
+    return 0ULL;
+}
+
+__declspec(dllexport) uint64_t pz_g_m6_pump_and_present(
+    uint64_t frame_index,
+    uint64_t asset_handle) {
+    (void)frame_index;
+    (void)asset_handle;
+    return 0ULL;
+}

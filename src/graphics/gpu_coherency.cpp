@@ -28,6 +28,7 @@
 #include "pz/core/checked_math.hpp"
 #include "pz/core/cpu_features.hpp"
 #include "pz/core/scope.hpp"
+#include "pz/core/time.hpp"
 #include "pz/graphics/command_submission.hpp"
 
 namespace pz::graphics {
@@ -473,6 +474,16 @@ struct GpuCoherencyManager::Impl {
     bool avx2_available{false};
     std::array<Shard, kShardCount> shards{};
 
+    // Monotonic cumulative counters for per-frame delta queries (Milestone 6).
+    std::atomic<std::uint64_t> retired_virtual_protect_calls{0};
+    std::atomic<std::uint64_t> retired_page_trap_faults{0};
+    std::atomic<std::uint64_t> total_shadow_diff_scan_ns{0};
+    std::atomic<std::uint64_t> total_shadow_diff_scans{0};
+    std::atomic<std::uint64_t> total_uploaded_bytes{0};
+    std::atomic<std::uint64_t> total_readback_bytes{0};
+    mutable std::mutex delta_mutex{};
+    CoherencyFrameDeltas last_consumed_totals{};
+
     Impl(
         D3d12DeviceContext& dev,
         GpuMemoryManager& mem,
@@ -528,6 +539,7 @@ struct GpuCoherencyManager::Impl {
                         (void)ResetWriteWatch(e.write_watch_alloc, static_cast<SIZE_T>(e.write_watch_alloc_size));
                     }
                     e.readback_bytes_copied += rb.size;
+                    total_readback_bytes.fetch_add(rb.size, std::memory_order_relaxed);
                 }
             }
             if (rb.captured_gpu_version >= e.gpu_version) {
@@ -684,6 +696,8 @@ struct GpuCoherencyManager::Impl {
                         e.initial_full_sync_needed = false;
                     } else {
                         ++e.shadow_diff_scans;
+                        total_shadow_diff_scans.fetch_add(1, std::memory_order_relaxed);
+                        const core::Timestamp scan_start = core::MonotonicClock::now();
                         if (avx2_available) {
                             e.avx2_diff_used = true;
                             diff_and_update_shadow_avx2(
@@ -692,6 +706,10 @@ struct GpuCoherencyManager::Impl {
                             diff_and_update_shadow_scalar(
                                 cpu_src, e.shadow_buffer.data(), e.size_bytes, spans);
                         }
+                        const core::Duration scan_dur =
+                            core::elapsed_between(scan_start, core::MonotonicClock::now());
+                        total_shadow_diff_scan_ns.fetch_add(
+                            scan_dur.nanoseconds, std::memory_order_relaxed);
                     }
                     e.dirty_ranges.clear();
                     break;
@@ -873,6 +891,7 @@ struct GpuCoherencyManager::Impl {
             ++e.cpu_version;
             e.gpu_version = e.cpu_version;
             e.upload_bytes_copied += total_dirty_bytes;
+            total_uploaded_bytes.fetch_add(total_dirty_bytes, std::memory_order_relaxed);
 
             try {
                 e.pending_uploads.push_back(PendingUploadRecord{
@@ -986,6 +1005,12 @@ struct GpuCoherencyManager::Impl {
     void cleanup_entry_cpu_backing(ResourceEntry& e) noexcept {
         if (e.page_trap) {
             disarm_and_restore_page_trap_rw(*e.page_trap);
+            retired_virtual_protect_calls.fetch_add(
+                e.page_trap->virtual_protect_calls.load(std::memory_order_acquire),
+                std::memory_order_relaxed);
+            retired_page_trap_faults.fetch_add(
+                e.page_trap->page_trap_faults.load(std::memory_order_acquire),
+                std::memory_order_relaxed);
             unregister_trap_entry_global(e.page_trap.get());
             e.page_trap.reset();
         }
@@ -1658,6 +1683,60 @@ memory::LockContentionSnapshot GpuCoherencyManager::contention_stats() const noe
         total += shard.mutex.snapshot();
     }
     return total;
+}
+
+CoherencyFrameDeltas GpuCoherencyManager::total_counters() const noexcept {
+    CoherencyFrameDeltas totals{};
+    if (!impl_) {
+        return totals;
+    }
+    std::uint64_t active_vp = 0;
+    std::uint64_t active_faults = 0;
+    for (const Impl::Shard& shard : impl_->shards) {
+        std::unique_lock lock{shard.mutex};
+        for (const auto& [k, entry] : shard.entries) {
+            (void)k;
+            if (entry.page_trap) {
+                active_vp +=
+                    entry.page_trap->virtual_protect_calls.load(std::memory_order_acquire);
+                active_faults +=
+                    entry.page_trap->page_trap_faults.load(std::memory_order_acquire);
+            }
+        }
+    }
+    totals.virtual_protect_calls =
+        impl_->retired_virtual_protect_calls.load(std::memory_order_acquire) + active_vp;
+    totals.page_trap_faults =
+        impl_->retired_page_trap_faults.load(std::memory_order_acquire) + active_faults;
+    totals.shadow_diff_scan_ns = impl_->total_shadow_diff_scan_ns.load(std::memory_order_acquire);
+    totals.shadow_diff_scans = impl_->total_shadow_diff_scans.load(std::memory_order_acquire);
+    totals.uploaded_bytes = impl_->total_uploaded_bytes.load(std::memory_order_acquire);
+    totals.readback_bytes = impl_->total_readback_bytes.load(std::memory_order_acquire);
+    return totals;
+}
+
+CoherencyFrameDeltas GpuCoherencyManager::consume_frame_deltas() noexcept {
+    CoherencyFrameDeltas delta{};
+    if (!impl_) {
+        return delta;
+    }
+    const CoherencyFrameDeltas cur = total_counters();
+    std::unique_lock lock{impl_->delta_mutex};
+    const auto sub_sat = [](std::uint64_t a, std::uint64_t b) noexcept {
+        return (a >= b) ? (a - b) : 0ULL;
+    };
+    delta.virtual_protect_calls =
+        sub_sat(cur.virtual_protect_calls, impl_->last_consumed_totals.virtual_protect_calls);
+    delta.page_trap_faults =
+        sub_sat(cur.page_trap_faults, impl_->last_consumed_totals.page_trap_faults);
+    delta.shadow_diff_scan_ns =
+        sub_sat(cur.shadow_diff_scan_ns, impl_->last_consumed_totals.shadow_diff_scan_ns);
+    delta.shadow_diff_scans =
+        sub_sat(cur.shadow_diff_scans, impl_->last_consumed_totals.shadow_diff_scans);
+    delta.uploaded_bytes = sub_sat(cur.uploaded_bytes, impl_->last_consumed_totals.uploaded_bytes);
+    delta.readback_bytes = sub_sat(cur.readback_bytes, impl_->last_consumed_totals.readback_bytes);
+    impl_->last_consumed_totals = cur;
+    return delta;
 }
 
 void GpuCoherencyManager::shutdown() noexcept {

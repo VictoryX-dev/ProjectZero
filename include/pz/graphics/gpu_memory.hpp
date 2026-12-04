@@ -41,6 +41,27 @@ struct GpuTexture2DDesc {
     bool allow_uav{false};
     bool use_placed_suballocation{false};
     std::string_view debug_name{};
+    std::uint16_t mip_levels{1};
+    std::uint16_t array_size{1};
+};
+
+struct SubresourceFootprintInfo {
+    std::uint64_t offset{0};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::uint32_t row_pitch{0};
+    std::uint32_t num_rows{0};
+    std::uint64_t total_bytes{0};
+};
+
+struct PlacedBlockMetadataHandle {
+    GpuHeapId heap_id{};
+    std::uint64_t offset{0};
+    std::uint64_t size{0};
+
+    [[nodiscard]] constexpr bool is_valid() const noexcept {
+        return heap_id.is_valid() && size != 0;
+    }
 };
 
 struct UploadSlice {
@@ -66,6 +87,11 @@ struct GpuResourceInfo {
     bool is_texture{false};
     bool is_aliased{false};
     GpuResourceState initial_state{GpuResourceState::Common};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    std::uint32_t dxgi_format{0};
+    std::uint16_t mip_levels{1};
+    std::uint16_t array_size{1};
 };
 
 struct GpuMemoryMetrics {
@@ -101,6 +127,21 @@ public:
 
     [[nodiscard]] core::Result<GpuResourceId> create_texture_2d(
         const GpuTexture2DDesc& desc) noexcept;
+
+    // Computes D3D12 GetCopyableFootprints (512 B placement alignment, 256 B row pitch)
+    // for all mip_levels * array_size subresources and returns total required upload bytes.
+    [[nodiscard]] core::Result<std::uint64_t> query_texture_footprints(
+        const GpuTexture2DDesc& desc,
+        std::span<SubresourceFootprintInfo> out_footprints) const noexcept;
+
+    // Section 14 benchmark helpers: strictly separate metadata-only heap block suballocation
+    // and explicit OS residency calls (MakeResident / Evict) from CreatePlacedResource.
+    [[nodiscard]] core::Result<PlacedBlockMetadataHandle> allocate_placed_block_metadata_only(
+        std::uint64_t size_bytes) noexcept;
+    [[nodiscard]] core::Status free_placed_block_metadata_only(
+        PlacedBlockMetadataHandle handle) noexcept;
+    [[nodiscard]] core::Status make_resource_resident(GpuResourceId id) noexcept;
+    [[nodiscard]] core::Status evict_resource(GpuResourceId id) noexcept;
 
     // Creates a placed buffer aliasing the exact physical [heap, offset] range of an
     // existing placed buffer (for explicit D3D12 Aliasing barrier verification).

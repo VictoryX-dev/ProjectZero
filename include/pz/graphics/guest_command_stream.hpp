@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "pz/core/error.hpp"
+#include "pz/graphics/execute_indirect.hpp"
+#include "pz/graphics/gpu_memory.hpp"
+#include "pz/graphics/graphics_types.hpp"
+#include "pz/graphics/pipeline_cache.hpp"
+#include "pz/graphics/subresource_state.hpp"
+
+namespace pz::graphics {
+
+class ICommandRecorder;
+
+// =============================================================================
+// Layer 1: Original Project Zero Synthetic Guest Command Packet Vocabulary
+// (Explicitly an original Project Zero synthetic format — NOT Xbox GPU PM4
+//  or undocumented console hardware packets! ADR-027.)
+// =============================================================================
+
+enum class GuestCommandOpcode : std::uint16_t {
+    Nop = 0,
+    SetGraphicsPipeline = 1,
+    SetComputePipeline = 2,
+    SetViewportScissor = 3,
+    SetRootConstants = 4,
+    SetRootCbv = 5,
+    SetRootDescriptorTable = 6,
+    SetVertexBuffer = 7,
+    SetIndexBuffer = 8,
+    DrawInstanced = 9,
+    DrawIndexedInstanced = 10,
+    Dispatch = 11,
+    ExecuteIndirect = 12,
+    ResourceTransition = 13,
+    UavBarrier = 14,
+    BeginMarker = 15,
+    EndMarker = 16,
+    // Explicitly unsupported in Milestone 6 (DXR deferred to Milestone 10, ADR-027).
+    DispatchRaysUnsupportedInM6 = 0xFF00u,
+};
+
+struct GuestCommandHeader {
+    std::uint16_t opcode{0};
+    std::uint16_t flags{0};
+    std::uint32_t payload_bytes{0};
+};
+static_assert(sizeof(GuestCommandHeader) == 8);
+
+struct GuestCmdSetPipeline {
+    std::uint64_t pipeline_handle{0};
+    std::uint32_t primitive_topology{4};  // D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST = 4
+    std::uint32_t reserved{0};
+};
+
+struct GuestCmdSetViewportScissor {
+    float top_left_x{0.0f};
+    float top_left_y{0.0f};
+    float width{0.0f};
+    float height{0.0f};
+    float min_depth{0.0f};
+    float max_depth{1.0f};
+    std::int32_t scissor_left{0};
+    std::int32_t scissor_top{0};
+    std::int32_t scissor_right{0};
+    std::int32_t scissor_bottom{0};
+};
+
+struct GuestCmdSetRootConstantsHeader {
+    std::uint32_t is_compute{0};
+    std::uint32_t root_index{0};
+    std::uint32_t dest_offset{0};
+    std::uint32_t num_32bit_values{0};
+    // Followed immediately by `num_32bit_values * 4` bytes of constant data.
+};
+
+struct GuestCmdSetRootCbv {
+    std::uint32_t is_compute{0};
+    std::uint32_t root_index{0};
+    std::uint64_t resource_id{0};
+    std::uint64_t byte_offset{0};
+};
+
+struct GuestCmdSetRootTable {
+    std::uint32_t is_compute{0};
+    std::uint32_t root_index{0};
+    std::uint64_t gpu_descriptor_ptr{0};
+};
+
+struct GuestCmdSetVertexBuffer {
+    std::uint32_t slot{0};
+    std::uint32_t stride_bytes{0};
+    std::uint64_t resource_id{0};
+    std::uint64_t byte_offset{0};
+    std::uint32_t size_bytes{0};
+    std::uint32_t reserved{0};
+};
+
+struct GuestCmdSetIndexBuffer {
+    std::uint64_t resource_id{0};
+    std::uint64_t byte_offset{0};
+    std::uint32_t size_bytes{0};
+    std::uint32_t is_uint32{1};  // 1 = DXGI_FORMAT_R32_UINT, 0 = DXGI_FORMAT_R16_UINT
+};
+
+struct GuestCmdDrawInstanced {
+    std::uint32_t vertex_count{0};
+    std::uint32_t instance_count{0};
+    std::uint32_t start_vertex{0};
+    std::uint32_t start_instance{0};
+};
+
+struct GuestCmdDrawIndexedInstanced {
+    std::uint32_t index_count{0};
+    std::uint32_t instance_count{0};
+    std::uint32_t start_index{0};
+    std::int32_t base_vertex{0};
+    std::uint32_t start_instance{0};
+    std::uint32_t reserved{0};
+};
+
+struct GuestCmdDispatch {
+    std::uint32_t group_x{0};
+    std::uint32_t group_y{0};
+    std::uint32_t group_z{0};
+    std::uint32_t reserved{0};
+};
+
+struct GuestCmdExecuteIndirect {
+    std::uint64_t indirect_signature_handle{0};
+    std::uint64_t argument_buffer_id{0};
+    std::uint64_t argument_buffer_offset{0};
+    std::uint64_t count_buffer_id{0};
+    std::uint64_t count_buffer_offset{0};
+    std::uint32_t max_command_count{0};
+    std::uint32_t reserved{0};
+};
+
+struct GuestCmdResourceTransition {
+    std::uint64_t resource_id{0};
+    std::uint32_t before_state{0};
+    std::uint32_t after_state{0};
+    std::uint32_t subresource{kAllSubresources};
+    std::uint32_t reserved{0};
+};
+
+struct GuestCmdUavBarrier {
+    std::uint64_t resource_id{0};
+};
+
+// Helper builder for constructing valid synthetic guest command packet byte streams.
+class GuestCommandStreamBuilder {
+public:
+    void clear() noexcept { bytes_.clear(); }
+    [[nodiscard]] std::span<const std::byte> data() const noexcept { return bytes_; }
+    [[nodiscard]] std::size_t size_bytes() const noexcept { return bytes_.size(); }
+
+    void append_nop();
+    void append_set_graphics_pipeline(PipelineHandle pso, std::uint32_t topology = 4u);
+    void append_set_compute_pipeline(PipelineHandle pso);
+    void append_set_viewport_scissor(const GuestCmdSetViewportScissor& vp);
+    void append_set_root_constants(
+        bool is_compute,
+        std::uint32_t root_index,
+        std::span<const std::uint32_t> values,
+        std::uint32_t dest_offset = 0);
+    void append_set_root_cbv(
+        bool is_compute,
+        std::uint32_t root_index,
+        GpuResourceId resource_id,
+        std::uint64_t byte_offset = 0);
+    void append_set_root_table(
+        bool is_compute,
+        std::uint32_t root_index,
+        std::uint64_t gpu_descriptor_ptr);
+    void append_set_vertex_buffer(
+        std::uint32_t slot,
+        GpuResourceId resource_id,
+        std::uint64_t byte_offset,
+        std::uint32_t size_bytes,
+        std::uint32_t stride_bytes);
+    void append_set_index_buffer(
+        GpuResourceId resource_id,
+        std::uint64_t byte_offset,
+        std::uint32_t size_bytes,
+        bool is_uint32 = true);
+    void append_draw_instanced(
+        std::uint32_t vertex_count,
+        std::uint32_t instance_count,
+        std::uint32_t start_vertex = 0,
+        std::uint32_t start_instance = 0);
+    void append_draw_indexed_instanced(
+        std::uint32_t index_count,
+        std::uint32_t instance_count,
+        std::uint32_t start_index = 0,
+        std::int32_t base_vertex = 0,
+        std::uint32_t start_instance = 0);
+    void append_dispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z);
+    void append_execute_indirect(const GuestCmdExecuteIndirect& cmd);
+    void append_resource_transition(
+        GpuResourceId resource_id,
+        GpuResourceState before_state,
+        GpuResourceState after_state,
+        std::uint32_t subresource = kAllSubresources);
+    void append_uav_barrier(GpuResourceId resource_id);
+    void append_begin_marker(std::string_view label);
+    void append_end_marker();
+
+private:
+    void append_packet(GuestCommandOpcode op, const void* payload, std::uint32_t payload_bytes);
+    std::vector<std::byte> bytes_{};
+};
+
+// =============================================================================
+// Layer 2: Validated Runtime Command Stream (handles/bounds/state verified)
+// =============================================================================
+
+struct ValidatedCommand {
+    GuestCommandOpcode opcode{GuestCommandOpcode::Nop};
+    ID3D12PipelineState* pso{nullptr};
+    ID3D12RootSignature* root_sig{nullptr};
+    RootSignatureHandle bound_root_sig_handle{};
+    ID3D12Resource* resource{nullptr};
+    std::uint64_t gpu_va{0};
+    std::uint64_t u64_a{0};
+    std::uint64_t u64_b{0};
+    std::uint32_t u32_a{0};
+    std::uint32_t u32_b{0};
+    std::uint32_t u32_c{0};
+    std::uint32_t u32_d{0};
+    std::int32_t i32_a{0};
+    GuestCmdSetViewportScissor viewport{};
+    IndirectExecutionDesc indirect_exec{};
+    std::vector<std::uint32_t> constants{};
+    std::string marker{};
+};
+
+struct ValidatedCommandStream {
+    GpuQueueType target_queue{GpuQueueType::Direct};
+    std::vector<ValidatedCommand> commands{};
+    std::vector<GpuResourceId> referenced_resources{};
+    std::vector<PipelineHandle> referenced_pipelines{};
+    std::uint64_t source_packet_count{0};
+};
+
+// =============================================================================
+// Layer 3: Validator + Lowering onto ICommandRecorder (Direct or Command IR)
+// =============================================================================
+
+class GuestCommandValidator {
+public:
+    [[nodiscard]] core::Result<ValidatedCommandStream> validate_stream(
+        std::span<const std::byte> packet_bytes,
+        GpuQueueType target_queue,
+        const PipelineCache& pipelines,
+        const GpuMemoryManager& gpu_mem,
+        const IndirectExecutionManager* indirect_mgr = nullptr) const noexcept;
+
+    [[nodiscard]] core::Status execute_validated_stream(
+        const ValidatedCommandStream& stream,
+        ICommandRecorder& recorder,
+        SubresourceStateTracker* state_tracker = nullptr,
+        const IndirectExecutionManager* indirect_mgr = nullptr) const noexcept;
+};
+
+}  // namespace pz::graphics

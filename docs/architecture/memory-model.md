@@ -1,6 +1,6 @@
 # Project Zero — Memory & Coherency Architecture
 
-> **Authority:** Formalizes `ADR-002`, `ADR-003`, `ADR-008`, `ADR-009`, `ADR-011`, `ADR-012`, `ADR-013`, `ADR-014`, `ADR-017`, and `ADR-024` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md), and [milestone-5-graphics-spec.md](milestone-5-graphics-spec.md).
+> **Authority:** Formalizes `ADR-002`, `ADR-003`, `ADR-008`, `ADR-009`, `ADR-011`, `ADR-012`, `ADR-013`, `ADR-014`, `ADR-017`, `ADR-024`, `ADR-029`, and `ADR-031` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md), [milestone-5-graphics-spec.md](milestone-5-graphics-spec.md), and [milestone-6-graphics-execution-spec.md](milestone-6-graphics-execution-spec.md).
 > **Evidence Discipline:** Hardware architectural facts and empirical measurements are tagged `[VERIFIED]`, design deductions and unprofiled root-cause hypotheses `[INFERRED]`, and undocumented Xbox OS internals `[UNKNOWN]`.
 
 ---
@@ -149,3 +149,16 @@ Milestone 2 empirically evaluates four documented Windows x86-64 mechanisms via 
 >   6. `DirectGpuUploadHeap`: Capability-gated `D3D12_HEAP_TYPE_GPU_UPLOAD` (`= 5`, probed via `D3D12_FEATURE_D3D12_OPTIONS16 = 45`) / CPU-visible L1 custom WC heap; write-mostly non-aliased with `_mm_sfence()` / release barrier prior to submission.
 > - **EXPLICITLY OPEN / HARDWARE-BOUNDED UNSUPPORTED CLASS (Class 7):**
 >   7. **`UnsynchronizedConcurrentCpuGpuAliased`:** Fine-grained simultaneous CPU+GPU mutation without submission boundaries, or expecting GPU UAV writes to appear directly inside Win32 `MapViewOfFile3` CPU section aliases without an explicit GPU->CPU readback copy. **Deterministically rejected with `ErrorCategory::UnsupportedFeature`** because discrete PCIe VRAM (`ID3D12Heap`) cannot back Win32 `CreateFileMapping2` CPU section views (`[VERIFIED]`).
+
+---
+
+## 7. Milestone 6 Bounded Streaming Staging & 6-Part GPU Allocation Cost Model (`ADR-029`, `ADR-031`)
+
+1. **Bounded Async Streaming Staging Pool (`AssetStreamer`, `ADR-029`):** Asynchronous disk-to-VRAM texture and buffer streaming enforces a strict configurable staging byte budget (`max_staging_bytes`) with `Low`/`Normal`/`High` priority scheduling. When staging capacity is saturated, pending loads apply backpressure cleanly inside `UploadPending` without blocking render threads, returning the pre-published fallback checkerboard SRV until `DescriptorPublished` (after Copy queue upload completion and `Copy -> Direct` visibility synchronization).
+2. **6-Part GPU Allocation & Residency Cost Separation (`ADR-031`, Section 14):** To prevent conflating CPU allocator bookkeeping with OS/WDDM residency and data initialization, Project Zero strictly separates and benchmarks:
+   1. **Heap metadata block suballocation** (CPU allocator bookkeeping only),
+   2. **`ID3D12Device::CreatePlacedResource`** in an already-resident persistent `ID3D12Heap`,
+   3. **`ID3D12Device::CreateCommittedResource`** (implicit heap + OS `MakeResident`),
+   4. **Resource creation + upload/clear data initialization**,
+   5. **Explicit `ID3D12Device::MakeResident` / `Evict` residency transitions**, and
+   6. **Deferred `RetirementManager` reclamation**.

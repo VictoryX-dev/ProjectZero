@@ -64,6 +64,15 @@ struct CoherencyPrepareResult {
     bool upload_recorded{false};
 };
 
+struct CoherencyFrameDeltas {
+    std::uint64_t virtual_protect_calls{0};
+    std::uint64_t page_trap_faults{0};
+    std::uint64_t shadow_diff_scan_ns{0};
+    std::uint64_t shadow_diff_scans{0};
+    std::uint64_t uploaded_bytes{0};
+    std::uint64_t readback_bytes{0};
+};
+
 class GpuCoherencyManager {
 public:
     GpuCoherencyManager(
@@ -161,6 +170,11 @@ public:
         GpuResourceId id) const noexcept;
 
     [[nodiscard]] memory::LockContentionSnapshot contention_stats() const noexcept;
+
+    // Returns cumulative or per-frame delta counters across all registered coherent resources
+    // (virtual_protect_calls, page_trap_faults, shadow_diff_scan_ns, uploaded_bytes, etc.).
+    [[nodiscard]] CoherencyFrameDeltas consume_frame_deltas() noexcept;
+    [[nodiscard]] CoherencyFrameDeltas total_counters() const noexcept;
 
     void shutdown() noexcept;
 

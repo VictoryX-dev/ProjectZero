@@ -133,6 +133,8 @@ public:
         std::uint32_t start_slot,
         std::span<const D3D12_VERTEX_BUFFER_VIEW> views) noexcept = 0;
 
+    virtual void set_index_buffer(const D3D12_INDEX_BUFFER_VIEW* view) noexcept = 0;
+
     virtual void dispatch(
         std::uint32_t group_count_x,
         std::uint32_t group_count_y,
@@ -144,11 +146,27 @@ public:
         std::uint32_t start_vertex = 0,
         std::uint32_t start_instance = 0) noexcept = 0;
 
+    virtual void draw_indexed_instanced(
+        std::uint32_t index_count,
+        std::uint32_t instance_count,
+        std::uint32_t start_index = 0,
+        std::int32_t base_vertex = 0,
+        std::uint32_t start_instance = 0) noexcept = 0;
+
+    virtual void execute_indirect(
+        ID3D12CommandSignature* cmd_sig,
+        std::uint32_t max_cmd_count,
+        ID3D12Resource* arg_buffer,
+        std::uint64_t arg_offset,
+        ID3D12Resource* count_buffer = nullptr,
+        std::uint64_t count_offset = 0) noexcept = 0;
+
     virtual void begin_event_marker(std::string_view label) noexcept = 0;
     virtual void end_event_marker() noexcept = 0;
 
     [[nodiscard]] virtual std::uint64_t recorded_command_count() const noexcept = 0;
     [[nodiscard]] virtual std::uint64_t recorded_barrier_count() const noexcept = 0;
+    [[nodiscard]] virtual std::uint64_t coalesced_barrier_count() const noexcept = 0;
     [[nodiscard]] virtual core::Status close() noexcept = 0;
 };
 
@@ -195,7 +213,8 @@ public:
     [[nodiscard]] static core::Result<std::unique_ptr<CommandContextPool>> create(
         D3d12DeviceContext& device,
         memory::ITimelineProvider& timelines,
-        bool default_enable_command_ir = false) noexcept;
+        bool default_enable_command_ir = false,
+        bool default_enable_ir_barrier_coalescing = false) noexcept;
 
     ~CommandContextPool() noexcept;
 
@@ -206,7 +225,8 @@ public:
     // Allocators are NEVER reset until all dependent GPU fence epochs have completed!
     [[nodiscard]] core::Result<CommandContextLease> acquire_context(
         GpuQueueType queue_type,
-        std::optional<bool> override_command_ir = std::nullopt) noexcept;
+        std::optional<bool> override_command_ir = std::nullopt,
+        std::optional<bool> override_ir_barrier_coalescing = std::nullopt) noexcept;
 
     // Closes recorder, submits command list to queue, and schedules allocator reuse
     // strictly after the signaled epoch (plus any extra cross-queue dependencies) completes.

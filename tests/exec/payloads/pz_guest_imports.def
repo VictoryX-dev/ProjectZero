@@ -18,3 +18,5 @@ EXPORTS
     pz_k_report_checksum
     pz_g_run_compute_and_render
     pz_g_get_readback_buffer
+    pz_g_m6_submit_scene_frame
+    pz_g_m6_pump_and_present
