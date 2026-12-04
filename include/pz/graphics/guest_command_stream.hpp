@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
 
 #include "pz/core/error.hpp"
+#include "pz/graphics/command_submission.hpp"
 #include "pz/graphics/execute_indirect.hpp"
 #include "pz/graphics/gpu_memory.hpp"
 #include "pz/graphics/graphics_types.hpp"
@@ -253,8 +256,21 @@ struct ValidatedCommandStream {
 // Layer 3: Validator + Lowering onto ICommandRecorder (Direct or Command IR)
 // =============================================================================
 
+struct ParallelStreamSlice {
+    std::size_t begin_index{0};
+    std::size_t end_index{0};
+};
+
 class GuestCommandValidator {
 public:
+    GuestCommandValidator() noexcept = default;
+    ~GuestCommandValidator() noexcept;
+
+    GuestCommandValidator(const GuestCommandValidator&) = delete;
+    GuestCommandValidator& operator=(const GuestCommandValidator&) = delete;
+    GuestCommandValidator(GuestCommandValidator&&) noexcept;
+    GuestCommandValidator& operator=(GuestCommandValidator&&) noexcept;
+
     [[nodiscard]] core::Result<ValidatedCommandStream> validate_stream(
         std::span<const std::byte> packet_bytes,
         GpuQueueType target_queue,
@@ -267,6 +283,30 @@ public:
         ICommandRecorder& recorder,
         SubresourceStateTracker* state_tracker = nullptr,
         const IndirectExecutionManager* indirect_mgr = nullptr) const noexcept;
+
+    // Lowers a deterministic subrange [begin_index, end_index) of a ValidatedCommandStream
+    // onto a thread-owned ICommandRecorder (ADR-034).
+    [[nodiscard]] core::Status lower_validated_stream_slice(
+        const ValidatedCommandStream& stream,
+        std::size_t begin_index,
+        std::size_t end_index,
+        ICommandRecorder& recorder,
+        SubresourceStateTracker* state_tracker = nullptr,
+        const IndirectExecutionManager* indirect_mgr = nullptr) const noexcept;
+
+    // Partitions & lowers slices across `target_leases` in parallel (1..8 threads) using a
+    // lazily-initialized RAII worker pool while preserving deterministic command-list order
+    // for CommandContextPool::submit_batch_and_recycle.
+    [[nodiscard]] core::Status lower_stream_parallel(
+        const ValidatedCommandStream& stream,
+        std::span<CommandContextLease> target_leases,
+        std::span<const ParallelStreamSlice> slices,
+        const std::function<void(ICommandRecorder&, std::size_t)>& per_slice_prelude = {},
+        const IndirectExecutionManager* indirect_mgr = nullptr) const noexcept;
+
+private:
+    struct ParallelPool;
+    mutable std::atomic<ParallelPool*> parallel_pool_{nullptr};
 };
 
 }  // namespace pz::graphics

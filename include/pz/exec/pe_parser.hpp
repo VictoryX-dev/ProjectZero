@@ -79,7 +79,13 @@ struct PeTlsMetadata {
     std::uint64_t address_of_index{0};
     std::uint64_t address_of_callbacks{0};
     std::uint32_t size_of_zero_fill{0};
+    std::uint32_t characteristics{0};
+    std::uint32_t alignment_bytes{16};
+    std::uint64_t raw_template_bytes{0};
+    std::uint64_t total_tls_bytes{0};
     bool has_callbacks{false};
+    bool well_formed_for_static_tls{false};
+    std::string_view tls_rejection_reason{};
 };
 
 struct PeLoadConfigMetadata {

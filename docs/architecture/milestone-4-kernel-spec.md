@@ -2,9 +2,9 @@
 
 > **Authority:** Lead Architect & Coordinator (Architecture Lead)
 > **Locked Baselines:**
-> - `v0.1.0-foundation-zero` (`99d8dcf77804ee3741d19d4b44fa2af03bfdd47e`)
-> - `v0.2.0-memory-core` (`f2e5a43fab07a4b12ad5f898e8ac9f6a51b8d0bb`)
-> - `v0.3.0-native-execution` (`4412337fe360d2a19c50d8c0b52bb03a3378958e`)
+> - `v0.1.0-foundation-zero` (`be44ce12e3f58f56bc10e4ea315afa8e4650ce94`)
+> - `v0.2.0-memory-core` (`07e44e7f1dd66cbd638a484870195f780a84a84c`)
+> - `v0.3.0-native-execution` (`172fddee56cd562e3d73b06d2f69b37eae23a078`)
 > **Status:** Binding contract for Milestone 4 (`pz_kernel`). Contributors **must not** modify verified M1–M3 subsystems (`pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`) unless a demonstrated correctness bug is approved by the architecture lead, and **must not** redefine shared headers, lock-ordering rules, or directory boundaries.
 
 ---

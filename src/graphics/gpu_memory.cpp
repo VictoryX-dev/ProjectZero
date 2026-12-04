@@ -89,6 +89,7 @@ struct GpuMemoryManager::Impl {
         std::uint64_t capacity{0};
         std::vector<FreeRange> free_ranges{};
         bool allows_textures{false};
+        bool resident{true};
     };
 
     // Shared across aliased placed resources so the 64 KiB suballocator block is only
@@ -247,8 +248,11 @@ struct GpuMemoryManager::Impl {
 
     core::Result<std::pair<ID3D12Heap*, std::shared_ptr<PlacedBlockToken>>>
     allocate_placed_block_unlocked(std::uint64_t aligned_size, bool needs_texture_heap) noexcept {
-        // First-fit search across existing persistent DEFAULT heaps.
+        // First-fit search across existing resident persistent DEFAULT heaps.
         for (PlacedHeap& h : placed_heaps) {
+            if (!h.resident) {
+                continue;
+            }
             if (needs_texture_heap && !h.allows_textures) {
                 continue;
             }
@@ -275,6 +279,12 @@ struct GpuMemoryManager::Impl {
                     }
                 }
             }
+        }
+
+        if (config.max_placed_heaps > 0u && placed_heaps.size() >= config.max_placed_heaps) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::OutOfMemory,
+                "GpuMemoryConfig::max_placed_heaps limit reached"));
         }
 
         // Grow by allocating a new persistent DEFAULT ID3D12Heap.
@@ -1141,6 +1151,146 @@ core::Status GpuMemoryManager::evict_resource(GpuResourceId id) noexcept {
             static_cast<std::uint32_t>(hr)));
     }
     return core::Status{};
+}
+
+core::Status GpuMemoryManager::make_heap_resident(GpuHeapId heap_id) noexcept {
+    if (!impl_ || impl_->device.native_device() == nullptr || !heap_id.is_valid()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "invalid GpuHeapId"));
+    }
+
+    ComPtr<ID3D12Pageable> pageable{};
+    {
+        std::unique_lock lock{impl_->mutex};
+        bool found = false;
+        for (const auto& h : impl_->placed_heaps) {
+            if (h.id == heap_id) {
+                found = true;
+                if (h.resident) {
+                    return core::Status{};
+                }
+                pageable = h.heap;
+                break;
+            }
+        }
+        if (!found) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument, "GpuHeapId not found"));
+        }
+    }
+
+    if (!pageable) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "placed heap COM object is null"));
+    }
+
+    // Invoke OS MakeResident strictly outside Level 0.72 mutex (ADR-033).
+    ID3D12Pageable* raw = pageable.Get();
+    const HRESULT hr = impl_->device.native_device()->MakeResident(1, &raw);
+    if (FAILED(hr)) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::PlatformWin32,
+            "ID3D12Device::MakeResident(heap) failed",
+            static_cast<std::uint32_t>(hr)));
+    }
+
+    {
+        std::unique_lock lock{impl_->mutex};
+        for (auto& h : impl_->placed_heaps) {
+            if (h.id == heap_id) {
+                h.resident = true;
+                break;
+            }
+        }
+    }
+    return core::Status{};
+}
+
+core::Status GpuMemoryManager::evict_heap(GpuHeapId heap_id) noexcept {
+    if (!impl_ || impl_->device.native_device() == nullptr || !heap_id.is_valid()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "invalid GpuHeapId"));
+    }
+
+    ComPtr<ID3D12Pageable> pageable{};
+    {
+        std::unique_lock lock{impl_->mutex};
+        bool found = false;
+        for (const auto& h : impl_->placed_heaps) {
+            if (h.id == heap_id) {
+                found = true;
+                if (!h.resident) {
+                    return core::Status{};
+                }
+                pageable = h.heap;
+                break;
+            }
+        }
+        if (!found) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument, "GpuHeapId not found"));
+        }
+    }
+
+    if (!pageable) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "placed heap COM object is null"));
+    }
+
+    // Invoke OS Evict strictly outside Level 0.72 mutex (ADR-033).
+    ID3D12Pageable* raw = pageable.Get();
+    const HRESULT hr = impl_->device.native_device()->Evict(1, &raw);
+    if (FAILED(hr)) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::PlatformWin32,
+            "ID3D12Device::Evict(heap) failed",
+            static_cast<std::uint32_t>(hr)));
+    }
+
+    {
+        std::unique_lock lock{impl_->mutex};
+        for (auto& h : impl_->placed_heaps) {
+            if (h.id == heap_id) {
+                h.resident = false;
+                break;
+            }
+        }
+    }
+    return core::Status{};
+}
+
+bool GpuMemoryManager::is_heap_resident(GpuHeapId heap_id) const noexcept {
+    if (!impl_ || !heap_id.is_valid()) {
+        return false;
+    }
+    std::unique_lock lock{impl_->mutex};
+    for (const auto& h : impl_->placed_heaps) {
+        if (h.id == heap_id) {
+            return h.resident;
+        }
+    }
+    return false;
+}
+
+std::vector<GpuHeapId> GpuMemoryManager::active_placed_heaps() const {
+    std::vector<GpuHeapId> ids{};
+    if (!impl_) {
+        return ids;
+    }
+    std::unique_lock lock{impl_->mutex};
+    ids.reserve(impl_->placed_heaps.size());
+    for (const auto& h : impl_->placed_heaps) {
+        ids.push_back(h.id);
+    }
+    return ids;
+}
+
+std::size_t GpuMemoryManager::placed_heap_count() const noexcept {
+    if (!impl_) {
+        return 0;
+    }
+    std::unique_lock lock{impl_->mutex};
+    return impl_->placed_heaps.size();
 }
 
 core::Result<GpuResourceId> GpuMemoryManager::create_aliased_buffer_in_heap(

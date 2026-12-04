@@ -54,6 +54,13 @@ public:
         const GpuQueueContext& producer_queue,
         std::uint64_t producer_epoch) noexcept;
 
+    // Convenience alias matching ADR-034 cross-queue sync notation.
+    [[nodiscard]] core::Status wait_for_queue(
+        const GpuQueueContext& producer_queue,
+        std::uint64_t producer_epoch) noexcept {
+        return insert_gpu_wait(producer_queue, producer_epoch);
+    }
+
     // Polls ID3D12Fence::GetCompletedValue(), explicitly guarding UINT64_MAX device removal
     // (ADR-023) so MultiDomainTimelineHost / RetirementManager NEVER advance to UINT64_MAX.
     [[nodiscard]] core::Result<std::uint64_t> poll_completed_epoch() noexcept;

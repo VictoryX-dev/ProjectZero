@@ -2,11 +2,11 @@
 
 > **Authority:** Lead Architect & Coordinator (Architecture Lead)
 > **Locked Baselines:**
-> - `v0.1.0-foundation-zero` (`99d8dcf77804ee3741d19d4b44fa2af03bfdd47e`)
-> - `v0.2.0-memory-core` (`f2e5a43fab07a4b12ad5f898e8ac9f6a51b8d0bb`)
-> - `v0.3.0-native-execution` (`4412337fe360d2a19c50d8c0b52bb03a3378958e`)
-> - `v0.4.0-kernel-compatibility` (`be7c06780cc47dce3605cb32b3659179e289cb53`)
-> - `v0.5.0-graphics-foundation` (`c1c168416ae6c4115a89a71073dec138ba7f44b8`)
+> - `v0.1.0-foundation-zero` (`be44ce12e3f58f56bc10e4ea315afa8e4650ce94`)
+> - `v0.2.0-memory-core` (`07e44e7f1dd66cbd638a484870195f780a84a84c`)
+> - `v0.3.0-native-execution` (`172fddee56cd562e3d73b06d2f69b37eae23a078`)
+> - `v0.4.0-kernel-compatibility` (`58091da14bfa35575c3df5e46136371480483073`)
+> - `v0.5.0-graphics-foundation` (`3092c824c4edfb991e36dfa3bd9808a93d3918b2`)
 > **Status:** Binding contract for Milestone 6. **Production DXR is explicitly deferred to Milestone 10** (preserve clean enum/interface seams only; do NOT implement BLAS/TLAS builds or `DispatchRays` in Milestone 6).
 
 ---

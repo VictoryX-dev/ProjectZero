@@ -222,6 +222,21 @@ struct OwnedGraphicsDesc {
     }
 };
 
+struct OwnedComputeDesc {
+    RootSignatureHandle root_signature{};
+    std::vector<std::byte> cs_dxil{};
+    std::string debug_name{};
+
+    [[nodiscard]] ComputePipelineDesc as_view() const noexcept {
+        return ComputePipelineDesc{
+            .kind = PipelineKind::Compute,
+            .root_signature = root_signature,
+            .cs_dxil = cs_dxil,
+            .debug_name = debug_name,
+        };
+    }
+};
+
 }  // namespace
 
 #if defined(_MSC_VER)
@@ -246,7 +261,9 @@ struct PipelineCache::Impl {
 
     struct AsyncJob {
         std::uint64_t id{0};
-        OwnedGraphicsDesc desc{};
+        PipelineKind kind{PipelineKind::Graphics};
+        OwnedGraphicsDesc graphics_desc{};
+        OwnedComputeDesc compute_desc{};
         AsyncCompileStatus status{AsyncCompileStatus::Pending};
         PipelineHandle result_handle{};
     };
@@ -287,9 +304,32 @@ struct PipelineCache::Impl {
     std::atomic<std::uint64_t> cache_misses{0};
     std::atomic<std::uint64_t> async_submitted{0};
     std::atomic<std::uint64_t> async_completed{0};
+    std::atomic<std::uint64_t> async_pending{0};
+    std::atomic<std::uint64_t> fallback_substitutions{0};
     std::atomic<std::uint64_t> total_compile_ns{0};
     std::atomic<std::uint64_t> disk_loads{0};
     std::atomic<std::uint64_t> disk_rejections{0};
+
+    // Bounded compile latency ring buffer for exact p50/p95/p99/max telemetry (M7).
+    static constexpr std::size_t kCompileSampleCapacity = 1024u;
+    mutable std::mutex compile_stats_mutex{};
+    std::array<std::uint64_t, kCompileSampleCapacity> compile_samples{};
+    std::size_t compile_sample_count{0};
+    std::size_t compile_sample_cursor{0};
+    std::uint64_t compile_max_ns{0};
+
+    void record_compile_latency(std::uint64_t duration_ns) noexcept {
+        total_compile_ns.fetch_add(duration_ns, std::memory_order_relaxed);
+        std::scoped_lock lock{compile_stats_mutex};
+        compile_samples[compile_sample_cursor] = duration_ns;
+        compile_sample_cursor = (compile_sample_cursor + 1u) % kCompileSampleCapacity;
+        if (compile_sample_count < kCompileSampleCapacity) {
+            ++compile_sample_count;
+        }
+        if (duration_ns > compile_max_ns) {
+            compile_max_ns = duration_ns;
+        }
+    }
 
     Impl(D3d12DeviceContext& dev, memory::RetirementManager& ret) noexcept
         : device(dev),
@@ -530,7 +570,7 @@ struct PipelineCache::Impl {
 
         set_debug_name_utf8(pso.Get(), desc.debug_name);
         const core::Duration compile_dur = core::elapsed_between(t0, core::MonotonicClock::now());
-        total_compile_ns.fetch_add(compile_dur.nanoseconds, std::memory_order_relaxed);
+        record_compile_latency(compile_dur.nanoseconds);
 
         ComPtr<ID3D12PipelineState> discarded{};
         PipelineHandle result_handle{};
@@ -565,6 +605,118 @@ struct PipelineCache::Impl {
         return result_handle;
     }
 
+    [[nodiscard]] core::Result<PipelineHandle> compile_or_lookup_compute(
+        const ComputePipelineDesc& desc) noexcept {
+        if (desc.kind == PipelineKind::RaytracingUnsupportedInM6) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::UnsupportedFeature,
+                "Raytracing pipelines are deferred to Milestone 10 (ADR-027)"));
+        }
+        if (desc.cs_dxil.empty()) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument, "compute pipeline requires non-empty CS DXIL"));
+        }
+
+        const auto key_res = compute_compute_key_internal(desc);
+        if (!key_res.has_value()) {
+            return std::unexpected(key_res.error());
+        }
+        const PipelineCacheKey key = key_res.value();
+
+        ComPtr<ID3D12RootSignature> rs_com{};
+        {
+            std::shared_lock lock{mutex};
+            if (const auto hit = key_to_handle.find(key); hit != key_to_handle.end()) {
+                cache_hits.fetch_add(1, std::memory_order_relaxed);
+                return hit->second;
+            }
+            const auto rs_it = root_sigs.find(desc.root_signature.value());
+            if (rs_it == root_sigs.end()) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::InvalidArgument, "invalid root_signature handle"));
+            }
+            rs_com = rs_it->second.root_sig;
+        }
+
+        cache_misses.fetch_add(1, std::memory_order_relaxed);
+        const core::Timestamp t0 = core::MonotonicClock::now();
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};
+        pso_desc.pRootSignature = rs_com.Get();
+        pso_desc.CS = {desc.cs_dxil.data(), desc.cs_dxil.size()};
+
+        ComPtr<ID3D12PipelineState> pso{};
+        std::wstring lib_name{};
+        try {
+            lib_name = make_pipeline_library_name(key);
+        } catch (...) {
+        }
+
+        bool loaded_from_lib = false;
+        if (!lib_name.empty()) {
+            std::unique_lock lib_lock{library_mutex};
+            if (pipeline_lib) {
+                if (SUCCEEDED(pipeline_lib->LoadComputePipeline(
+                        lib_name.c_str(), &pso_desc, IID_PPV_ARGS(&pso)))) {
+                    loaded_from_lib = true;
+                }
+            }
+        }
+
+        if (!loaded_from_lib) {
+            const HRESULT hr =
+                device.native_device()->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&pso));
+            if (FAILED(hr)) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::PlatformWin32,
+                    "CreateComputePipelineState failed",
+                    static_cast<std::uint32_t>(hr)));
+            }
+            if (!lib_name.empty()) {
+                std::unique_lock lib_lock{library_mutex};
+                if (pipeline_lib) {
+                    (void)pipeline_lib->StorePipeline(lib_name.c_str(), pso.Get());
+                }
+            }
+        }
+
+        set_debug_name_utf8(pso.Get(), desc.debug_name);
+        const core::Duration compile_dur = core::elapsed_between(t0, core::MonotonicClock::now());
+        record_compile_latency(compile_dur.nanoseconds);
+
+        ComPtr<ID3D12PipelineState> discarded{};
+        PipelineHandle result_handle{};
+        {
+            std::unique_lock lock{mutex};
+            if (const auto existing = key_to_handle.find(key); existing != key_to_handle.end()) {
+                discarded = std::move(pso);
+                result_handle = existing->second;
+            } else {
+                const PipelineHandle h{next_pso_id.fetch_add(1, std::memory_order_relaxed)};
+                try {
+                    pipelines.emplace(
+                        h.value(),
+                        PipelineRecord{
+                            .handle = h,
+                            .key = key,
+                            .kind = PipelineKind::Compute,
+                            .root_sig_handle = desc.root_signature,
+                            .pso = std::move(pso),
+                        });
+                    key_to_handle.emplace(key, h);
+                    result_handle = h;
+                } catch (const std::bad_alloc&) {
+                    pipelines.erase(h.value());
+                    discarded = std::move(pso);
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::OutOfMemory, "failed to insert compute PSO into cache"));
+                }
+            }
+        }
+        discarded.Reset();
+        return result_handle;
+    }
+
     void record_completed_job_unlocked(std::uint64_t job_id) noexcept {
         try {
             completed_job_order.push_back(job_id);
@@ -581,7 +733,9 @@ struct PipelineCache::Impl {
     void worker_loop() noexcept {
         for (;;) {
             std::uint64_t job_id = 0;
-            OwnedGraphicsDesc desc_copy{};
+            PipelineKind kind = PipelineKind::Graphics;
+            OwnedGraphicsDesc graphics_copy{};
+            OwnedComputeDesc compute_copy{};
             {
                 std::unique_lock lock{async_mutex};
                 async_cv.wait(lock, [this]() noexcept {
@@ -596,12 +750,20 @@ struct PipelineCache::Impl {
                 if (it == async_jobs.end()) {
                     continue;
                 }
-                // Move OwnedGraphicsDesc out immediately so DXIL bytecode is not retained in async_jobs.
-                desc_copy = std::move(it->second.desc);
-                it->second.desc = OwnedGraphicsDesc{};
+                kind = it->second.kind;
+                // Move owned DXIL bytecode out immediately so it is not retained in async_jobs.
+                if (kind == PipelineKind::Compute) {
+                    compute_copy = std::move(it->second.compute_desc);
+                    it->second.compute_desc = OwnedComputeDesc{};
+                } else {
+                    graphics_copy = std::move(it->second.graphics_desc);
+                    it->second.graphics_desc = OwnedGraphicsDesc{};
+                }
             }
 
-            const auto res = compile_or_lookup_graphics(desc_copy.as_view());
+            const auto res = (kind == PipelineKind::Compute)
+                                 ? compile_or_lookup_compute(compute_copy.as_view())
+                                 : compile_or_lookup_graphics(graphics_copy.as_view());
 
             {
                 std::unique_lock lock{async_mutex};
@@ -615,6 +777,7 @@ struct PipelineCache::Impl {
                     record_completed_job_unlocked(job_id);
                 }
             }
+            async_pending.fetch_sub(1, std::memory_order_relaxed);
             async_completed.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -637,6 +800,7 @@ struct PipelineCache::Impl {
             async_queue.clear();
             completed_job_order.clear();
             async_jobs.clear();
+            async_pending.store(0, std::memory_order_relaxed);
         }
 
         // 2. Poll pending retirements.
@@ -922,115 +1086,7 @@ core::Result<PipelineHandle> PipelineCache::get_or_create_compute(
         return std::unexpected(core::Error::make(
             core::ErrorCategory::InvalidState, "PipelineCache is not initialized"));
     }
-    if (desc.kind == PipelineKind::RaytracingUnsupportedInM6) {
-        return std::unexpected(core::Error::make(
-            core::ErrorCategory::UnsupportedFeature,
-            "Raytracing pipelines are deferred to Milestone 10 (ADR-027)"));
-    }
-    if (desc.cs_dxil.empty()) {
-        return std::unexpected(core::Error::make(
-            core::ErrorCategory::InvalidArgument, "compute pipeline requires non-empty CS DXIL"));
-    }
-
-    const auto key_res = impl_->compute_compute_key_internal(desc);
-    if (!key_res.has_value()) {
-        return std::unexpected(key_res.error());
-    }
-    const PipelineCacheKey key = key_res.value();
-
-    ComPtr<ID3D12RootSignature> rs_com{};
-    {
-        std::shared_lock lock{impl_->mutex};
-        if (const auto hit = impl_->key_to_handle.find(key); hit != impl_->key_to_handle.end()) {
-            impl_->cache_hits.fetch_add(1, std::memory_order_relaxed);
-            return hit->second;
-        }
-        const auto rs_it = impl_->root_sigs.find(desc.root_signature.value());
-        if (rs_it == impl_->root_sigs.end()) {
-            return std::unexpected(core::Error::make(
-                core::ErrorCategory::InvalidArgument, "invalid root_signature handle"));
-        }
-        rs_com = rs_it->second.root_sig;
-    }
-
-    impl_->cache_misses.fetch_add(1, std::memory_order_relaxed);
-    const core::Timestamp t0 = core::MonotonicClock::now();
-
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};
-    pso_desc.pRootSignature = rs_com.Get();
-    pso_desc.CS = {desc.cs_dxil.data(), desc.cs_dxil.size()};
-
-    ComPtr<ID3D12PipelineState> pso{};
-    std::wstring lib_name{};
-    try {
-        lib_name = make_pipeline_library_name(key);
-    } catch (...) {
-    }
-
-    bool loaded_from_lib = false;
-    if (!lib_name.empty()) {
-        std::unique_lock lib_lock{impl_->library_mutex};
-        if (impl_->pipeline_lib) {
-            if (SUCCEEDED(impl_->pipeline_lib->LoadComputePipeline(
-                    lib_name.c_str(), &pso_desc, IID_PPV_ARGS(&pso)))) {
-                loaded_from_lib = true;
-            }
-        }
-    }
-
-    if (!loaded_from_lib) {
-        const HRESULT hr =
-            impl_->device.native_device()->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&pso));
-        if (FAILED(hr)) {
-            return std::unexpected(core::Error::make(
-                core::ErrorCategory::PlatformWin32,
-                "CreateComputePipelineState failed",
-                static_cast<std::uint32_t>(hr)));
-        }
-        if (!lib_name.empty()) {
-            std::unique_lock lib_lock{impl_->library_mutex};
-            if (impl_->pipeline_lib) {
-                (void)impl_->pipeline_lib->StorePipeline(lib_name.c_str(), pso.Get());
-            }
-        }
-    }
-
-    set_debug_name_utf8(pso.Get(), desc.debug_name);
-    const core::Duration compile_dur = core::elapsed_between(t0, core::MonotonicClock::now());
-    impl_->total_compile_ns.fetch_add(compile_dur.nanoseconds, std::memory_order_relaxed);
-
-    ComPtr<ID3D12PipelineState> discarded{};
-    PipelineHandle result_handle{};
-    {
-        std::unique_lock lock{impl_->mutex};
-        if (const auto existing = impl_->key_to_handle.find(key);
-            existing != impl_->key_to_handle.end()) {
-            discarded = std::move(pso);
-            result_handle = existing->second;
-        } else {
-            const PipelineHandle h{impl_->next_pso_id.fetch_add(1, std::memory_order_relaxed)};
-            try {
-                impl_->pipelines.emplace(
-                    h.value(),
-                    Impl::PipelineRecord{
-                        .handle = h,
-                        .key = key,
-                        .kind = PipelineKind::Compute,
-                        .root_sig_handle = desc.root_signature,
-                        .pso = std::move(pso),
-                    });
-                impl_->key_to_handle.emplace(key, h);
-                result_handle = h;
-            } catch (const std::bad_alloc&) {
-                impl_->pipelines.erase(h.value());
-                discarded = std::move(pso);
-                return std::unexpected(core::Error::make(
-                    core::ErrorCategory::OutOfMemory, "failed to insert compute PSO into cache"));
-            }
-        }
-    }
-    discarded.Reset();
-    return result_handle;
+    return impl_->compile_or_lookup_compute(desc);
 }
 
 core::Result<std::uint64_t> PipelineCache::compile_graphics_async(
@@ -1076,6 +1132,7 @@ core::Result<std::uint64_t> PipelineCache::compile_graphics_async(
         try {
             Impl::AsyncJob job{};
             job.id = job_id;
+            job.kind = PipelineKind::Graphics;
             job.status = res.has_value() ? AsyncCompileStatus::Ready : AsyncCompileStatus::Failed;
             if (res.has_value()) {
                 job.result_handle = res.value();
@@ -1099,10 +1156,12 @@ core::Result<std::uint64_t> PipelineCache::compile_graphics_async(
         try {
             Impl::AsyncJob job{};
             job.id = job_id;
-            job.desc = std::move(owned);
+            job.kind = PipelineKind::Graphics;
+            job.graphics_desc = std::move(owned);
             job.status = AsyncCompileStatus::Pending;
             impl_->async_jobs.emplace(job_id, std::move(job));
             impl_->async_queue.push_back(job_id);
+            impl_->async_pending.fetch_add(1, std::memory_order_relaxed);
         } catch (const std::bad_alloc&) {
             impl_->async_jobs.erase(job_id);
             return std::unexpected(core::Error::make(
@@ -1111,6 +1170,87 @@ core::Result<std::uint64_t> PipelineCache::compile_graphics_async(
     }
     impl_->async_cv.notify_one();
     return job_id;
+}
+
+core::Result<std::uint64_t> PipelineCache::compile_compute_async(
+    const ComputePipelineDesc& desc) noexcept {
+    if (!impl_) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "PipelineCache is not initialized"));
+    }
+    if (desc.kind == PipelineKind::RaytracingUnsupportedInM6) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::UnsupportedFeature,
+            "Raytracing pipelines are deferred to Milestone 10 (ADR-027)"));
+    }
+    if (desc.cs_dxil.empty()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument, "compute pipeline requires non-empty CS DXIL"));
+    }
+
+    OwnedComputeDesc owned{};
+    try {
+        owned.root_signature = desc.root_signature;
+        owned.cs_dxil.assign(desc.cs_dxil.begin(), desc.cs_dxil.end());
+        owned.debug_name = desc.debug_name;
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory, "failed to copy async compute pipeline desc"));
+    }
+
+    const std::uint64_t job_id = impl_->next_job_id.fetch_add(1, std::memory_order_relaxed);
+    impl_->async_submitted.fetch_add(1, std::memory_order_relaxed);
+
+    if (impl_->workers.empty()) {
+        const auto res = impl_->compile_or_lookup_compute(owned.as_view());
+        std::unique_lock lock{impl_->async_mutex};
+        try {
+            Impl::AsyncJob job{};
+            job.id = job_id;
+            job.kind = PipelineKind::Compute;
+            job.status = res.has_value() ? AsyncCompileStatus::Ready : AsyncCompileStatus::Failed;
+            if (res.has_value()) {
+                job.result_handle = res.value();
+            }
+            impl_->async_jobs.emplace(job_id, std::move(job));
+            impl_->record_completed_job_unlocked(job_id);
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::OutOfMemory, "failed to record async compute job result"));
+        }
+        impl_->async_completed.fetch_add(1, std::memory_order_relaxed);
+        return job_id;
+    }
+
+    {
+        std::unique_lock lock{impl_->async_mutex};
+        if (impl_->stop_workers) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidState, "PipelineCache is shutting down"));
+        }
+        try {
+            Impl::AsyncJob job{};
+            job.id = job_id;
+            job.kind = PipelineKind::Compute;
+            job.compute_desc = std::move(owned);
+            job.status = AsyncCompileStatus::Pending;
+            impl_->async_jobs.emplace(job_id, std::move(job));
+            impl_->async_queue.push_back(job_id);
+            impl_->async_pending.fetch_add(1, std::memory_order_relaxed);
+        } catch (const std::bad_alloc&) {
+            impl_->async_jobs.erase(job_id);
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::OutOfMemory, "failed to enqueue async compute PSO job"));
+        }
+    }
+    impl_->async_cv.notify_one();
+    return job_id;
+}
+
+void PipelineCache::record_fallback_substitution() noexcept {
+    if (impl_) {
+        impl_->fallback_substitutions.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 AsyncCompileStatus PipelineCache::poll_async_compile(
@@ -1454,9 +1594,32 @@ PipelineCacheMetrics PipelineCache::metrics() const noexcept {
     m.cache_misses = impl_->cache_misses.load(std::memory_order_relaxed);
     m.async_jobs_submitted = impl_->async_submitted.load(std::memory_order_relaxed);
     m.async_jobs_completed = impl_->async_completed.load(std::memory_order_relaxed);
+    m.async_jobs_pending = impl_->async_pending.load(std::memory_order_relaxed);
+    m.fallback_substitutions = impl_->fallback_substitutions.load(std::memory_order_relaxed);
     m.total_compile_time_ns = impl_->total_compile_ns.load(std::memory_order_relaxed);
     m.disk_cache_loads = impl_->disk_loads.load(std::memory_order_relaxed);
     m.disk_cache_rejections = impl_->disk_rejections.load(std::memory_order_relaxed);
+
+    std::array<std::uint64_t, Impl::kCompileSampleCapacity> sorted_samples{};
+    std::size_t sample_n = 0;
+    {
+        std::scoped_lock slock{impl_->compile_stats_mutex};
+        sample_n = impl_->compile_sample_count;
+        m.compile_max_ns = impl_->compile_max_ns;
+        if (sample_n > 0u) {
+            std::copy_n(impl_->compile_samples.begin(), sample_n, sorted_samples.begin());
+        }
+    }
+    if (sample_n > 0u) {
+        std::sort(sorted_samples.begin(), sorted_samples.begin() + static_cast<std::ptrdiff_t>(sample_n));
+        auto pct = [&](std::size_t p) noexcept -> std::uint64_t {
+            const std::size_t idx = ((sample_n - 1u) * p) / 100u;
+            return sorted_samples[idx];
+        };
+        m.compile_p50_ns = pct(50u);
+        m.compile_p95_ns = pct(95u);
+        m.compile_p99_ns = pct(99u);
+    }
     return m;
 }
 

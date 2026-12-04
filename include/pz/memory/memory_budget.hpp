@@ -10,11 +10,25 @@
 
 namespace pz::memory {
 
+enum class ConsoleMemoryProfile : std::uint8_t {
+    Custom = 0,
+    SeriesS_7_6GB = 1,
+    SeriesX_13_5GB = 2,
+};
+
+// Exact decimal gigabyte tenths (1 tenth = 100,000,000 B; ADR-011 GB vs GiB discipline).
+// Examples: decimal_gb_tenths(76) = 7,600,000,000 B (7.6 GB);
+//           decimal_gb_tenths(135) = 13,500,000,000 B (13.5 GB).
+[[nodiscard]] constexpr core::ByteSize decimal_gb_tenths(std::uint64_t tenths) noexcept {
+    return core::ByteSize{tenths * 100'000'000ULL};
+}
+
 struct MemoryBudgetConfig {
     core::ByteSize guest_physical_capacity{binary_gib(16)};
     core::ByteSize title_accessible_budget{binary_mib(13824)};
     core::ByteSize host_ram_limit{binary_gib(24)};
     core::ByteSize host_gpu_limit{binary_gib(16)};
+    ConsoleMemoryProfile profile{ConsoleMemoryProfile::Custom};
 
     [[nodiscard]] static constexpr MemoryBudgetConfig series_x_configurable(
         core::ByteSize title_budget = binary_mib(13824)) noexcept {
@@ -23,6 +37,7 @@ struct MemoryBudgetConfig {
             .title_accessible_budget = title_budget,
             .host_ram_limit = binary_gib(24),
             .host_gpu_limit = binary_gib(16),
+            .profile = ConsoleMemoryProfile::Custom,
         };
     }
 
@@ -33,6 +48,35 @@ struct MemoryBudgetConfig {
             .title_accessible_budget = title_budget,
             .host_ram_limit = binary_gib(24),
             .host_gpu_limit = binary_gib(16),
+            .profile = ConsoleMemoryProfile::Custom,
+        };
+    }
+
+    // ADR-033: Series S pressure profile — 10 GiB (10,737,418,240 B) guest physical capacity,
+    // 7.6 GB decimal (7,600,000,000 B / 7.078 GiB) title-accessible budget.
+    [[nodiscard]] static constexpr MemoryBudgetConfig series_s_pressure_profile(
+        core::ByteSize host_ram = binary_gib(24),
+        core::ByteSize host_gpu = binary_gib(16)) noexcept {
+        return MemoryBudgetConfig{
+            .guest_physical_capacity = binary_gib(10),
+            .title_accessible_budget = decimal_gb_tenths(76),
+            .host_ram_limit = host_ram,
+            .host_gpu_limit = host_gpu,
+            .profile = ConsoleMemoryProfile::SeriesS_7_6GB,
+        };
+    }
+
+    // ADR-033: Series X pressure profile — 16 GiB (17,179,869,184 B) guest physical capacity,
+    // 13.5 GB decimal (13,500,000,000 B / 12.573 GiB) title-accessible budget.
+    [[nodiscard]] static constexpr MemoryBudgetConfig series_x_pressure_profile(
+        core::ByteSize host_ram = binary_gib(24),
+        core::ByteSize host_gpu = binary_gib(16)) noexcept {
+        return MemoryBudgetConfig{
+            .guest_physical_capacity = binary_gib(16),
+            .title_accessible_budget = decimal_gb_tenths(135),
+            .host_ram_limit = host_ram,
+            .host_gpu_limit = host_gpu,
+            .profile = ConsoleMemoryProfile::SeriesX_13_5GB,
         };
     }
 };

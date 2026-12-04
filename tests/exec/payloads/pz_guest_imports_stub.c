@@ -117,3 +117,23 @@ __declspec(dllexport) uint64_t pz_g_m6_pump_and_present(
     (void)asset_handle;
     return 0ULL;
 }
+
+__declspec(dllexport) uint64_t pz_guest_poll_gamepad(
+    uint32_t port_index,
+    void* out_snapshot) {
+    (void)port_index;
+    (void)out_snapshot;
+    return 0ULL;
+}
+
+__declspec(dllexport) uint64_t pz_guest_submit_audio_frames(
+    uint32_t voice_id,
+    const float* interleaved_stereo_f32,
+    uint32_t frame_count,
+    float gain) {
+    (void)voice_id;
+    (void)interleaved_stereo_f32;
+    (void)frame_count;
+    (void)gain;
+    return 0ULL;
+}

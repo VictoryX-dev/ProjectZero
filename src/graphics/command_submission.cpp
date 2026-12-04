@@ -1198,6 +1198,7 @@ struct CommandContextLease::Entry {
     ComPtr<ID3D12GraphicsCommandList> cmd_list{};
     DirectD3d12CommandRecorder direct_recorder{};
     LinearCommandIrRecorder ir_recorder{};
+    std::uint32_t last_owner_tid{0};
     bool active_ir{false};
     bool is_closed{false};
     bool is_open_and_clean{false};
@@ -1360,6 +1361,90 @@ core::Result<std::unique_ptr<CommandContextPool>> CommandContextPool::create(
     }
 }
 
+core::Status CommandContextPool::prewarm_contexts(
+    GpuQueueType queue_type,
+    std::uint32_t count) noexcept {
+    if (!impl_ || queue_type >= GpuQueueType::Count || impl_->device.native_device() == nullptr) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "invalid queue_type or shut-down CommandContextPool"));
+    }
+    if (count == 0) {
+        return {};
+    }
+
+    auto& qp = impl_->pools[static_cast<std::size_t>(queue_type)];
+    std::uint32_t existing = 0;
+    {
+        std::lock_guard lock(qp.mutex);
+        existing = static_cast<std::uint32_t>(qp.owned.size());
+    }
+    if (existing >= count) {
+        return {};
+    }
+
+    const std::uint32_t to_create = count - existing;
+    const D3D12_COMMAND_LIST_TYPE d3d_type = to_d3d12_type(queue_type);
+
+    // Create allocators & command lists strictly outside qp.mutex!
+    std::vector<std::unique_ptr<CommandContextLease::Entry>> batch;
+    try {
+        batch.reserve(to_create);
+    } catch (...) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory,
+            "out of memory reserving prewarm batch"));
+    }
+
+    for (std::uint32_t i = 0; i < to_create; ++i) {
+        ComPtr<ID3D12CommandAllocator> alloc;
+        HRESULT hr = impl_->device.native_device()->CreateCommandAllocator(d3d_type, IID_PPV_ARGS(&alloc));
+        if (FAILED(hr)) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::PlatformWin32,
+                "ID3D12Device::CreateCommandAllocator failed in prewarm_contexts",
+                static_cast<std::uint32_t>(hr)));
+        }
+        ComPtr<ID3D12GraphicsCommandList> cmd;
+        hr = impl_->device.native_device()->CreateCommandList(
+            0, d3d_type, alloc.Get(), nullptr, IID_PPV_ARGS(&cmd));
+        if (FAILED(hr)) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::PlatformWin32,
+                "ID3D12Device::CreateCommandList failed in prewarm_contexts",
+                static_cast<std::uint32_t>(hr)));
+        }
+        try {
+            auto created = std::make_unique<CommandContextLease::Entry>();
+            created->queue_type = queue_type;
+            created->allocator = std::move(alloc);
+            created->cmd_list = std::move(cmd);
+            created->is_open_and_clean = true;
+            created->is_closed = false;
+            batch.push_back(std::move(created));
+        } catch (...) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::OutOfMemory,
+                "out of memory creating prewarm CommandContextLease::Entry"));
+        }
+    }
+
+    std::lock_guard lock(qp.mutex);
+    for (auto& created : batch) {
+        CommandContextLease::Entry* raw = created.get();
+        try {
+            qp.owned.push_back(std::move(created));
+            qp.ready.push_back(raw);
+            ++qp.total_created;
+        } catch (...) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::OutOfMemory,
+                "out of memory registering prewarmed contexts"));
+        }
+    }
+    return {};
+}
+
 core::Result<CommandContextLease> CommandContextPool::acquire_context(
     GpuQueueType queue_type,
     std::optional<bool> override_command_ir,
@@ -1373,6 +1458,7 @@ core::Result<CommandContextLease> CommandContextPool::acquire_context(
     const bool use_ir = override_command_ir.value_or(impl_->default_enable_ir);
     const bool use_coalesce =
         override_ir_barrier_coalescing.value_or(impl_->default_enable_coalescing);
+    const std::uint32_t tid = static_cast<std::uint32_t>(GetCurrentThreadId());
     auto& qp = impl_->pools[static_cast<std::size_t>(queue_type)];
 
     CommandContextLease::Entry* entry = nullptr;
@@ -1381,7 +1467,19 @@ core::Result<CommandContextLease> CommandContextPool::acquire_context(
         std::lock_guard lock(qp.mutex);  // Level 0.68
         impl_->reclaim_queue_unlocked(qp);
         if (!qp.ready.empty()) {
-            entry = qp.ready.back();
+            // Prefer thread-affine ready context (last_owner_tid == tid) to minimize cross-core
+            // cache-line bouncing on parallel multi-thread recording (ADR-034).
+            std::size_t pick_idx = qp.ready.size() - 1u;
+            for (std::size_t i = qp.ready.size(); i > 0; --i) {
+                if (qp.ready[i - 1u]->last_owner_tid == tid) {
+                    pick_idx = i - 1u;
+                    break;
+                }
+            }
+            entry = qp.ready[pick_idx];
+            if (pick_idx + 1u < qp.ready.size()) {
+                qp.ready[pick_idx] = qp.ready.back();
+            }
             qp.ready.pop_back();
             was_reused = true;
             ++qp.total_reused;
@@ -1450,6 +1548,7 @@ core::Result<CommandContextLease> CommandContextPool::acquire_context(
         }
     }
 
+    entry->last_owner_tid = tid;
     entry->active_ir = use_ir;
     entry->is_closed = false;
     if (use_ir) {
@@ -1464,24 +1563,57 @@ core::Result<CommandSubmissionTicket> CommandContextPool::submit_and_recycle(
     CommandContextLease lease,
     GpuQueueContext& queue,
     std::span<const memory::FenceDependency> extra_deps) noexcept {
-    if (!impl_ || !lease.valid()) {
+    return submit_batch_and_recycle(
+        std::span<CommandContextLease>{&lease, 1}, queue, extra_deps);
+}
+
+core::Result<CommandSubmissionTicket> CommandContextPool::submit_batch_and_recycle(
+    std::span<CommandContextLease> leases,
+    GpuQueueContext& queue,
+    std::span<const memory::FenceDependency> extra_deps) noexcept {
+    if (!impl_ || leases.empty()) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::InvalidArgument,
-            "invalid CommandContextLease"));
+            "submit_batch_and_recycle requires at least one valid CommandContextLease"));
     }
-    if (lease.queue_type() != queue.queue_type()) {
+
+    for (const auto& lease : leases) {
+        if (!lease.valid()) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument,
+                "invalid CommandContextLease in batch"));
+        }
+        if (lease.queue_type() != queue.queue_type()) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument,
+                "CommandContextLease queue_type does not match target GpuQueueContext"));
+        }
+    }
+
+    std::vector<ID3D12CommandList*> raw_lists;
+    try {
+        raw_lists.reserve(leases.size());
+    } catch (...) {
         return std::unexpected(core::Error::make(
-            core::ErrorCategory::InvalidArgument,
-            "CommandContextLease queue_type does not match target GpuQueueContext"));
+            core::ErrorCategory::OutOfMemory,
+            "out of memory reserving command list batch array"));
     }
 
-    if (auto close_st = lease.recorder().close(); !close_st.has_value()) {
-        return std::unexpected(close_st.error());
+    for (auto& lease : leases) {
+        const bool rec_closed = lease.entry_->is_closed ||
+            (lease.entry_->active_ir ? lease.entry_->ir_recorder.is_closed()
+                                     : lease.entry_->direct_recorder.is_closed());
+        if (!rec_closed) {
+            if (auto close_st = lease.recorder().close(); !close_st.has_value()) {
+                return std::unexpected(close_st.error());
+            }
+        }
+        lease.entry_->is_closed = true;
+        raw_lists.push_back(lease.native_command_list());
     }
-    lease.entry_->is_closed = true;
 
-    ID3D12CommandList* raw_list = lease.native_command_list();
-    auto ticket_res = queue.submit_ticket(std::span<ID3D12CommandList* const>{&raw_list, 1});
+    // Single ExecuteCommandLists(N) + single fence Signal in deterministic array order!
+    auto ticket_res = queue.submit_ticket(raw_lists);
     if (!ticket_res.has_value()) {
         return std::unexpected(ticket_res.error());
     }
@@ -1495,12 +1627,14 @@ core::Result<CommandSubmissionTicket> CommandContextPool::submit_and_recycle(
         deps_built = true;
     } catch (...) {
         // Fallback: wait synchronously on CPU. Only recycle with empty deps if there are
-        // no extra_deps AND the synchronous wait actually succeeded; otherwise keep the
-        // entry parked in qp.owned until pool shutdown so we NEVER prematurely Reset() it.
+        // no extra_deps AND the synchronous wait actually succeeded; otherwise keep entries
+        // parked safely in qp.owned until pool shutdown so we NEVER prematurely Reset() them.
         const auto wait_st = queue.wait_for_epoch_cpu(ticket_res->epoch);
         if (!wait_st.has_value() || !extra_deps.empty()) {
-            lease.entry_ = nullptr;
-            lease.pool_ = nullptr;
+            for (auto& lease : leases) {
+                lease.entry_ = nullptr;
+                lease.pool_ = nullptr;
+            }
             return *ticket_res;
         }
         deps.clear();
@@ -1508,7 +1642,9 @@ core::Result<CommandSubmissionTicket> CommandContextPool::submit_and_recycle(
     }
 
     if (deps_built) {
-        recycle_after_submission(std::move(lease), deps);
+        for (auto& lease : leases) {
+            recycle_after_submission(std::move(lease), deps);
+        }
     }
     return *ticket_res;
 }

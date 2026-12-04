@@ -117,7 +117,13 @@ struct PipelineCacheMetrics {
     std::uint64_t root_signature_count{0};
     std::uint64_t async_jobs_submitted{0};
     std::uint64_t async_jobs_completed{0};
+    std::uint64_t async_jobs_pending{0};
+    std::uint64_t fallback_substitutions{0};
     std::uint64_t total_compile_time_ns{0};
+    std::uint64_t compile_p50_ns{0};
+    std::uint64_t compile_p95_ns{0};
+    std::uint64_t compile_p99_ns{0};
+    std::uint64_t compile_max_ns{0};
     std::uint64_t disk_cache_loads{0};
     std::uint64_t disk_cache_rejections{0};
     bool using_pipeline_library{false};
@@ -158,9 +164,14 @@ public:
     [[nodiscard]] core::Result<std::uint64_t> compile_graphics_async(
         const GraphicsPipelineDesc& desc) noexcept;
 
+    [[nodiscard]] core::Result<std::uint64_t> compile_compute_async(
+        const ComputePipelineDesc& desc) noexcept;
+
     [[nodiscard]] AsyncCompileStatus poll_async_compile(
         std::uint64_t job_id,
         PipelineHandle& out_handle) noexcept;
+
+    void record_fallback_substitution() noexcept;
 
     [[nodiscard]] ID3D12PipelineState* native_pipeline(PipelineHandle h) const noexcept;
     [[nodiscard]] ID3D12RootSignature* native_root_signature(RootSignatureHandle h) const noexcept;

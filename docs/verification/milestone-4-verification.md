@@ -4,9 +4,9 @@
 > **Verifier:** Independent Verification & Correctness Engineer (Independent Verification Engineer)
 > **Authority:** [milestone-4-kernel-spec.md](../architecture/milestone-4-kernel-spec.md) (`ADR-018` through `ADR-022`)
 > **Locked Baselines Verified (`[VERIFIED]` via `git diff --name-only v0.3.0-native-execution`):**
-> - Milestone 1: `v0.1.0-foundation-zero` (`99d8dcf77804ee3741d19d4b44fa2af03bfdd47e`) — **0 files modified**
-> - Milestone 2: `v0.2.0-memory-core` (`f2e5a43fab07a4b12ad5f898e8ac9f6a51b8d0bb`) — **0 files modified**
-> - Milestone 3: `v0.3.0-native-execution` (`4412337fe360d2a19c50d8c0b52bb03a3378958e`) — **0 `include/pz/{core,platform,memory,exec}/` or `src/{core,platform,memory,exec}/` files modified**
+> - Milestone 1: `v0.1.0-foundation-zero` (`be44ce12e3f58f56bc10e4ea315afa8e4650ce94`) — **0 files modified**
+> - Milestone 2: `v0.2.0-memory-core` (`07e44e7f1dd66cbd638a484870195f780a84a84c`) — **0 files modified**
+> - Milestone 3: `v0.3.0-native-execution` (`172fddee56cd562e3d73b06d2f69b37eae23a078`) — **0 `include/pz/{core,platform,memory,exec}/` or `src/{core,platform,memory,exec}/` files modified**
 > **Honesty & Scope Disclosure (`ADR-007`, `ADR-012`, `ADR-014`, `ADR-020`, `ADR-022`):**
 > - Project Zero **does not** execute retail or commercial Xbox software; all guest workloads are original, freestanding, source-built synthetic AMD64 PE32+ payloads (`payload_m4_integrated.dll`, `payload_tls_static_rejected.dll`, plus M3 payloads).
 > - Native in-process execution is **NOT a security sandbox**.

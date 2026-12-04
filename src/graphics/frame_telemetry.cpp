@@ -335,6 +335,18 @@ core::Status FrameTelemetryCollector::export_json(
                 << ", \"ws_bytes\": " << s.process_working_set_bytes
                 << ", \"active_res\": " << s.active_gpu_resources
                 << ", \"active_desc\": " << s.active_descriptors
+                << ", \"sync_stall_ns\": " << s.sync_stall_ns
+                << ", \"res_make_res_ns\": " << s.residency_make_resident_ns
+                << ", \"res_evict_ns\": " << s.residency_evict_ns
+                << ", \"res_make_res_ops\": " << s.residency_make_resident_ops
+                << ", \"res_evict_ops\": " << s.residency_evict_ops
+                << ", \"resident_heap_bytes\": " << s.resident_heap_bytes
+                << ", \"evicted_heap_bytes\": " << s.evicted_heap_bytes
+                << ", \"async_pso_pending\": " << s.async_pso_pending
+                << ", \"fallback_pso_draws\": " << s.fallback_pso_draws
+                << ", \"parallel_cmd_lists\": " << s.parallel_command_lists
+                << ", \"audio_quanta\": " << s.audio_quanta_mixed
+                << ", \"audio_underruns\": " << s.audio_underruns
                 << "}" << (i + 1u < recent.size() ? "," : "") << "\n";
         }
         ofs << "  ]\n";

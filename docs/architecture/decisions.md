@@ -435,3 +435,73 @@
   - *Presenting metadata-only or pre-resident placed suballocation times as if they included WDDM `MakeResident` + initial data upload:* Rejected per `ADR-007` evidence accuracy.
 - **Invariants:** Bounded fixed-capacity telemetry ring (`O(1)` memory over arbitrary runtimes); zero telemetry allocations on hot frame paths; explicit 6-part allocation disclosure in M5 & M6 benchmark reports.
 - **Unresolved Questions:** Live ETW/WPA trace ingestion automation in CI (`[INFERRED]`).
+
+
+---
+
+## ADR-032: OS-Sanctioned Host Donor Bank for Well-Formed PE32+ Static TLS (Zero `gs:[58h]` TEB Tampering)
+- **Status:** Accepted (Milestone 7 — Specified in [milestone-7-scale-compatibility-spec.md](milestone-7-scale-compatibility-spec.md))
+- **Context:** Milestones 3 and 4 (`ADR-016`, `ADR-020`) rejected PE static TLS because MSVC x64 `__declspec(thread)` emits direct `mov rax, gs:[58h]; mov rdx, [rax + rdx*8]` indexing into `ntdll`-owned `TEB->ThreadLocalStoragePointer`, with zero `.reloc` entries in `.text` for RIP-relative `_tls_index` loads and arbitrary `/O2` instruction scheduling (`[VERIFIED]` via `dumpbin` disassembly). Mutating `gs:[58h]` directly or heuristically patching `.text` instructions is unsound and prohibited.
+- **Decision:**
+  1. **Host Static-TLS Donor Bank (`StaticTlsSlotBank`):** Build `8` tiny (`~4 KiB`) host support DLLs (`pz_tls_donor_0` .. `pz_tls_donor_7`) compiled cleanly by `cl.exe` with standard `__declspec(thread) __declspec(align(64)) unsigned char g_pz_tls_slot_storage[65536]` (`64 KiB` capacity) and exporting `pz_donor_get_tls_index()` and `pz_donor_get_thread_block()`. Load and **pin** their `HMODULE`s for process lifetime via `LoadLibraryExW` (never calling `FreeLibrary` while threads execute). **Zero undocumented TEB/GS intrinsics exist anywhere in Project Zero.**
+  2. **Strict Well-Formed `.tls` Validation:** `PeParser` and `ModuleLoader` accept PE32+ static TLS **iff** `StartAddressOfRawData` matches the exact start VA of a dedicated non-executable `.tls` section (so `IMAGE_REL_AMD64_SECREL` offsets match template offset `0`), `total_tls_bytes <= 64 KiB`, alignment `<= 64 B`, `AddressOfIndex` lies in a writable data section, and all `PIMAGE_TLS_CALLBACK` entries target executable sections. Malformed or mid-section merged `.tls` images (including M4's `payload_tls_static_rejected.dll`) remain **deterministically rejected with `ErrorCategory::UnsupportedFeature`**, preserving 100% of M1–M6 regression tests.
+  3. **Generation-Tracked Per-Thread Initialization & Callbacks:** Write the leased donor's OS `_tls_index` into the guest module's `*AddressOfIndex` during Phase 1 staging; initialize each thread's donor block (`memcpy` template + `memset` zero-fill) via `FlsAlloc` `(slot, generation)` tracking on first entry; and execute `PIMAGE_TLS_CALLBACK` (`DLL_PROCESS_ATTACH`, `DLL_THREAD_ATTACH`, `DLL_THREAD_DETACH`, `DLL_PROCESS_DETACH`) under SEH guard strictly **outside** `ModuleLoader::mutex_` while holding `ModuleExecutionLease`.
+- **Rejected Alternatives:**
+  - *Direct `gs:[58h]` TEB array reallocation/mutation:* Rejected due to `ntdll` private ownership and cross-thread corruption (`ADR-016`, `ADR-020`).
+  - *Heuristic `.text` x86-64 disassembly/patching:* Rejected because `/O2` interleaves and hoists `gs:[58h]` loads without `.reloc` metadata, risking silent corruption of embedded jump tables/constants (`[VERIFIED]`).
+  - *Dynamic `FreeLibrary` on donor DLLs during `unload_module`:* Rejected in favor of process-pinned donors + monotonic `generation` re-initialization to eliminate OS loader TLS teardown races.
+- **Invariants:** Zero `__readgsqword(0x58)` / `NtCurrentTeb` usage; zero `.text` rewriting; zero callbacks invoked under `ModuleLoader::mutex_`; malformed `.tls` images fail closed with `UnsupportedFeature`.
+- **Unresolved Questions:** Scaling beyond `8` simultaneous static-TLS guest modules or `> 64 KiB` per-module `.tls` templates if required by future multi-DLL workloads (`[INFERRED]`, configurable at build time).
+
+---
+
+## ADR-033: Console Memory Pressure Profiles (`7.6 GB` Series S / `13.5 GB` Series X) & Fence-Gated `GpuResidencyManager`
+- **Status:** Accepted (Milestone 7)
+- **Context:** Real console workloads operate within strict title-accessible unified memory budgets (`~7.6 GB` decimal on Series S, `~13.5 GB` decimal on Series X) and oversubscribe resident GPU pools during scene transitions and streaming, requiring active residency eviction and paging without GPU use-after-evict faults.
+- **Decision:**
+  1. Define explicit `ConsoleMemoryProfile::SeriesS_7_6GB` (`7,600,000,000 B` = `7.078 GiB` title budget within `10 GiB` reference capacity) and `ConsoleMemoryProfile::SeriesX_13_5GB` (`13,500,000,000 B` = `12.573 GiB` title budget within `16 GiB` reference capacity) in `MemoryBudgetConfig`, preserving `ADR-011` `GB` (`10^9`) vs. `GiB` (`2^30`) precision.
+  2. Upgrade `GpuMemoryManager` to allocate multi-heap placed `ID3D12Heap` slabs (`max_placed_heaps`) and introduce **`GpuResidencyManager` (Lock Level `0.71`)** tracking per-heap `ResidencyPriority` (`Low`, `Normal`, `High`, `CriticalPinned`), `last_touched_frame` LRU, and per-queue `last_queue_epoch[3]`.
+  3. **Fence-Gated Eviction Invariant:** `trim_to_budget()` may invoke `ID3D12Device::Evict` **strictly** on non-`CriticalPinned` heaps unreferenced by the current frame whose `last_queue_epoch[q] <= completed_epoch(q)` across **all three** GPU queues (`Direct`, `Compute`, `Copy`). Required evicted heaps are paged back via `MakeResident` prior to command-list submission.
+- **Rejected Alternatives:**
+  - *Evicting D3D12 heaps without checking `Direct`/`Compute`/`Copy` completed fence epochs:* Rejected because evicting an in-flight heap causes immediate GPU page faults / `DXGI_ERROR_DEVICE_REMOVED` (`[VERIFIED]` D3D12 residency specification).
+- **Invariants:** Zero eviction of in-flight or `CriticalPinned` heaps; separate telemetry accounting for `MakeResident` and `Evict` latency and byte counts.
+- **Unresolved Questions:** Asynchronous `ID3D12Device3::EnqueueMakeResident` vs. worker-batched `MakeResident` trade-offs across GPU vendors (`[INFERRED]`).
+
+---
+
+## ADR-034: Thread-Affine Parallel Command Recording & GPU-Synchronized Mixed Direct/Async Compute
+- **Status:** Accepted (Milestone 7)
+- **Context:** Milestone 6 Section 5 proved empirically (`10,000` samples) that cold lazy `ID3D12CommandAllocator` creation caused `~707.5 µs` spikes and shared-pool mutex contention yielded `48.8 µs` 4T max latency vs. `7.1 µs` P99.9 (`20.4 µs` max) with pre-warmed thread-local contexts. Scaling to `2,048–4,096+` draws/resources alongside heavy Async Compute requires parallel recording and CPU-stall-free cross-queue sync.
+- **Decision:**
+  1. Add `CommandContextPool::prewarm_contexts()` and `submit_batch_and_recycle(std::span<CommandContextLease>, GpuQueueContext&, ...)` with sharded/thread-affine fast leasing so `N` worker threads validate/record command chunks in parallel and submit in deterministic chunk order via a single `ExecuteCommandLists(N, ...)` + fence `Signal`.
+  2. Synchronize concurrent `ComputeQueue` simulation passes with `DirectQueue` culling/rendering exclusively via GPU-side `ID3D12CommandQueue::Wait(fence, epoch)` (`Direct < Compute < Copy` lock discipline) with **zero CPU blocking waits** between passes.
+- **Rejected Alternatives:**
+  - *Serial single-thread recording for multi-thousand-draw command streams:* Rejected as a CPU submission bottleneck (`[VERIFIED]`).
+  - *CPU `wait_for_epoch` between Async Compute and Direct queues:* Rejected because it serializes CPU recording and introduces GPU bubbles.
+- **Invariants:** Deterministic chunk submission order; zero premature allocator resets prior to completed multi-queue fence epochs.
+- **Unresolved Questions:** Optimal draw-count threshold (`~512` vs `~1,024` draws) for auto-enabling multi-thread chunk splitting (`[INFERRED]`, measured in `pz_m7_benchmarks`).
+
+---
+
+## ADR-035: Asynchronous Compute/Graphics PSO Compilation Pressure & Fallback P99/P99.9 Protection
+- **Status:** Accepted (Milestone 7)
+- **Context:** Cold shader/PSO permutations arriving mid-gameplay cause multi-millisecond driver compilation stalls if compiled synchronously on the render thread.
+- **Decision:** Extend `PipelineCache` (`ADR-028`) with `compile_compute_async()`, bounded compilation duration percentile tracking (`compile_p50_ns`, `compile_p95_ns`, `compile_p99_ns`, `compile_max_ns`), pending job gauges, and `fallback_substitutions` counters. During async compilation bursts (`64+` permutations), callers substitute a pre-warmed resident fallback PSO whenever `poll_async_compile()` returns `Pending`, promoting atomically on `Ready` without blocking the frame loop.
+- **Rejected Alternatives:**
+  - *Blocking the render thread until async PSO jobs finish before `Present()`:* Rejected because it defeats P99/P99.9 hitch prevention.
+- **Invariants:** Zero lock held across `CreateGraphicsPipelineState` / `CreateComputePipelineState`; deterministic fallback rendering until `Ready`.
+- **Unresolved Questions:** Priority scheduling between visible-object vs. prefetch async PSO jobs (`[INFERRED]`).
+
+---
+
+## ADR-036: Programmatic Compatibility Matrix & Non-Blocking Input/Audio Service Foundations (`pz_services`)
+- **Status:** Accepted (Milestone 7)
+- **Context:** Expanding beyond graphics-only microbenchmarks requires an auditable registry of supported vs. deterministically rejected runtime features and clean, non-blocking controller input and audio mixing subsystems per the Milestone 7–9 roadmap.
+- **Decision:**
+  1. Introduce `pz::core::CompatibilityMatrix` (`compatibility-gaps.md`) explicitly classifying all Execution, PE, Memory, Kernel, Storage, Graphics, and Service features — guaranteeing `UnsupportedFeature` rejection rather than silent approximation. `ADR-012`/`ADR-024` Class 7 coherency remains rejected and Production DXR remains deferred to Milestone 10 (`ADR-027`).
+  2. Introduce `pz_services` (`Lock Level 5.60` leaf) containing `InputService` (4-port normalized `GamepadSnapshot` with `SyntheticScripted` and dynamically-probed `XInput1_4.dll` backends) and `AudioService` (`48 kHz` stereo `float32` 32-voice bounded lock-ordered mixer with `NullDeterministic` capture/headless mode and optional non-blocking host WASAPI shared-mode pull backend).
+- **Rejected Alternatives:**
+  - *Silent no-op stubs for unimplemented kernel/graphics APIs:* Rejected because silent stubs cause non-deterministic downstream corruption (`ADR-007`).
+  - *Blocking guest or render threads on audio endpoint buffer drains:* Rejected because audio clock stalls would corrupt visual frame pacing.
+- **Invariants:** Zero hot-path heap allocations in `InputService` or `AudioService`; clean headless execution when no controller or audio output device is present.
+- **Unresolved Questions:** Spatial 7.1 / object-audio downmixing and hardware XMA2/Opus decoding in Milestones 8–9 (`[UNKNOWN]`).

@@ -1,7 +1,7 @@
 # Project Zero — Milestone 6 Independent Verification & Correctness Report
 
 **Milestone:** Milestone 6 (`v0.6.0-graphics-execution`) — Graphics Execution, Presentation, Streaming & Frame Pacing  
-**Baseline Tag Verified:** `v0.5.0-graphics-foundation` (`c1c168416ae6c4115a89a71073dec138ba7f44b8`)  
+**Baseline Tag Verified:** `v0.5.0-graphics-foundation` (`3092c824c4edfb991e36dfa3bd9808a93d3918b2`)  
 **Verifier Role:** Independent Verification & Correctness Engineer (independent verification, strict read-only across all runtime/test/benchmark/architecture files)  
 **Specification Audited:** [`docs/architecture/milestone-6-graphics-execution-spec.md`](../architecture/milestone-6-graphics-execution-spec.md)  
 **Verdict:** **PASS — SIGNED OFF FOR MILESTONE 6 APPROVAL (Stage 1 + Wave 1 + Wave 2 Complete; 0 Unresolved Defects)**

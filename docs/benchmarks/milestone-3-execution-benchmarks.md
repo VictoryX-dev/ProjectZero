@@ -1,7 +1,7 @@
 # Project Zero — Milestone 3 Native Execution & ABI Benchmark Report
 
 > **Status:** `[VERIFIED]` authentic host hardware measurements from `pz_exec_benchmarks.exe` and before/after `pz_memory_benchmarks.exe` (`Release`, `PZ_WARNINGS_AS_ERRORS=ON`, 0 warnings).
-> **Baselines:** Built on locked tags `v0.1.0-foundation-zero` (`99d8dcf77804ee3741d19d4b44fa2af03bfdd47e`) and `v0.2.0-memory-core` (`f2e5a43fab07a4b12ad5f898e8ac9f6a51b8d0bb`).
+> **Baselines:** Built on locked tags `v0.1.0-foundation-zero` (`be44ce12e3f58f56bc10e4ea315afa8e4650ce94`) and `v0.2.0-memory-core` (`07e44e7f1dd66cbd638a484870195f780a84a84c`).
 > **Scope Notice:** Benchmarks execute original freestanding synthetic AMD64 PE32+ payloads (`payload_a_minimal.dll`, `payload_f_imports.dll`) natively under strict W^X and `DirectIdentity` addressing. **Native execution is NOT a security sandbox, `ADR-012` CPU/GPU coherency remains OPEN, and Project Zero does not execute retail Xbox software.**
 
 ---

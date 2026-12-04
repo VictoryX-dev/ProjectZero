@@ -20,3 +20,5 @@ EXPORTS
     pz_g_get_readback_buffer
     pz_g_m6_submit_scene_frame
     pz_g_m6_pump_and_present
+    pz_guest_poll_gamepad
+    pz_guest_submit_audio_frames

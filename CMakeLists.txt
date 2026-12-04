@@ -23,13 +23,17 @@ if(PZ_ENABLE_ASAN AND MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     string(REPLACE "/RTCu" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
 endif()
 
-add_library(pz_core STATIC
+set(PZ_CORE_SOURCES
     src/core/cpu_features.cpp
     src/core/platform_caps.cpp
     src/core/time.cpp
     src/core/config.cpp
     src/core/log.cpp
 )
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/core/compatibility_matrix.cpp")
+    list(APPEND PZ_CORE_SOURCES src/core/compatibility_matrix.cpp)
+endif()
+add_library(pz_core STATIC ${PZ_CORE_SOURCES})
 target_include_directories(pz_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
@@ -167,10 +171,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/exec/payloads/CMakeLists.txt")
     pz_configure_sanitizers(pz_payload_reference)
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/tls_donor/CMakeLists.txt")
+    add_subdirectory(src/exec/tls_donor)
+endif()
+
 if(TARGET pz_memory
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/pe_parser.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/win64_abi_verify.asm")
-    add_library(pz_exec STATIC
+    set(PZ_EXEC_SOURCES
         src/exec/pe_parser.cpp
         src/exec/host_imports.cpp
         src/exec/module_loader.cpp
@@ -182,6 +190,19 @@ if(TARGET pz_memory
         src/exec/execution_engine.cpp
         src/exec/seh_guard.cpp
     )
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/static_tls.cpp")
+        list(APPEND PZ_EXEC_SOURCES src/exec/static_tls.cpp)
+    endif()
+    add_library(pz_exec STATIC ${PZ_EXEC_SOURCES})
+    if(TARGET pz_tls_donor_0)
+        add_dependencies(pz_exec
+            pz_tls_donor_0 pz_tls_donor_1 pz_tls_donor_2 pz_tls_donor_3
+            pz_tls_donor_4 pz_tls_donor_5 pz_tls_donor_6 pz_tls_donor_7
+        )
+        target_compile_definitions(pz_exec PRIVATE
+            PZ_TLS_DONOR_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+        )
+    endif()
     target_link_libraries(pz_exec PUBLIC
         pz_core
         pz_platform_vm
@@ -357,8 +378,33 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/buffer_hash_cs.hlsl")
         pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/hud_overlay_vs_ps.hlsl" "vs_6_0" "vs_main" "hud_overlay_vs.hpp" "kHudOverlayVsDxil")
         pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/hud_overlay_vs_ps.hlsl" "ps_6_0" "ps_main" "hud_overlay_ps.hpp" "kHudOverlayPsDxil")
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/m7_async_particle_sim_cs.hlsl")
+        pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/m7_async_particle_sim_cs.hlsl" "cs_6_0" "main" "m7_async_particle_sim_cs.hpp" "kM7AsyncParticleSimCsDxil")
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/m7_heavy_scene_vs_ps.hlsl")
+        pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/m7_heavy_scene_vs_ps.hlsl" "vs_6_0" "vs_main" "m7_heavy_scene_vs.hpp" "kM7HeavySceneVsDxil")
+        pz_compile_hlsl(PZ_SHADER_HEADERS "shaders/m7_heavy_scene_vs_ps.hlsl" "ps_6_0" "ps_main" "m7_heavy_scene_ps.hpp" "kM7HeavyScenePsDxil")
+    endif()
 
     add_custom_target(pz_generated_shaders DEPENDS ${PZ_SHADER_HEADERS})
+endif()
+
+# Milestone 7: Extended System Services (pz_services: InputService & AudioService)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/services/input_service.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/services/audio_service.cpp")
+    add_library(pz_services STATIC
+        src/services/input_service.cpp
+        src/services/audio_service.cpp
+    )
+    target_link_libraries(pz_services PUBLIC
+        pz_core
+    )
+    target_link_libraries(pz_services PRIVATE
+        ole32
+        avrt
+    )
+    pz_set_compiler_warnings(pz_services)
+    pz_configure_sanitizers(pz_services)
 endif()
 
 if(TARGET pz_kernel
@@ -381,6 +427,9 @@ if(TARGET pz_kernel
         src/graphics/frame_pacer.cpp
         src/graphics/frame_telemetry.cpp
     )
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/gpu_residency.cpp")
+        list(APPEND PZ_GRAPHICS_SOURCES src/graphics/gpu_residency.cpp)
+    endif()
 
     add_library(pz_graphics STATIC ${PZ_GRAPHICS_SOURCES})
     add_dependencies(pz_graphics pz_generated_shaders)
@@ -394,6 +443,9 @@ if(TARGET pz_kernel
         pz_exec
         pz_kernel
     )
+    if(TARGET pz_services)
+        target_link_libraries(pz_graphics PUBLIC pz_services)
+    endif()
     target_link_libraries(pz_graphics PRIVATE
         d3d12
         dxgi
@@ -516,5 +568,81 @@ if(TARGET pz_kernel
         )
         pz_set_compiler_warnings(pz_m6_benchmarks)
         pz_configure_sanitizers(pz_m6_benchmarks)
+    endif()
+
+    # Milestone 7: Scale, Residency Pressure, Static TLS & Extended Services
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/m7_heavy_workload_app.cpp")
+        add_executable(pz_m7_heavy_workload_app
+            src/app/m7_heavy_workload_app.cpp
+        )
+        add_dependencies(pz_m7_heavy_workload_app
+            pz_generated_shaders
+            payload_m7_heavy_workload
+        )
+        target_include_directories(pz_m7_heavy_workload_app PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        target_link_libraries(pz_m7_heavy_workload_app PRIVATE
+            pz_graphics
+        )
+        target_compile_definitions(pz_m7_heavy_workload_app PRIVATE
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+            PZ_TLS_DONOR_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+        )
+        pz_set_compiler_warnings(pz_m7_heavy_workload_app)
+        pz_configure_sanitizers(pz_m7_heavy_workload_app)
+    endif()
+
+    if(PZ_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/m7/m7_static_tls_and_compat_tests.cpp")
+        set(PZ_M7_TEST_SOURCES
+            tests/m7/m7_static_tls_and_compat_tests.cpp
+        )
+        foreach(m7_test_src
+            tests/m7/m7_residency_and_budget_tests.cpp
+            tests/m7/m7_scale_compute_pso_tests.cpp
+            tests/m7/m7_services_and_pacing_tests.cpp
+        )
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${m7_test_src}")
+                list(APPEND PZ_M7_TEST_SOURCES "${m7_test_src}")
+            endif()
+        endforeach()
+
+        add_executable(pz_m7_tests ${PZ_M7_TEST_SOURCES})
+        add_dependencies(pz_m7_tests
+            pz_generated_shaders
+            payload_m7_static_tls
+            payload_m7_heavy_workload
+            payload_tls_static_rejected
+        )
+        target_include_directories(pz_m7_tests PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        target_link_libraries(pz_m7_tests PRIVATE
+            pz_graphics
+            GTest::gtest_main
+        )
+        target_compile_definitions(pz_m7_tests PRIVATE
+            PZ_PAYLOAD_DIR="${CMAKE_CURRENT_BINARY_DIR}/payloads"
+            PZ_TLS_DONOR_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+        )
+        pz_set_compiler_warnings(pz_m7_tests)
+        pz_configure_sanitizers(pz_m7_tests)
+
+        gtest_discover_tests(pz_m7_tests)
+    endif()
+
+    if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/m7_scale_contention_bench.cpp")
+        add_executable(pz_m7_benchmarks
+            benchmarks/m7_scale_contention_bench.cpp
+        )
+        add_dependencies(pz_m7_benchmarks pz_generated_shaders)
+        target_include_directories(pz_m7_benchmarks PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders"
+        )
+        target_link_libraries(pz_m7_benchmarks PRIVATE
+            pz_graphics
+        )
+        pz_set_compiler_warnings(pz_m7_benchmarks)
+        pz_configure_sanitizers(pz_m7_benchmarks)
     endif()
 endif()

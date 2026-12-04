@@ -1,7 +1,7 @@
 # Project Zero — Milestone 2 Memory Core Hardware Benchmark Report
 
 > **Status:** `[VERIFIED]` authentic host hardware measurement from `pz_memory_benchmarks.exe` (`Release` build, `PZ_WARNINGS_AS_ERRORS=ON`, post-Stage-2 concurrency fix).
-> **Baseline:** Built on Foundation Zero tag `v0.1.0-foundation-zero` (`99d8dcf77804ee3741d19d4b44fa2af03bfdd47e`).
+> **Baseline:** Built on Foundation Zero tag `v0.1.0-foundation-zero` (`be44ce12e3f58f56bc10e4ea315afa8e4650ce94`).
 > **Scope Notice:** Measures Milestone 2 `pz_memory` subsystems (`GuestVaManager`, `PhysicalMemoryManager`, `PersistentBackingArena`, `IOsMemoryProvider`, and synthetic host write-detection mechanisms) across **1, 2, 4, 8, 16, and 32 threads** on host hardware. Project Zero does not yet execute Xbox software.
 
 ---

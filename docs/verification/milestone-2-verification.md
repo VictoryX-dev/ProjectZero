@@ -11,7 +11,7 @@
 
 | Check | Status | Verified Evidence |
 | :--- | :---: | :--- |
-| Annotated Git tag `v0.1.0-foundation-zero` | **PASS** | Commit SHA `99d8dcf77804ee3741d19d4b44fa2af03bfdd47e` (`"Milestone 1: Foundation Zero baseline"`, 35 Milestone 1 files; `third_party/` gitignored; `milestone-2-memory-core-spec.md` excluded from M1 commit). |
+| Annotated Git tag `v0.1.0-foundation-zero` | **PASS** | Commit SHA `be44ce12e3f58f56bc10e4ea315afa8e4650ce94` (`"Milestone 1: Foundation Zero baseline"`, 35 Milestone 1 files; `third_party/` gitignored; `milestone-2-memory-core-spec.md` excluded from M1 commit). |
 | Zero unnecessary M1 file modifications | **PASS** | `git diff --name-only v0.1.0-foundation-zero` confirms **0** changes to `include/pz/core/**`, `src/core/**`, `include/pz/platform/**`, `src/platform/**`, `tests/*.cpp`, `benchmarks/foundation_bench.cpp`, `docs/architecture/foundation-zero-spec.md`, `docs/benchmarks/foundation-zero-benchmarks.md`, and `docs/verification/foundation-zero-verification.md`. Only `CMakeLists.txt` and the 7 living `docs/architecture/*.md` files were updated. |
 | Foundation Zero regression suite (`pz_tests`) | **PASS** | All **21 / 21** Foundation Zero tests continue passing across `Debug`, `Release`, `RelWithDebInfo`, and `ASan` (both baseline and `--repeat until-fail:5`). |
 | Host toolchain status | **PASS** | MSVC `19.42.34436.0`, Ninja, Windows `10.0.26300` (`[VERIFIED]`); `clang-cl.exe` remains **configured in presets but unverified on host** (`[VERIFIED]` absent). |
@@ -111,7 +111,7 @@ Executed `msvc-release/pz_memory_benchmarks.exe` independently on an uncontended
 
 | # | Milestone 2 Gate | Result |
 | :-: | :--- | :---: |
-| 1 | Clean `v0.1.0-foundation-zero` Git baseline preserved (`99d8dcf77804ee3741d19d4b44fa2af03bfdd47e`) with zero M1 regressions | **PASS** |
+| 1 | Clean `v0.1.0-foundation-zero` Git baseline preserved (`be44ce12e3f58f56bc10e4ea315afa8e4650ce94`) with zero M1 regressions | **PASS** |
 | 2 | Updated architecture suite & ADRs (`ADR-008`–`ADR-012`), M1 corrections, 6-level lock hierarchy, and Section 7 Coherency Gate | **PASS** |
 | 3 | Complete `pz_memory` implementation audited across all 9 dimensions with zero unresolved correctness or concurrency defects | **PASS** |
 | 4 | Clean zero-warning `Debug`, `Release`, `RelWithDebInfo`, and `ASan` independent builds (`PZ_WARNINGS_AS_ERRORS=ON`) | **PASS** *(MSVC verified live; `clang-cl` honestly noted absent on host)* |

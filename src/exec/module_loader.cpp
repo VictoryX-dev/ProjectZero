@@ -1,7 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "pz/exec/module_loader.hpp"
 
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -12,6 +26,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -22,6 +37,16 @@
 namespace pz::exec {
 
 namespace {
+
+constexpr std::uint32_t kTlsReasonProcessDetach = 0u;
+constexpr std::uint32_t kTlsReasonProcessAttach = 1u;
+constexpr std::uint32_t kTlsReasonThreadAttach = 2u;
+constexpr std::uint32_t kTlsReasonThreadDetach = 3u;
+constexpr std::size_t kMaxStaticTlsCallbacks = 64u;
+
+// Globally unique monotonic module ID across all ModuleLoader instances so
+// thread-local fast-path caches can never experience ABA across loader recreation.
+std::atomic<std::uint64_t> g_global_module_id{1ULL};
 
 struct MappedRegionPlan {
     std::string name{};
@@ -47,6 +72,176 @@ bool rva_is_covered_by_regions(
         }
     }
     return false;
+}
+
+const MappedRegionPlan* find_region_covering(
+    const std::vector<MappedRegionPlan>& regions,
+    std::uint64_t rva,
+    std::uint64_t width) noexcept {
+    for (const auto& r : regions) {
+        if (rva >= r.rva_offset &&
+            core::validate_subrange(r.mapped_size, rva - r.rva_offset, width).has_value()) {
+            return &r;
+        }
+    }
+    return nullptr;
+}
+
+struct AttachedTlsModule {
+    ModuleLoader* loader{nullptr};
+    ModuleHandle handle{};
+    std::uint32_t slot_index{0};
+    std::uint64_t generation{0};
+};
+
+struct ThreadFastTlsCache {
+    struct SlotTag {
+        const ModuleLoader* loader{nullptr};
+        std::uint64_t module_id{0};
+        std::uint64_t generation{0};
+    };
+    std::array<SlotTag, kStaticTlsDonorSlotCount> slots{};
+    const ModuleLoader* last_non_tls_loader{nullptr};
+    std::uint64_t last_non_tls_module_id{0};
+};
+
+// Zero-lock L1-resident thread-local fast cache (< 2 ns steady-state check).
+thread_local ThreadFastTlsCache t_fast_tls_cache{};
+
+struct ThreadFlsDetachList {
+    std::vector<AttachedTlsModule> entries{};
+};
+
+// Process-lifetime leaky registry preventing UAF if a host OS thread exits via FLS
+// concurrently with ~ModuleLoader(). Leaf lock only; never held across callbacks.
+struct LiveLoaderRegistry {
+    struct Entry {
+        std::uint32_t active_fls_detaches{0};
+        bool destroying{false};
+    };
+
+    std::mutex mutex{};
+    std::condition_variable cv{};
+    std::unordered_map<ModuleLoader*, Entry> loaders{};
+
+    static LiveLoaderRegistry& instance() noexcept {
+        static auto* reg = new LiveLoaderRegistry();
+        return *reg;
+    }
+
+    void register_loader(ModuleLoader* loader) noexcept {
+        std::scoped_lock lock(mutex);
+        try {
+            loaders.emplace(loader, Entry{});
+        } catch (...) {
+        }
+    }
+
+    void unregister_loader_and_drain(ModuleLoader* loader) noexcept {
+        std::unique_lock lock(mutex);
+        auto it = loaders.find(loader);
+        if (it == loaders.end()) {
+            return;
+        }
+        it->second.destroying = true;
+        cv.wait(lock, [&]() noexcept {
+            auto cur = loaders.find(loader);
+            return cur == loaders.end() || cur->second.active_fls_detaches == 0u;
+        });
+        loaders.erase(loader);
+    }
+
+    [[nodiscard]] bool try_pin_for_fls(ModuleLoader* loader) noexcept {
+        std::scoped_lock lock(mutex);
+        auto it = loaders.find(loader);
+        if (it == loaders.end() || it->second.destroying) {
+            return false;
+        }
+        ++it->second.active_fls_detaches;
+        return true;
+    }
+
+    void unpin_for_fls(ModuleLoader* loader) noexcept {
+        std::unique_lock lock(mutex);
+        auto it = loaders.find(loader);
+        if (it == loaders.end()) {
+            return;
+        }
+        if (it->second.active_fls_detaches > 0u) {
+            --it->second.active_fls_detaches;
+        }
+        if (it->second.active_fls_detaches == 0u && it->second.destroying) {
+            cv.notify_all();
+        }
+    }
+};
+
+std::once_flag g_fls_init_once{};
+DWORD g_fls_index = FLS_OUT_OF_INDEXES;
+
+thread_local const AttachedTlsModule* t_fls_pending_entry = nullptr;
+
+void NTAPI on_thread_fls_destroy(PVOID data) noexcept {
+    auto* list = static_cast<ThreadFlsDetachList*>(data);
+    if (list == nullptr) {
+        return;
+    }
+
+    auto& reg = LiveLoaderRegistry::instance();
+    while (!list->entries.empty()) {
+        const AttachedTlsModule entry = list->entries.back();
+        list->entries.pop_back();
+        if (entry.loader == nullptr) {
+            continue;
+        }
+        if (reg.try_pin_for_fls(entry.loader)) {
+            t_fls_pending_entry = &entry;
+            entry.loader->notify_current_thread_exit();
+            t_fls_pending_entry = nullptr;
+            reg.unpin_for_fls(entry.loader);
+        }
+    }
+    delete list;
+}
+
+DWORD get_or_alloc_fls_index() noexcept {
+    std::call_once(g_fls_init_once, []() noexcept {
+        g_fls_index = FlsAlloc(&on_thread_fls_destroy);
+    });
+    return g_fls_index;
+}
+
+ThreadFlsDetachList* get_or_create_thread_fls_list() noexcept {
+    const DWORD idx = get_or_alloc_fls_index();
+    if (idx == FLS_OUT_OF_INDEXES) {
+        return nullptr;
+    }
+    auto* list = static_cast<ThreadFlsDetachList*>(FlsGetValue(idx));
+    if (list != nullptr) {
+        return list;
+    }
+    auto* created = new (std::nothrow) ThreadFlsDetachList{};
+    if (created == nullptr) {
+        return nullptr;
+    }
+    if (FlsSetValue(idx, created) == FALSE) {
+        delete created;
+        return nullptr;
+    }
+    return created;
+}
+
+void initialize_donor_block_memory(
+    void* block_ptr,
+    std::span<const std::byte> tls_template,
+    std::uint32_t zero_fill_bytes) noexcept {
+    auto* dst = static_cast<std::byte*>(block_ptr);
+    if (!tls_template.empty()) {
+        std::memcpy(dst, tls_template.data(), tls_template.size());
+    }
+    if (zero_fill_bytes > 0u) {
+        std::memset(dst + tls_template.size(), 0, static_cast<std::size_t>(zero_fill_bytes));
+    }
 }
 
 }  // namespace
@@ -91,19 +286,31 @@ ModuleLoader::ModuleLoader(
     memory::GuestVaManager& va_mgr,
     memory::PhysicalMemoryManager& phys_mgr,
     UnwindRegistry& unwind_registry) noexcept
-    : va_mgr_(va_mgr), phys_mgr_(phys_mgr), unwind_registry_(unwind_registry) {}
+    : va_mgr_(va_mgr), phys_mgr_(phys_mgr), unwind_registry_(unwind_registry) {
+    LiveLoaderRegistry::instance().register_loader(this);
+}
 
 ModuleLoader::~ModuleLoader() noexcept {
+    LiveLoaderRegistry::instance().unregister_loader_and_drain(this);
+
     std::vector<LoadedModuleRecord> leftovers;
     {
         std::scoped_lock lock(mutex_);
         leftovers.reserve(modules_.size());
         for (auto& [key, rec] : modules_) {
+            (void)key;
             leftovers.push_back(std::move(rec));
         }
         modules_.clear();
     }
     for (auto& rec : leftovers) {
+        if (rec.has_static_tls && !rec.tls_callbacks.empty() && rec.va_handle.is_valid()) {
+            void* const dll_base = rec.actual_host_base.as_ptr();
+            for (auto it = rec.tls_callbacks.rbegin(); it != rec.tls_callbacks.rend(); ++it) {
+                (void)StaticTlsSlotBank::invoke_callback_seh_guarded(
+                    *it, dll_base, kTlsReasonProcessDetach);
+            }
+        }
         cleanup_module_unlocked(rec);
     }
 }
@@ -124,6 +331,15 @@ void ModuleLoader::cleanup_module_unlocked(LoadedModuleRecord& rec) noexcept {
         }
     }
     rec.all_backings.clear();
+
+    if (rec.has_static_tls) {
+        if (rec.tls_slot.is_valid()) {
+            StaticTlsSlotBank::instance().release_slot(rec.tls_slot);
+            rec.tls_slot = StaticTlsSlotLease{};
+        }
+        rec.has_static_tls = false;
+        active_static_tls_modules_.fetch_sub(1u, std::memory_order_acq_rel);
+    }
 }
 
 core::Result<ModuleHandle> ModuleLoader::load_module(
@@ -147,6 +363,20 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
         if (!parsed.features.supported_for_execution) {
             return std::unexpected(core::Error::make(
                 core::ErrorCategory::UnsupportedFeature, parsed.features.unsupported_reason));
+        }
+
+        const bool has_static_tls = parsed.features.has_static_tls;
+        if (has_static_tls && !options.allow_static_tls) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::UnsupportedFeature,
+                "PE static TLS disabled by ModuleLoadOptions::allow_static_tls == false"));
+        }
+        if (has_static_tls && !parsed.tls.well_formed_for_static_tls) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::UnsupportedFeature,
+                parsed.tls.tls_rejection_reason.empty()
+                    ? std::string_view{"malformed PE static TLS directory"}
+                    : std::string_view{parsed.tls.tls_rejection_reason}));
         }
 
         // Pre-validate and resolve every PE import strictly against deny-by-default HostImportRegistry.
@@ -270,9 +500,59 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
             }
         }
 
-        // Transactional rollback guard for all allocated VA/physical/unwind resources.
+        // Validate static-TLS directory RVAs against planned mapped regions before allocation.
+        std::uint64_t tls_idx_rva = 0;
+        std::uint64_t tls_start_rva = 0;
+        std::uint64_t tls_cb_rva = 0;
+        const MappedRegionPlan* tls_cb_region = nullptr;
+        if (has_static_tls) {
+            if (parsed.tls.address_of_index < parsed.preferred_image_base) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::OutOfBounds,
+                    "PE TLS AddressOfIndex is below preferred image base"));
+            }
+            tls_idx_rva = parsed.tls.address_of_index - parsed.preferred_image_base;
+            const MappedRegionPlan* idx_reg = find_region_covering(regions, tls_idx_rva, 4u);
+            if (idx_reg == nullptr || idx_reg->final_access != platform::vm::PageAccess::ReadWrite) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::PermissionDenied,
+                    "PE TLS AddressOfIndex must reside in a writable non-executable section"));
+            }
+
+            if (parsed.tls.raw_template_bytes > 0u) {
+                if (parsed.tls.start_address_of_raw_data < parsed.preferred_image_base) {
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::OutOfBounds,
+                        "PE TLS StartAddressOfRawData is below preferred image base"));
+                }
+                tls_start_rva = parsed.tls.start_address_of_raw_data - parsed.preferred_image_base;
+                if (!rva_is_covered_by_regions(regions, tls_start_rva, parsed.tls.raw_template_bytes)) {
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::OutOfBounds,
+                        "PE TLS raw template range falls outside mapped sections"));
+                }
+            }
+
+            if (parsed.tls.address_of_callbacks != 0u) {
+                if (parsed.tls.address_of_callbacks < parsed.preferred_image_base) {
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::OutOfBounds,
+                        "PE TLS AddressOfCallBacks is below preferred image base"));
+                }
+                tls_cb_rva = parsed.tls.address_of_callbacks - parsed.preferred_image_base;
+                tls_cb_region = find_region_covering(regions, tls_cb_rva, 8u);
+                if (tls_cb_region == nullptr) {
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::OutOfBounds,
+                        "PE TLS AddressOfCallBacks falls outside mapped sections"));
+                }
+            }
+        }
+
+        // Transactional rollback guard for all allocated VA/physical/unwind/TLS resources.
         memory::VaHandle image_va_handle{};
         UnwindTableHandle unwind_handle{};
+        StaticTlsSlotLease tls_slot{};
         auto cleanup = core::make_scope_exit([&]() noexcept {
             if (unwind_handle.is_valid()) {
                 (void)unwind_registry_.unregister_table(unwind_handle);
@@ -286,7 +566,19 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
                     r.backing_id = memory::PhysicalAllocationId{};
                 }
             }
+            if (tls_slot.is_valid()) {
+                StaticTlsSlotBank::instance().release_slot(tls_slot);
+                tls_slot = StaticTlsSlotLease{};
+            }
         });
+
+        if (has_static_tls) {
+            const auto slot_res = StaticTlsSlotBank::instance().acquire_slot();
+            if (!slot_res.has_value()) {
+                return std::unexpected(slot_res.error());
+            }
+            tls_slot = slot_res.value();
+        }
 
         // Reserve contiguous 64 KiB-aligned image VA allocation in DirectIdentity aperture.
         const std::uint64_t ap_start = va_mgr_.guest_aperture_base().value();
@@ -435,6 +727,72 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
             std::memcpy(base_ptr + imp.iat_rva, &fn_addr, sizeof(fn_addr));
         }
 
+        // Static-TLS Phase 1 staging (ADR-032): write OS-allocated donor _tls_index,
+        // snapshot relocated .tls raw template, and validate/snapshot relocated callbacks.
+        std::vector<std::byte> tls_template{};
+        std::vector<void*> tls_callbacks{};
+        if (has_static_tls) {
+            const std::uint32_t os_tls_index = tls_slot.os_tls_index;
+            std::memcpy(base_ptr + tls_idx_rva, &os_tls_index, sizeof(os_tls_index));
+
+            if (parsed.tls.raw_template_bytes > 0u) {
+                tls_template.resize(static_cast<std::size_t>(parsed.tls.raw_template_bytes));
+                std::memcpy(
+                    tls_template.data(),
+                    base_ptr + tls_start_rva,
+                    tls_template.size());
+            }
+
+            if (tls_cb_region != nullptr) {
+                const std::uint64_t reg_end_rva =
+                    tls_cb_region->rva_offset + tls_cb_region->mapped_size;
+                bool found_null = false;
+                for (std::size_t i = 0; i <= kMaxStaticTlsCallbacks; ++i) {
+                    const std::uint64_t entry_rva = tls_cb_rva + static_cast<std::uint64_t>(i) * 8u;
+                    if (entry_rva + 8u > reg_end_rva) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::OutOfBounds,
+                            "PE TLS callback array is not null-terminated within its section"));
+                    }
+                    std::uint64_t cb_va = 0;
+                    std::memcpy(&cb_va, base_ptr + entry_rva, sizeof(cb_va));
+                    if (cb_va == 0u) {
+                        found_null = true;
+                        break;
+                    }
+                    if (i == kMaxStaticTlsCallbacks) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::UnsupportedFeature,
+                            "PE TLS callback array exceeds 64-callback security cap"));
+                    }
+                    if (cb_va < actual_host_base.value() ||
+                        cb_va >= actual_host_base.value() + mapped_size.value()) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::PermissionDenied,
+                            "PE TLS callback pointer escapes mapped module bounds"));
+                    }
+                    const std::uint64_t cb_target_rva = cb_va - actual_host_base.value();
+                    const MappedRegionPlan* target_reg =
+                        find_region_covering(regions, cb_target_rva, 1u);
+                    if (target_reg == nullptr ||
+                        target_reg->final_access != platform::vm::PageAccess::ExecuteRead) {
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::PermissionDenied,
+                            "PE TLS callback target does not reside in an ExecuteRead section"));
+                    }
+                    void* cb_ptr = nullptr;
+                    const auto cb_uptr = static_cast<std::uintptr_t>(cb_va);
+                    std::memcpy(&cb_ptr, &cb_uptr, sizeof(cb_ptr));
+                    tls_callbacks.push_back(cb_ptr);
+                }
+                if (!found_null) {
+                    return std::unexpected(core::Error::make(
+                        core::ErrorCategory::InvalidArgument,
+                        "PE TLS callback array missing null terminator"));
+                }
+            }
+        }
+
         // Phase 2 (W^X Seal): Unmap ALL temporary ReadWrite views for non-writable regions so
         // writable_view_count == 0 before ANY ExecuteRead or ReadOnly final view is mapped!
         for (const auto& r : regions) {
@@ -512,7 +870,9 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
         }
 
         // Build final module record and publish under Level 1.5 lock.
-        const ModuleHandle mod_handle{next_module_id_.fetch_add(1, std::memory_order_relaxed)};
+        const ModuleHandle mod_handle{
+            g_global_module_id.fetch_add(1ULL, std::memory_order_relaxed)};
+        (void)next_module_id_.fetch_add(1ULL, std::memory_order_relaxed);
 
         LoadedModuleRecord rec{};
         rec.handle = mod_handle;
@@ -528,6 +888,17 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
         rec.was_relocated = was_relocated;
         rec.unwind_handle = unwind_handle;
         rec.active_execution_count = 0;
+        rec.has_static_tls = has_static_tls;
+        rec.tls_slot = tls_slot;
+        rec.tls_size_of_zero_fill = has_static_tls ? parsed.tls.size_of_zero_fill : 0u;
+        rec.tls_total_bytes = has_static_tls ? parsed.tls.total_tls_bytes : 0u;
+
+        // Keep local copies for calling-thread initialization and DLL_PROCESS_ATTACH outside mutex_.
+        const std::vector<std::byte> init_template = tls_template;
+        const std::vector<void*> init_callbacks = tls_callbacks;
+        const std::uint32_t init_zero_fill = rec.tls_size_of_zero_fill;
+        rec.tls_template = std::move(tls_template);
+        rec.tls_callbacks = std::move(tls_callbacks);
 
         rec.all_backings.reserve(regions.size());
         rec.sections.reserve(parsed.sections.size());
@@ -556,9 +927,78 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
         {
             std::scoped_lock lock(mutex_);
             modules_.emplace(mod_handle.value(), std::move(rec));
+            if (has_static_tls) {
+                active_static_tls_modules_.fetch_add(1u, std::memory_order_release);
+            }
         }
 
         cleanup.release();
+
+        // Initialize the loading thread's donor TLS block and dispatch DLL_PROCESS_ATTACH
+        // strictly outside ModuleLoader::mutex_ while holding a temporary ModuleExecutionLease.
+        if (has_static_tls) {
+            auto rollback_published_module = [&]() noexcept {
+                if (tls_slot.slot_index < kStaticTlsDonorSlotCount) {
+                    auto& tag = t_fast_tls_cache.slots[tls_slot.slot_index];
+                    if (tag.loader == this && tag.module_id == mod_handle.value()) {
+                        tag = ThreadFastTlsCache::SlotTag{};
+                    }
+                }
+                LoadedModuleRecord extracted{};
+                bool found = false;
+                {
+                    std::scoped_lock lock(mutex_);
+                    if (const auto it = modules_.find(mod_handle.value()); it != modules_.end()) {
+                        extracted = std::move(it->second);
+                        modules_.erase(it);
+                        found = true;
+                    }
+                }
+                if (found) {
+                    cleanup_module_unlocked(extracted);
+                }
+            };
+
+            void* const block =
+                StaticTlsSlotBank::instance().current_thread_block(tls_slot.slot_index);
+            if (block == nullptr) {
+                rollback_published_module();
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::InvalidState,
+                    "host static-TLS donor returned null block during load_module"));
+            }
+
+            initialize_donor_block_memory(block, init_template, init_zero_fill);
+            t_fast_tls_cache.slots[tls_slot.slot_index] = ThreadFastTlsCache::SlotTag{
+                .loader = this,
+                .module_id = mod_handle.value(),
+                .generation = tls_slot.generation,
+            };
+
+            if (!init_callbacks.empty()) {
+                auto lease_res = acquire_execution_lease(mod_handle);
+                if (!lease_res.has_value()) {
+                    rollback_published_module();
+                    return std::unexpected(lease_res.error());
+                }
+
+                void* const dll_base = actual_host_base.as_ptr();
+                for (void* cb : init_callbacks) {
+                    const TlsCallbackInvokeResult cb_res =
+                        StaticTlsSlotBank::invoke_callback_seh_guarded(
+                            cb, dll_base, kTlsReasonProcessAttach);
+                    if (cb_res.faulted) {
+                        lease_res->release();
+                        rollback_published_module();
+                        return std::unexpected(core::Error::make(
+                            core::ErrorCategory::InvalidState,
+                            "guest static-TLS DLL_PROCESS_ATTACH callback faulted",
+                            cb_res.seh_exception_code));
+                    }
+                }
+            }
+        }
+
         return mod_handle;
     } catch (const std::bad_alloc&) {
         return std::unexpected(core::Error::make(
@@ -587,6 +1027,24 @@ core::Status ModuleLoader::unload_module(ModuleHandle handle) noexcept {
         }
         extracted = std::move(it->second);
         modules_.erase(it);
+    }
+
+    // Dispatch DLL_PROCESS_DETACH in reverse order strictly outside mutex_ while VA & unwind
+    // tables remain mapped/registered (ADR-032).
+    if (extracted.has_static_tls) {
+        if (extracted.tls_slot.slot_index < kStaticTlsDonorSlotCount) {
+            auto& tag = t_fast_tls_cache.slots[extracted.tls_slot.slot_index];
+            if (tag.loader == this && tag.module_id == extracted.handle.value()) {
+                tag = ThreadFastTlsCache::SlotTag{};
+            }
+        }
+        if (!extracted.tls_callbacks.empty() && extracted.va_handle.is_valid()) {
+            void* const dll_base = extracted.actual_host_base.as_ptr();
+            for (auto it = extracted.tls_callbacks.rbegin(); it != extracted.tls_callbacks.rend(); ++it) {
+                (void)StaticTlsSlotBank::invoke_callback_seh_guarded(
+                    *it, dll_base, kTlsReasonProcessDetach);
+            }
+        }
     }
 
     cleanup_module_unlocked(extracted);
@@ -639,8 +1097,186 @@ core::Result<LoadedModuleInfo> ModuleLoader::query_module(ModuleHandle handle) c
         .was_relocated = r.was_relocated,
         .has_registered_unwind = r.unwind_handle.is_valid(),
         .active_execution_count = r.active_execution_count,
+        .has_static_tls = r.has_static_tls,
+        .assigned_tls_index = r.has_static_tls ? r.tls_slot.os_tls_index : 0u,
+        .total_tls_bytes = r.tls_total_bytes,
         .sections = r.sections,
     };
+}
+
+core::Status ModuleLoader::ensure_current_thread_tls(ModuleHandle handle) noexcept {
+    if (!handle.is_valid()) {
+        return std::unexpected(
+            core::Error::make(core::ErrorCategory::InvalidArgument, "invalid ModuleHandle"));
+    }
+
+    // Zero-lock L1 fast path (< 2 ns): check thread-local 8-slot cache & last non-TLS hit.
+    if (t_fast_tls_cache.last_non_tls_module_id == handle.value() &&
+        t_fast_tls_cache.last_non_tls_loader == this) {
+        return core::Status{};
+    }
+    for (const auto& tag : t_fast_tls_cache.slots) {
+        if (tag.module_id == handle.value() && tag.loader == this) {
+            return core::Status{};
+        }
+    }
+
+    // Slow path (first call on this OS thread for this module): snapshot TLS metadata under mutex_.
+    StaticTlsSlotLease slot{};
+    std::uint32_t zero_fill = 0;
+    core::HostVirtAddr host_base{0};
+    std::vector<std::byte> tls_template{};
+    std::vector<void*> tls_callbacks{};
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = modules_.find(handle.value());
+        if (it == modules_.end()) {
+            return std::unexpected(
+                core::Error::make(core::ErrorCategory::InvalidArgument, "unknown ModuleHandle"));
+        }
+        const LoadedModuleRecord& rec = it->second;
+        if (!rec.has_static_tls) {
+            t_fast_tls_cache.last_non_tls_loader = this;
+            t_fast_tls_cache.last_non_tls_module_id = handle.value();
+            return core::Status{};
+        }
+        slot = rec.tls_slot;
+        zero_fill = rec.tls_size_of_zero_fill;
+        host_base = rec.actual_host_base;
+        try {
+            tls_template = rec.tls_template;
+            tls_callbacks = rec.tls_callbacks;
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::OutOfMemory,
+                "out of memory snapshotting static-TLS template/callbacks"));
+        }
+    }
+
+    if (!slot.is_valid() || slot.slot_index >= kStaticTlsDonorSlotCount) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "module has invalid static-TLS donor slot"));
+    }
+
+    void* const block = StaticTlsSlotBank::instance().current_thread_block(slot.slot_index);
+    if (block == nullptr) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState,
+            "host static-TLS donor returned null block for current thread"));
+    }
+
+    initialize_donor_block_memory(block, tls_template, zero_fill);
+
+    t_fast_tls_cache.slots[slot.slot_index] = ThreadFastTlsCache::SlotTag{
+        .loader = this,
+        .module_id = handle.value(),
+        .generation = slot.generation,
+    };
+
+    // Register on this thread's FLS detach list so DLL_THREAD_DETACH runs even on raw host threads.
+    if (ThreadFlsDetachList* fls_list = get_or_create_thread_fls_list(); fls_list != nullptr) {
+        try {
+            fls_list->entries.push_back(AttachedTlsModule{
+                .loader = this,
+                .handle = handle,
+                .slot_index = slot.slot_index,
+                .generation = slot.generation,
+            });
+        } catch (...) {
+        }
+    }
+
+    // Dispatch DLL_THREAD_ATTACH callbacks in forward order strictly outside mutex_.
+    void* const dll_base = host_base.as_ptr();
+    for (void* cb : tls_callbacks) {
+        const TlsCallbackInvokeResult cb_res = StaticTlsSlotBank::invoke_callback_seh_guarded(
+            cb, dll_base, kTlsReasonThreadAttach);
+        if (cb_res.faulted) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidState,
+                "guest static-TLS DLL_THREAD_ATTACH callback faulted",
+                cb_res.seh_exception_code));
+        }
+    }
+
+    return core::Status{};
+}
+
+void ModuleLoader::notify_current_thread_exit() noexcept {
+    auto detach_one = [this](const AttachedTlsModule& entry) noexcept {
+        if (entry.slot_index < kStaticTlsDonorSlotCount) {
+            auto& tag = t_fast_tls_cache.slots[entry.slot_index];
+            if (tag.loader == this && tag.module_id == entry.handle.value()) {
+                tag = ThreadFastTlsCache::SlotTag{};
+            }
+        }
+
+        // Acquire temporary ModuleExecutionLease so unload_module() cannot race DLL_THREAD_DETACH.
+        auto lease_res = acquire_execution_lease(entry.handle);
+        if (!lease_res.has_value()) {
+            return;
+        }
+
+        core::HostVirtAddr host_base{0};
+        std::vector<void*> callbacks{};
+        {
+            std::scoped_lock lock(mutex_);
+            const auto it = modules_.find(entry.handle.value());
+            if (it == modules_.end()) {
+                return;
+            }
+            const LoadedModuleRecord& rec = it->second;
+            if (!rec.has_static_tls || rec.tls_slot.slot_index != entry.slot_index ||
+                rec.tls_slot.generation != entry.generation || rec.tls_callbacks.empty()) {
+                return;
+            }
+            host_base = rec.actual_host_base;
+            try {
+                callbacks = rec.tls_callbacks;
+            } catch (...) {
+                return;
+            }
+        }
+
+        void* const dll_base = host_base.as_ptr();
+        for (auto it = callbacks.rbegin(); it != callbacks.rend(); ++it) {
+            (void)StaticTlsSlotBank::invoke_callback_seh_guarded(
+                *it, dll_base, kTlsReasonThreadDetach);
+        }
+    };
+
+    // Case 1: Invoked from Windows FLS destructor for a single popped entry.
+    if (t_fls_pending_entry != nullptr && t_fls_pending_entry->loader == this) {
+        detach_one(*t_fls_pending_entry);
+        return;
+    }
+
+    // Case 2: Explicit pre-exit call from GuestThreadManager (or host caller).
+    if (g_fls_index == FLS_OUT_OF_INDEXES) {
+        return;
+    }
+    auto* fls_list = static_cast<ThreadFlsDetachList*>(FlsGetValue(g_fls_index));
+    if (fls_list == nullptr || fls_list->entries.empty()) {
+        return;
+    }
+
+    std::vector<AttachedTlsModule> to_detach{};
+    try {
+        // Drain matching entries in reverse attachment order and remove them from fls_list
+        // so the subsequent OS FLS destructor does not double-invoke DLL_THREAD_DETACH.
+        for (auto it = fls_list->entries.end(); it != fls_list->entries.begin();) {
+            --it;
+            if (it->loader == this) {
+                to_detach.push_back(*it);
+                it = fls_list->entries.erase(it);
+            }
+        }
+    } catch (...) {
+    }
+
+    for (const auto& entry : to_detach) {
+        detach_one(entry);
+    }
 }
 
 core::Result<ModuleExecutionLease> ModuleLoader::acquire_execution_lease(

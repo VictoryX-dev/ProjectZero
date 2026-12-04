@@ -93,3 +93,18 @@ pz_add_freestanding_payload(payload_m6_scene_app
     payload_m6_scene_app.c
 )
 target_link_libraries(payload_m6_scene_app PRIVATE pz_guest_imports)
+
+pz_add_freestanding_payload(payload_m7_static_tls
+    payload_m7_static_tls.c
+)
+if(MSVC)
+    target_link_options(payload_m7_static_tls PRIVATE /INCREMENTAL)
+endif()
+
+pz_add_freestanding_payload(payload_m7_heavy_workload
+    payload_m7_heavy_workload.c
+)
+target_link_libraries(payload_m7_heavy_workload PRIVATE pz_guest_imports)
+if(MSVC)
+    target_link_options(payload_m7_heavy_workload PRIVATE /INCREMENTAL)
+endif()

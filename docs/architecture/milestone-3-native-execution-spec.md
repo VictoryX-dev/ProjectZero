@@ -1,7 +1,7 @@
 # Project Zero — Milestone 3: Native Execution & ABI Foundation Specification
 
 > **Authority:** Lead Architect & Coordinator (Architecture Lead)
-> **Baseline:** Locked tag `v0.2.0-memory-core` (`f2e5a43fab07a4b12ad5f898e8ac9f6a51b8d0bb`) and `v0.1.0-foundation-zero` (`99d8dcf77804ee3741d19d4b44fa2af03bfdd47e`).
+> **Baseline:** Locked tag `v0.2.0-memory-core` (`07e44e7f1dd66cbd638a484870195f780a84a84c`) and `v0.1.0-foundation-zero` (`be44ce12e3f58f56bc10e4ea315afa8e4650ce94`).
 > **Status:** Binding contract for Milestone 3. Contributors **must not** redefine shared public headers, addressing invariants, W^X rules, or directory ownership boundaries without escalating to the architecture lead.
 
 ---

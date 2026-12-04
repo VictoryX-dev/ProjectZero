@@ -6,6 +6,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "pz/core/error.hpp"
 #include "pz/core/types.hpp"
@@ -21,6 +22,7 @@ struct GpuMemoryConfig {
     std::uint64_t default_placed_heap_size_bytes{64ULL * 1024ULL * 1024ULL};
     std::uint64_t upload_ring_capacity_bytes{32ULL * 1024ULL * 1024ULL};
     bool enable_gpu_upload_heap{true};
+    std::uint32_t max_placed_heaps{128u};
 };
 
 struct GpuBufferDesc {
@@ -142,6 +144,13 @@ public:
         PlacedBlockMetadataHandle handle) noexcept;
     [[nodiscard]] core::Status make_resource_resident(GpuResourceId id) noexcept;
     [[nodiscard]] core::Status evict_resource(GpuResourceId id) noexcept;
+
+    // Heap-level residency primitives for multi-heap GpuResidencyManager (ADR-033).
+    [[nodiscard]] core::Status make_heap_resident(GpuHeapId heap_id) noexcept;
+    [[nodiscard]] core::Status evict_heap(GpuHeapId heap_id) noexcept;
+    [[nodiscard]] bool is_heap_resident(GpuHeapId heap_id) const noexcept;
+    [[nodiscard]] std::vector<GpuHeapId> active_placed_heaps() const;
+    [[nodiscard]] std::size_t placed_heap_count() const noexcept;
 
     // Creates a placed buffer aliasing the exact physical [heap, offset] range of an
     // existing placed buffer (for explicit D3D12 Aliasing barrier verification).

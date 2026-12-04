@@ -81,6 +81,20 @@ struct FrameTelemetrySample {
 
     bool used_command_ir{false};
     bool occluded{false};
+
+    // Milestone 7 high-scale, residency pressure, async PSO & services counters (ADR-033..036)
+    std::uint64_t sync_stall_ns{0};
+    std::uint64_t residency_make_resident_ns{0};
+    std::uint64_t residency_evict_ns{0};
+    std::uint32_t residency_make_resident_ops{0};
+    std::uint32_t residency_evict_ops{0};
+    std::uint64_t resident_heap_bytes{0};
+    std::uint64_t evicted_heap_bytes{0};
+    std::uint32_t async_pso_pending{0};
+    std::uint32_t fallback_pso_draws{0};
+    std::uint32_t parallel_command_lists{1};
+    std::uint32_t audio_quanta_mixed{0};
+    std::uint32_t audio_underruns{0};
 };
 
 // Optional zero-dependency compile-time Tracy C-API hook seam (ADR-031):

@@ -221,8 +221,15 @@ public:
     CommandContextPool(const CommandContextPool&) = delete;
     CommandContextPool& operator=(const CommandContextPool&) = delete;
 
+    // Pre-allocates `count` ready (ID3D12CommandAllocator, ID3D12GraphicsCommandList) pairs
+    // up front so multi-threaded workers never suffer cold allocator creation spikes (ADR-034).
+    [[nodiscard]] core::Status prewarm_contexts(
+        GpuQueueType queue_type,
+        std::uint32_t count) noexcept;
+
     // Leases a reset (ID3D12CommandAllocator, ID3D12GraphicsCommandList) pair.
-    // Allocators are NEVER reset until all dependent GPU fence epochs have completed!
+    // Prefers thread-affine ready contexts to minimize cross-core cache traffic;
+    // allocators are NEVER reset until all dependent GPU fence epochs have completed!
     [[nodiscard]] core::Result<CommandContextLease> acquire_context(
         GpuQueueType queue_type,
         std::optional<bool> override_command_ir = std::nullopt,
@@ -232,6 +239,14 @@ public:
     // strictly after the signaled epoch (plus any extra cross-queue dependencies) completes.
     [[nodiscard]] core::Result<CommandSubmissionTicket> submit_and_recycle(
         CommandContextLease lease,
+        GpuQueueContext& queue,
+        std::span<const memory::FenceDependency> extra_deps = {}) noexcept;
+
+    // Closes all `leases` in deterministic array order, submits them in a SINGLE
+    // ID3D12CommandQueue::ExecuteCommandLists(N) + single fence Signal, and recycles all
+    // allocators strictly after the batch epoch (plus extra_deps) completes (ADR-034).
+    [[nodiscard]] core::Result<CommandSubmissionTicket> submit_batch_and_recycle(
+        std::span<CommandContextLease> leases,
         GpuQueueContext& queue,
         std::span<const memory::FenceDependency> extra_deps = {}) noexcept;
 

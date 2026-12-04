@@ -255,6 +255,7 @@ core::Result<std::pair<GuestHandle, GuestThreadId>> GuestThreadManager::create_t
             auto arg0 = desc.arg0;
             auto arg1 = desc.arg1;
             exec::ExecutionEngine* const engine_ptr = &engine_;
+            exec::ModuleLoader* const loader_ptr = &loader_;
             auto active_counter = active_threads_;
 
             // Hold ModuleExecutionLease by value on the worker thread's stack frame:
@@ -264,6 +265,7 @@ core::Result<std::pair<GuestHandle, GuestThreadId>> GuestThreadManager::create_t
                 [worker_thread = std::move(worker_thread_ref),
                  exec_lease = std::move(lease),
                  engine_ptr,
+                 loader_ptr,
                  active_counter = std::move(active_counter),
                  module_handle,
                  entry_point,
@@ -274,6 +276,12 @@ core::Result<std::pair<GuestHandle, GuestThreadId>> GuestThreadManager::create_t
 
                     const auto seh_res = engine_ptr->invoke_seh_guarded(
                         module_handle, entry_point, arg0, arg1);
+
+                    // Run PIMAGE_TLS_CALLBACK(DLL_THREAD_DETACH) strictly BEFORE releasing
+                    // ModuleExecutionLease so module pages remain pinned (ADR-032).
+                    if (loader_ptr->has_any_static_tls_modules()) {
+                        loader_ptr->notify_current_thread_exit();
+                    }
 
                     worker_thread->abandon_all_held_mutexes();
                     t_current_guest_thread = nullptr;

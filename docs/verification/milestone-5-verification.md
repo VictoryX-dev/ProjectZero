@@ -4,10 +4,10 @@
 > **Verifier:** Independent Verification & Correctness Engineer (Independent Verification Engineer)
 > **Authority:** [milestone-5-graphics-spec.md](../architecture/milestone-5-graphics-spec.md) (`ADR-023` through `ADR-026`, partial closure of `ADR-012`)
 > **Locked Baselines Verified (`[VERIFIED]` via `git diff --name-only v0.4.0-kernel-compatibility`):**
-> - Milestone 1: `v0.1.0-foundation-zero` (`99d8dcf77804ee3741d19d4b44fa2af03bfdd47e`) — **0 files modified**
-> - Milestone 2: `v0.2.0-memory-core` (`f2e5a43fab07a4b12ad5f898e8ac9f6a51b8d0bb`) — **0 files modified**
-> - Milestone 3: `v0.3.0-native-execution` (`4412337fe360d2a19c50d8c0b52bb03a3378958e`) — **0 `include/pz/{core,platform,memory,exec}/` or `src/{core,platform,memory,exec}/` files modified**
-> - Milestone 4: `v0.4.0-kernel-compatibility` (`be7c06780cc47dce3605cb32b3659179e289cb53`) — **0 `include/pz/kernel/`, `src/kernel/`, M1–M4 tests, M1–M4 benchmarks, or M1–M4 verification reports modified**
+> - Milestone 1: `v0.1.0-foundation-zero` (`be44ce12e3f58f56bc10e4ea315afa8e4650ce94`) — **0 files modified**
+> - Milestone 2: `v0.2.0-memory-core` (`07e44e7f1dd66cbd638a484870195f780a84a84c`) — **0 files modified**
+> - Milestone 3: `v0.3.0-native-execution` (`172fddee56cd562e3d73b06d2f69b37eae23a078`) — **0 `include/pz/{core,platform,memory,exec}/` or `src/{core,platform,memory,exec}/` files modified**
+> - Milestone 4: `v0.4.0-kernel-compatibility` (`58091da14bfa35575c3df5e46136371480483073`) — **0 `include/pz/kernel/`, `src/kernel/`, M1–M4 tests, M1–M4 benchmarks, or M1–M4 verification reports modified**
 > **Honesty & Scope Disclosure (`ADR-007`, `ADR-012`, `ADR-024`):**
 > - Project Zero **does not** execute retail or commercial Xbox software, Xbox shader translation, or GDK swapchain/presentation stacks; all workloads are original, synthetic Direct3D 12 compute/off-screen render pipelines, HLSL SM 6.0 shaders compiled via `dxc.exe`, and a freestanding source-built AMD64 PE32+ payload (`payload_m5_graphics.dll`).
 > - **`ADR-012` Status (`[VERIFIED]`):** Closed **ONLY** for the **6 verified production coherency classes** (`ImmutableGpu`, `ExplicitStagedUploadReadback`, `PrivateWriteWatchCoherent`, `SmallBufferShadowDiff`, `ScopedEpochPageTrap`, and `DirectGpuUploadHeap`). Class 7 (`UnsynchronizedConcurrentCpuGpuAliased`) remains **explicitly unsupported and OPEN** on discrete PCIe VRAM and is deterministically rejected with `ErrorCategory::UnsupportedFeature`.

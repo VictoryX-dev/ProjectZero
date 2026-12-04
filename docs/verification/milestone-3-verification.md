@@ -4,8 +4,8 @@
 > **Verifier:** Independent Verification & Correctness Engineer (Independent Verification Engineer)
 > **Authority:** [milestone-3-native-execution-spec.md](../architecture/milestone-3-native-execution-spec.md) (`ADR-013` through `ADR-017`)
 > **Locked Baselines Verified:**
-> - Milestone 1: `v0.1.0-foundation-zero` (`99d8dcf77804ee3741d19d4b44fa2af03bfdd47e`) — **100% untouched** (`[VERIFIED]`)
-> - Milestone 2: `v0.2.0-memory-core` (`f2e5a43fab07a4b12ad5f898e8ac9f6a51b8d0bb`) — only authorized Section 10 `pz_memory` hardening + coordinator-approved 1-line `SECTION_MAP_EXECUTE` fix modified (`[VERIFIED]`)
+> - Milestone 1: `v0.1.0-foundation-zero` (`be44ce12e3f58f56bc10e4ea315afa8e4650ce94`) — **100% untouched** (`[VERIFIED]`)
+> - Milestone 2: `v0.2.0-memory-core` (`07e44e7f1dd66cbd638a484870195f780a84a84c`) — only authorized Section 10 `pz_memory` hardening + coordinator-approved 1-line `SECTION_MAP_EXECUTE` fix modified (`[VERIFIED]`)
 > **Honesty & Scope Disclosure (`ADR-007`, `ADR-012`, `ADR-014`):**
 > - Project Zero **does not** execute retail or commercial Xbox software; all verified binaries are original, freestanding, source-built synthetic AMD64 PE32+ payloads (`payload_a_minimal` through `payload_h_unwind_seh` plus `payload_bad_abi`).
 > - Native in-process x86-64 execution is **NOT a security sandbox**.

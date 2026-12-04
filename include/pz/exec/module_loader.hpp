@@ -16,6 +16,7 @@
 #include "pz/core/types.hpp"
 #include "pz/exec/host_imports.hpp"
 #include "pz/exec/pe_parser.hpp"
+#include "pz/exec/static_tls.hpp"
 #include "pz/exec/unwind_registry.hpp"
 #include "pz/memory/guest_va_manager.hpp"
 #include "pz/memory/os_memory_interface.hpp"
@@ -31,6 +32,7 @@ struct ModuleLoadOptions {
     bool prefer_preferred_base{true};
     core::GuestVirtAddr explicit_guest_base{0};
     bool allow_relocation{true};
+    bool allow_static_tls{true};
 };
 
 struct LoadedSectionInfo {
@@ -52,6 +54,9 @@ struct LoadedModuleInfo {
     bool was_relocated{false};
     bool has_registered_unwind{false};
     std::uint32_t active_execution_count{0};
+    bool has_static_tls{false};
+    std::uint32_t assigned_tls_index{0};
+    std::uint64_t total_tls_bytes{0};
     std::vector<LoadedSectionInfo> sections{};
 };
 
@@ -117,6 +122,22 @@ public:
     [[nodiscard]] core::Result<ModuleExecutionLease> acquire_execution_lease(
         ModuleHandle handle) noexcept;
 
+    // Fast-path inline check: returns false (< 1 ns relaxed load) when zero static-TLS
+    // modules are loaded, ensuring 0% overhead on non-TLS execution hot paths.
+    [[nodiscard]] bool has_any_static_tls_modules() const noexcept {
+        return active_static_tls_modules_.load(std::memory_order_acquire) != 0u;
+    }
+
+    // Ensures the calling OS thread has initialized its donor TLS block and executed
+    // DLL_THREAD_ATTACH callbacks for `handle` (zero locks on steady-state fast path).
+    // Caller MUST hold a ModuleExecutionLease for `handle`!
+    [[nodiscard]] core::Status ensure_current_thread_tls(ModuleHandle handle) noexcept;
+
+    // Invokes DLL_THREAD_DETACH callbacks in reverse attachment order for all static-TLS
+    // modules attached on the calling OS thread (called by GuestThreadManager before
+    // releasing ModuleExecutionLease, and by host FLS destructor on thread exit).
+    void notify_current_thread_exit() noexcept;
+
     [[nodiscard]] std::size_t loaded_module_count() const noexcept;
 
 private:
@@ -133,6 +154,12 @@ private:
         bool was_relocated{false};
         UnwindTableHandle unwind_handle{};
         std::uint32_t active_execution_count{0};
+        bool has_static_tls{false};
+        StaticTlsSlotLease tls_slot{};
+        std::uint32_t tls_size_of_zero_fill{0};
+        std::uint64_t tls_total_bytes{0};
+        std::vector<std::byte> tls_template{};
+        std::vector<void*> tls_callbacks{};
         std::vector<LoadedSectionInfo> sections{};
         std::vector<memory::PhysicalAllocationId> all_backings{};
         std::map<std::string, core::GuestVirtAddr, std::less<>> exports{};
@@ -145,9 +172,10 @@ private:
     memory::PhysicalMemoryManager& phys_mgr_;
     UnwindRegistry& unwind_registry_;
 
-    // Level 1.5 lock (ADR-017): acquired before Level 2 GuestVaManager.
+    // Level 1.5 lock (ADR-017): acquired before Level 1.60 StaticTlsSlotBank and Level 2 GuestVaManager.
     mutable memory::ContentionMutex mutex_{};
     std::atomic<std::uint64_t> next_module_id_{1};
+    std::atomic<std::uint32_t> active_static_tls_modules_{0};
     std::unordered_map<std::uint64_t, LoadedModuleRecord> modules_{};
 };
 

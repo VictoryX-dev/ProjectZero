@@ -37,6 +37,11 @@ core::Result<AbiVerifiedCallResult> ExecutionEngine::invoke_abi_verified(
     if (!lease_res.has_value()) {
         return std::unexpected(lease_res.error());
     }
+    if (loader_.has_any_static_tls_modules()) {
+        if (const auto tls_st = loader_.ensure_current_thread_tls(module); !tls_st.has_value()) {
+            return std::unexpected(tls_st.error());
+        }
+    }
 
     const auto host_res = va_mgr_.translate(
         fn_guest_addr, core::ByteSize{1}, platform::vm::PageAccess::ExecuteRead);
@@ -56,6 +61,11 @@ core::Result<SehCallResult> ExecutionEngine::invoke_seh_guarded(
     auto lease_res = loader_.acquire_execution_lease(module);
     if (!lease_res.has_value()) {
         return std::unexpected(lease_res.error());
+    }
+    if (loader_.has_any_static_tls_modules()) {
+        if (const auto tls_st = loader_.ensure_current_thread_tls(module); !tls_st.has_value()) {
+            return std::unexpected(tls_st.error());
+        }
     }
 
     core::Result<LoadedModuleInfo> mod_info = std::unexpected(

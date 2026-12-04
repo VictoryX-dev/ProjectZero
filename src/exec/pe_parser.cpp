@@ -565,7 +565,8 @@ core::Status parse_tls(
     const auto addr_idx = read_pod<std::uint64_t>(file_bytes, foff.value() + 16u);
     const auto addr_cb = read_pod<std::uint64_t>(file_bytes, foff.value() + 24u);
     const auto zero_fill = read_pod<std::uint32_t>(file_bytes, foff.value() + 32u);
-    if (!start_raw || !end_raw || !addr_idx || !addr_cb || !zero_fill) {
+    const auto chars = read_pod<std::uint32_t>(file_bytes, foff.value() + 36u);
+    if (!start_raw || !end_raw || !addr_idx || !addr_cb || !zero_fill || !chars) {
         return std::unexpected(
             core::Error::make(core::ErrorCategory::OutOfBounds, "failed to read PE64 TLS directory"));
     }
@@ -576,25 +577,183 @@ core::Status parse_tls(
     img.tls.address_of_index = addr_idx.value();
     img.tls.address_of_callbacks = addr_cb.value();
     img.tls.size_of_zero_fill = zero_fill.value();
+    img.tls.characteristics = chars.value();
     img.features.has_static_tls = true;
 
+    // Decode IMAGE_SCN_ALIGN_* bits [23:20] (default 16 when 0).
+    const std::uint32_t align_code = (chars.value() >> 20u) & 0x0Fu;
+    std::uint32_t decoded_align = 16u;
+    if (align_code != 0u) {
+        if (align_code > 14u) {
+            img.tls.well_formed_for_static_tls = false;
+            img.tls.tls_rejection_reason = "PE static TLS alignment bits out of valid range";
+            return core::Status{};
+        }
+        decoded_align = 1u << (align_code - 1u);
+    }
+    img.tls.alignment_bytes = decoded_align;
+
+    // Inspect callbacks first so has_tls_callbacks is always populated accurately.
+    std::uint32_t valid_callback_count = 0;
+    bool callbacks_valid = true;
+    std::string_view callbacks_err{};
     if (addr_cb.value() != 0ULL) {
-        if (addr_cb.value() >= img.preferred_image_base) {
+        if (addr_cb.value() < img.preferred_image_base) {
+            callbacks_valid = false;
+            callbacks_err = "PE TLS AddressOfCallBacks precedes PreferredImageBase";
+        } else {
             const std::uint64_t cb_rva = addr_cb.value() - img.preferred_image_base;
-            if (cb_rva <= 0xFFFFFFFFULL) {
-                const auto cb_foff = rva_to_file_offset(
-                    img, file_bytes.size(), static_cast<std::uint32_t>(cb_rva), 8u);
-                if (cb_foff.has_value()) {
-                    const auto first_cb = read_pod<std::uint64_t>(file_bytes, cb_foff.value());
-                    if (first_cb.has_value() && first_cb.value() != 0ULL) {
-                        img.tls.has_callbacks = true;
-                        img.features.has_tls_callbacks = true;
+            if (cb_rva > 0xFFFFFFFFULL || cb_rva >= img.size_of_image) {
+                callbacks_valid = false;
+                callbacks_err = "PE TLS AddressOfCallBacks out of image bounds";
+            } else {
+                bool found_null = false;
+                for (std::uint32_t ci = 0; ci <= 64u; ++ci) {
+                    const std::uint64_t entry_rva = cb_rva + static_cast<std::uint64_t>(ci) * 8ULL;
+                    if (entry_rva > 0xFFFFFFFFULL) {
+                        callbacks_valid = false;
+                        callbacks_err = "PE TLS callback table overflows RVA space";
+                        break;
                     }
+                    const auto cb_foff = rva_to_file_offset(
+                        img, file_bytes.size(), static_cast<std::uint32_t>(entry_rva), 8u);
+                    if (!cb_foff.has_value()) {
+                        callbacks_valid = false;
+                        callbacks_err = "PE TLS callback table out of file bounds";
+                        break;
+                    }
+                    const auto cb_va = read_pod<std::uint64_t>(file_bytes, cb_foff.value());
+                    if (!cb_va.has_value()) {
+                        callbacks_valid = false;
+                        callbacks_err = "failed to read PE TLS callback VA";
+                        break;
+                    }
+                    if (cb_va.value() == 0ULL) {
+                        found_null = true;
+                        break;
+                    }
+                    if (ci == 64u) {
+                        callbacks_valid = false;
+                        callbacks_err = "PE TLS callback table exceeds 64-entry safety cap";
+                        break;
+                    }
+                    img.tls.has_callbacks = true;
+                    img.features.has_tls_callbacks = true;
+
+                    if (cb_va.value() < img.preferred_image_base) {
+                        callbacks_valid = false;
+                        callbacks_err = "PE TLS callback VA precedes PreferredImageBase";
+                        break;
+                    }
+                    const std::uint64_t target_rva = cb_va.value() - img.preferred_image_base;
+                    const PeSectionDesc* target_sec = nullptr;
+                    for (const auto& s : img.sections) {
+                        const std::uint64_t eff_sz =
+                            std::max<std::uint64_t>(s.virtual_size, s.raw_data_size);
+                        if (target_rva >= s.virtual_address.value &&
+                            target_rva < static_cast<std::uint64_t>(s.virtual_address.value) + eff_sz) {
+                            target_sec = &s;
+                            break;
+                        }
+                    }
+                    if (target_sec == nullptr || !target_sec->executable || target_sec->writable) {
+                        callbacks_valid = false;
+                        callbacks_err = "PE TLS callback VA does not target an ExecuteRead section";
+                        break;
+                    }
+                    ++valid_callback_count;
+                }
+                if (callbacks_valid && !found_null) {
+                    callbacks_valid = false;
+                    callbacks_err = "PE TLS callback table not null-terminated";
                 }
             }
         }
     }
+    (void)valid_callback_count;
 
+    // Validate ADR-032 well-formed static-TLS layout criteria strictly.
+    auto reject_tls = [&](std::string_view reason) noexcept -> core::Status {
+        img.tls.well_formed_for_static_tls = false;
+        img.tls.tls_rejection_reason = reason;
+        return core::Status{};
+    };
+
+    if (decoded_align > 64u || !core::is_power_of_two(decoded_align)) {
+        return reject_tls("PE static TLS alignment exceeds 64-byte donor slot cap");
+    }
+
+    // Rule 3: AddressOfIndex MUST map inside a writable, non-executable section (4-byte in bounds).
+    if (addr_idx.value() < img.preferred_image_base) {
+        return reject_tls("PE TLS AddressOfIndex precedes PreferredImageBase");
+    }
+    const std::uint64_t idx_rva = addr_idx.value() - img.preferred_image_base;
+    const PeSectionDesc* idx_sec = nullptr;
+    for (const auto& s : img.sections) {
+        const std::uint64_t eff_sz = std::max<std::uint64_t>(s.virtual_size, s.raw_data_size);
+        if (idx_rva >= s.virtual_address.value &&
+            core::validate_subrange(eff_sz, idx_rva - s.virtual_address.value, 4ULL).has_value()) {
+            idx_sec = &s;
+            break;
+        }
+    }
+    if (idx_sec == nullptr || !idx_sec->writable || idx_sec->executable) {
+        return reject_tls("PE TLS AddressOfIndex must reside in a writable non-executable section");
+    }
+
+    // Rule 4: Callbacks must all be valid if present.
+    if (!callbacks_valid) {
+        return reject_tls(callbacks_err);
+    }
+
+    // Rule 1: Validate [StartAddressOfRawData, EndAddressOfRawData) + SizeOfZeroFill.
+    if (start_raw.value() == 0ULL && end_raw.value() == 0ULL && zero_fill.value() == 0u) {
+        // Callback-only TLS directory (0 bytes template, valid AddressOfIndex & callbacks).
+        img.tls.raw_template_bytes = 0;
+        img.tls.total_tls_bytes = 0;
+        img.tls.well_formed_for_static_tls = true;
+        return core::Status{};
+    }
+
+    if (start_raw.value() < img.preferred_image_base || end_raw.value() < start_raw.value()) {
+        return reject_tls("PE TLS StartAddressOfRawData/EndAddressOfRawData range invalid");
+    }
+    const std::uint64_t start_rva = start_raw.value() - img.preferred_image_base;
+    const std::uint64_t raw_bytes = end_raw.value() - start_raw.value();
+    const auto total_res = core::checked_add<std::uint64_t>(raw_bytes, zero_fill.value());
+    if (!total_res.has_value()) {
+        return reject_tls("PE static TLS total size overflow");
+    }
+    const std::uint64_t total_bytes = total_res.value();
+    img.tls.raw_template_bytes = raw_bytes;
+    img.tls.total_tls_bytes = total_bytes;
+
+    if (total_bytes > 65536ULL) {
+        return reject_tls("PE static TLS template exceeds 64 KiB donor slot capacity");
+    }
+
+    // Dedicated non-executable .tls section starting at EXACT StartAddressOfRawData RVA
+    // (rejects mid-section merged .tls$ inside .rdata such as payload_tls_static_rejected.dll!).
+    const PeSectionDesc* tls_sec = nullptr;
+    for (const auto& s : img.sections) {
+        if (static_cast<std::uint64_t>(s.virtual_address.value) == start_rva &&
+            std::strncmp(s.name, ".tls", 4) == 0 && !s.executable) {
+            tls_sec = &s;
+            break;
+        }
+    }
+    if (tls_sec == nullptr) {
+        return reject_tls(
+            "PE static TLS StartAddressOfRawData does not start a dedicated non-executable .tls section");
+    }
+
+    const std::uint64_t sec_capacity =
+        std::max<std::uint64_t>(tls_sec->virtual_size, tls_sec->raw_data_size);
+    if (raw_bytes > sec_capacity || total_bytes > 65536ULL) {
+        return reject_tls("PE static TLS raw template exceeds .tls section bounds");
+    }
+
+    img.tls.well_formed_for_static_tls = true;
     return core::Status{};
 }
 
@@ -936,10 +1095,12 @@ core::Result<ParsedPeImage> parse_pe_image(std::span<const std::byte> file_bytes
         } else if (img.features.has_clr_runtime) {
             img.features.supported_for_execution = false;
             img.features.unsupported_reason = "CLR/.NET managed PE images are unsupported";
-        } else if (img.features.has_static_tls || img.features.has_tls_callbacks) {
+        } else if (img.features.has_static_tls && !img.tls.well_formed_for_static_tls) {
             img.features.supported_for_execution = false;
             img.features.unsupported_reason =
-                "PE static TLS (.tls) and TLS callbacks are unsupported";
+                img.tls.tls_rejection_reason.empty()
+                    ? "PE static TLS (.tls) layout is malformed or unsupported"
+                    : img.tls.tls_rejection_reason;
         } else if (img.features.has_delay_imports) {
             img.features.supported_for_execution = false;
             img.features.unsupported_reason = "PE delay-load imports are unsupported";

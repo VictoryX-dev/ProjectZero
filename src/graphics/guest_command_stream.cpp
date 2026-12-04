@@ -12,12 +12,19 @@
 #endif
 #include <Windows.h>
 #include <d3d12.h>
+#include <intrin.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <new>
+#include <thread>
 #include <utility>
 
 #include "pz/core/checked_math.hpp"
+#include "pz/core/scope.hpp"
 #include "pz/graphics/command_submission.hpp"
 
 namespace pz::graphics {
@@ -701,13 +708,30 @@ core::Status GuestCommandValidator::execute_validated_stream(
     ICommandRecorder& recorder,
     SubresourceStateTracker* state_tracker,
     const IndirectExecutionManager* indirect_mgr) const noexcept {
+    return lower_validated_stream_slice(
+        stream, 0u, stream.commands.size(), recorder, state_tracker, indirect_mgr);
+}
+
+core::Status GuestCommandValidator::lower_validated_stream_slice(
+    const ValidatedCommandStream& stream,
+    std::size_t begin_index,
+    std::size_t end_index,
+    ICommandRecorder& recorder,
+    SubresourceStateTracker* state_tracker,
+    const IndirectExecutionManager* indirect_mgr) const noexcept {
     if (recorder.queue_type() != stream.target_queue) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::InvalidArgument,
             "ValidatedCommandStream queue_type does not match ICommandRecorder queue_type"));
     }
+    if (begin_index > end_index || end_index > stream.commands.size()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfBounds,
+            "lower_validated_stream_slice range out of bounds"));
+    }
 
-    for (const ValidatedCommand& cmd : stream.commands) {
+    for (std::size_t idx = begin_index; idx < end_index; ++idx) {
+        const ValidatedCommand& cmd = stream.commands[idx];
         switch (cmd.opcode) {
             case GuestCommandOpcode::Nop:
                 break;
@@ -868,6 +892,224 @@ core::Status GuestCommandValidator::execute_validated_stream(
     }
 
     return core::Status{};
+}
+
+struct GuestCommandValidator::ParallelPool {
+    static constexpr std::size_t kMaxWorkers = 7u;
+
+    struct Job {
+        const GuestCommandValidator* self{nullptr};
+        const ValidatedCommandStream* stream{nullptr};
+        std::span<CommandContextLease> leases{};
+        std::span<const ParallelStreamSlice> slices{};
+        const std::function<void(ICommandRecorder&, std::size_t)>* prelude{nullptr};
+        const IndirectExecutionManager* indirect_mgr{nullptr};
+        std::vector<core::Status>* statuses{nullptr};
+        std::size_t worker_slice_limit{0};
+    };
+
+    std::mutex dispatch_mutex{};
+    std::atomic<bool> stop{false};
+    std::atomic<std::uint64_t> epoch{0};
+    std::atomic<std::uint32_t> remaining{0};
+    Job current_job{};
+    std::vector<std::thread> workers{};
+
+    static void execute_slice(const Job& job, std::size_t s_idx) noexcept {
+        auto& rec = job.leases[s_idx].recorder();
+        if (job.prelude != nullptr && *job.prelude) {
+            try {
+                (*job.prelude)(rec, s_idx);
+            } catch (...) {
+                (*job.statuses)[s_idx] = std::unexpected(core::Error::make(
+                    core::ErrorCategory::InvalidState,
+                    "per_slice_prelude threw an exception in lower_stream_parallel"));
+                return;
+            }
+        }
+        (*job.statuses)[s_idx] = job.self->lower_validated_stream_slice(
+            *job.stream,
+            job.slices[s_idx].begin_index,
+            job.slices[s_idx].end_index,
+            rec,
+            nullptr,
+            job.indirect_mgr);
+    }
+
+    ~ParallelPool() noexcept {
+        stop.store(true, std::memory_order_release);
+        epoch.fetch_add(1u, std::memory_order_release);
+        epoch.notify_all();
+        for (auto& w : workers) {
+            if (w.joinable()) {
+                w.join();
+            }
+        }
+    }
+
+    bool ensure_workers(std::size_t needed) noexcept {
+        const std::size_t target = (std::min)(needed, kMaxWorkers);
+        if (workers.size() >= target) {
+            return true;
+        }
+        try {
+            workers.reserve(target);
+            const std::uint64_t init_epoch = epoch.load(std::memory_order_acquire);
+            while (workers.size() < target) {
+                const std::size_t w_idx = workers.size();
+                workers.emplace_back([this, w_idx, init_epoch]() noexcept {
+                    std::uint64_t seen = init_epoch;
+                    while (true) {
+                        std::uint64_t cur = epoch.load(std::memory_order_acquire);
+                        for (int spin = 0; cur == seen && spin < 64; ++spin) {
+                            _mm_pause();
+                            cur = epoch.load(std::memory_order_acquire);
+                        }
+                        while (cur == seen) {
+                            epoch.wait(seen, std::memory_order_acquire);
+                            cur = epoch.load(std::memory_order_acquire);
+                        }
+                        seen = cur;
+                        if (stop.load(std::memory_order_acquire)) {
+                            return;
+                        }
+                        if ((w_idx + 1u) < current_job.worker_slice_limit) {
+                            execute_slice(current_job, w_idx + 1u);
+                        }
+                        if (remaining.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                            remaining.notify_one();
+                        }
+                    }
+                });
+            }
+            return true;
+        } catch (...) {
+            return !workers.empty();
+        }
+    }
+};
+
+GuestCommandValidator::~GuestCommandValidator() noexcept {
+    delete parallel_pool_.exchange(nullptr, std::memory_order_acq_rel);
+}
+
+GuestCommandValidator::GuestCommandValidator(GuestCommandValidator&& other) noexcept
+    : parallel_pool_(other.parallel_pool_.exchange(nullptr, std::memory_order_acq_rel)) {}
+
+GuestCommandValidator& GuestCommandValidator::operator=(GuestCommandValidator&& other) noexcept {
+    if (this != &other) {
+        delete parallel_pool_.exchange(
+            other.parallel_pool_.exchange(nullptr, std::memory_order_acq_rel),
+            std::memory_order_acq_rel);
+    }
+    return *this;
+}
+
+core::Status GuestCommandValidator::lower_stream_parallel(
+    const ValidatedCommandStream& stream,
+    std::span<CommandContextLease> target_leases,
+    std::span<const ParallelStreamSlice> slices,
+    const std::function<void(ICommandRecorder&, std::size_t)>& per_slice_prelude,
+    const IndirectExecutionManager* indirect_mgr) const noexcept {
+    if (target_leases.empty() || target_leases.size() != slices.size()) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "lower_stream_parallel requires non-empty matching target_leases and slices"));
+    }
+    for (std::size_t i = 0; i < slices.size(); ++i) {
+        if (!target_leases[i].valid() || target_leases[i].queue_type() != stream.target_queue) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidArgument,
+                "invalid or queue-mismatched CommandContextLease in lower_stream_parallel"));
+        }
+        if (slices[i].begin_index > slices[i].end_index ||
+            slices[i].end_index > stream.commands.size()) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::OutOfBounds,
+                "ParallelStreamSlice out of bounds"));
+        }
+    }
+
+    if (target_leases.size() == 1u) {
+        auto& rec = target_leases[0].recorder();
+        if (per_slice_prelude) {
+            try {
+                per_slice_prelude(rec, 0u);
+            } catch (...) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::InvalidState,
+                    "per_slice_prelude threw an exception in lower_stream_parallel"));
+            }
+        }
+        return lower_validated_stream_slice(
+            stream, slices[0].begin_index, slices[0].end_index, rec, nullptr, indirect_mgr);
+    }
+
+    try {
+        ParallelPool* pool = parallel_pool_.load(std::memory_order_acquire);
+        if (pool == nullptr) {
+            auto candidate = std::make_unique<ParallelPool>();
+            ParallelPool* expected = nullptr;
+            if (parallel_pool_.compare_exchange_strong(
+                    expected, candidate.get(), std::memory_order_acq_rel, std::memory_order_acquire)) {
+                pool = candidate.release();
+            } else {
+                pool = expected;
+            }
+        }
+
+        std::lock_guard dispatch_lock(pool->dispatch_mutex);
+        std::vector<core::Status> statuses(target_leases.size());
+        const bool have_workers = pool->ensure_workers(target_leases.size() - 1u);
+        const std::size_t active_pool_workers = have_workers ? pool->workers.size() : 0u;
+        const std::size_t worker_slice_limit = (std::min)(target_leases.size(), active_pool_workers + 1u);
+
+        pool->current_job = ParallelPool::Job{
+            .self = this,
+            .stream = &stream,
+            .leases = target_leases,
+            .slices = slices,
+            .prelude = &per_slice_prelude,
+            .indirect_mgr = indirect_mgr,
+            .statuses = &statuses,
+            .worker_slice_limit = worker_slice_limit,
+        };
+
+        if (active_pool_workers > 0u) {
+            pool->remaining.store(static_cast<std::uint32_t>(active_pool_workers), std::memory_order_release);
+            pool->epoch.fetch_add(1u, std::memory_order_release);
+            pool->epoch.notify_all();
+        }
+
+        // Calling thread executes slice 0 (and any excess slices beyond worker_slice_limit).
+        ParallelPool::execute_slice(pool->current_job, 0u);
+        for (std::size_t extra = worker_slice_limit; extra < target_leases.size(); ++extra) {
+            ParallelPool::execute_slice(pool->current_job, extra);
+        }
+
+        if (active_pool_workers > 0u) {
+            std::uint32_t rem = pool->remaining.load(std::memory_order_acquire);
+            for (int spin = 0; rem != 0u && spin < 64; ++spin) {
+                _mm_pause();
+                rem = pool->remaining.load(std::memory_order_acquire);
+            }
+            while (rem != 0u) {
+                pool->remaining.wait(rem, std::memory_order_acquire);
+                rem = pool->remaining.load(std::memory_order_acquire);
+            }
+        }
+
+        for (const auto& st : statuses) {
+            if (!st.has_value()) {
+                return st;
+            }
+        }
+        return {};
+    } catch (...) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory,
+            "failed to dispatch parallel command lowering"));
+    }
 }
 
 }  // namespace pz::graphics
