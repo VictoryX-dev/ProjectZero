@@ -38,7 +38,7 @@ Milestone 10 adds hardware raytracing and the advanced D3D12 feature set on top 
 - **Native Execution & Memory Architecture:** PE32+ loading under strict W^X, budgeted Win32/UCRT shims, Series S / Series X budget profiles (`7.6 GB` / `13.5 GB`), and six verified CPU/GPU coherency classes.
 - **Audio, Controller & Storage:** `48 kHz` spatial/multichannel audio with clean-room `IMA-ADPCM`, `XInput1_4`, and atomic CRC-verified saves.
 - **Structured Compatibility Diagnostics:** A `53`-entry, machine-queryable compatibility matrix and categorized `CompatibilityDiagnostics` export.
-- **Independent Binary Audit:** Unmodified host D3D12 tools (`dxcapsviewer.exe`, `d3dconfig.exe`) were audited read-only (identical SHA-256 before and after), and an unmodified standalone Win32 D3D12 test application produced bit-identical GPU checksums natively and under Project Zero. The audit also records which Windows GUI/console DLL imports are still unimplemented.
+- **Read-Only Binary Audit & In-Tree Standalone Sample:** Two existing third-party host D3D12 tools (`dxcapsviewer.exe`, `d3dconfig.exe`) were **audited read-only and never executed** (identical SHA-256 before and after), recording which Windows GUI/console DLL imports are still unimplemented. Separately, **an in-tree standalone Win32 D3D12 sample built without Project Zero headers** (`standalone_win32_d3d12_app.exe`, written for this project) was **executed**, producing bit-identical GPU checksums natively and under Project Zero. No third-party application has been executed by Project Zero, and no CRT-linked application ran in M10.
 - **114-Case 4-Config Verification:** **114 distinct CTest entries** / **2,280 repeated executions** (`5×` across `Release`, `Debug`, `RelWithDebInfo`, and `ASan`) passed with `0` warnings/errors; **7 / 7** differential rendering passes were bit-exact (`max_diff = 0`, `0` fallback PSOs).
 
 > **All figures are from synthetic test workloads on one development machine** (AMD Ryzen 9 9950X3D + AMD Radeon RX 9070 XT). They are not commercial game performance and do not predict it.
@@ -172,7 +172,7 @@ Standing invariants carry into Phase II: no retail-compatibility overclaims, no 
 - [x] **Milestone 7: Scale, Residency, Static TLS & Platform Services** (`v0.7.0-scale-compatibility`)
 - [x] **Milestone 8: Shader/Pipeline Translation, Differential Validation, Multi-Module Execution & Multi-GB Memory** (`v0.8.0-translation-compat`)
 - [x] **Milestone 9: External Precompiled DXIL, SM 6.6 Bindless, Tiled Resources, Delay-Load/Win32 Shims & Full-Budget Memory** (`v0.9.0-external-compat`)
-- [x] **Milestone 10: Integrated Hardware Raytracing (DXR), Mesh/VRS/Sampler Feedback/Enhanced Barriers & Independent D3D12 Audit** (`v0.10.0-dxr-complete`)
+- [x] **Milestone 10: Integrated Hardware Raytracing (DXR), Mesh/VRS/Sampler Feedback/Enhanced Barriers & D3D12 Binary Audit** (`v0.10.0-dxr-complete`)
 
 **Phase II — Real-World Compatibility Engineering:** planned (Milestones 11–14 above); not started.
 
@@ -249,7 +249,7 @@ ctest --preset msvc-asan
 > 7. **Native in-process execution is not a security sandbox:** `pz_exec` enforces W^X permissions, bounds-checked PE32+ parsing, and Win64 ABI checks for correctness, not for isolation against untrusted code.
 > 8. **Compiler coverage:** All four MSVC configurations build with `/W4 /WX`. Full `clang-cl` compilation is **unverified**: the offline development host lacks the component, so LLVM `clang-tidy` 18.1.8 was used to check C++23 AST compatibility only. Multi-compiler CI is a Phase II goal.
 > 9. **Single-machine, synthetic measurements:** All benchmarks come from one AMD RDNA4 desktop. Multi-vendor GPUs and `8 GiB`-VRAM systems are unvalidated. Synthetic FPS (`950 FPS` in the M10 endurance run) does not predict commercial game frame rates.
-> 10. **Some older documents predate Milestone 10:** For example, [`retail-readiness-blockers.md`](docs/architecture/retail-readiness-blockers.md) is an M8-era audit that still lists DXR as deferred. The current picture is in the [Post-M10 assessment](docs/architecture/post-m10-readiness-and-roadmap.md).
+> 10. **Some older documents predate Milestone 10:** For example, [`retail-readiness-blockers.md`](docs/architecture/retail-readiness-blockers.md) is an M8-era audit that still lists DXR as deferred. The current picture is in the [Post-M10 assessment](docs/architecture/post-m10-readiness-and-roadmap.md). Likewise, the tagged M10 verification report calls the audited host tools and the standalone sample "independent"/"unmodified"; the accurate description is in the Milestone 10 summary above (read-only audit of third-party tools, never executed; in-tree sample executed).
 
 ---
 
@@ -279,7 +279,7 @@ No. It ingests standard precompiled SM 6.0–6.6 `.dxil` containers validated by
 <details>
 <summary><strong>How are GPU tests validated against CPU-only CI?</strong></summary>
 
-Standard GitHub-hosted Windows runners lack discrete D3D12 hardware GPUs, so CPU-only CI runs the **78 CPU-only CTest entries** (`-E "^(Graphics|M6|M7Scale|M7ResidencyAndBudgetTest\.MultiHeap|M8(Shader|Formats|MultiGb)|M9(Dxil|FullBudget)|M10)"`). The remaining **36 GPU-dependent entries** (including the five Milestone 10 DXR/mesh/VRS/barrier/flagship tests) run on bare-metal Direct3D 12 hardware under the D3D12 Debug Layer and GPU-Based Validation (verified on AMD Radeon RX 9070 XT).
+Standard GitHub-hosted Windows runners lack discrete D3D12 hardware GPUs, so CPU-only CI runs the **78 CPU-only CTest entries** (`-E "^(Graphics|M6|M7Scale|M7ResidencyAndBudgetTest\.MultiHeap|M8(Shader|Formats|MultiGb)|M9(Dxil|FullBudget)|M10)"`). The remaining **36 entries are deferred on CI** and were run on bare-metal Direct3D 12 hardware under the D3D12 Debug Layer and GPU-Based Validation (verified on AMD Radeon RX 9070 XT). Of the five Milestone 10 entries: four create their device through the runtime, which rejects software adapters by design (one of them additionally needs VRS Tier 2 hardware); the fifth, the read-only binary audit, may be able to run without a physical GPU, but that has **not been verified on a GPU-less runner**, so it stays deferred.
 
 </details>
 
