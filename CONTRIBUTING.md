@@ -1,6 +1,6 @@
 # Contributing to Project Zero
 
-Thank you for your interest in contributing to **Project Zero**. Project Zero is an experimental, clean-room systems runtime research project built from first principles on **Windows x86-64** (`v0.7.0-scale-compatibility`).
+Thank you for your interest in contributing to **Project Zero**. Project Zero is an experimental, clean-room systems runtime research project built from first principles on **Windows x86-64** (`v0.8.0-translation-compat`).
 
 > [!IMPORTANT]
 > **Licensing (`GPL-3.0-or-later`):** Project Zero is licensed under the **GNU General Public License v3.0 or later** (`SPDX-License-Identifier: GPL-3.0-or-later`; see [`LICENSE`](LICENSE)). All contributions are accepted under `GPL-3.0-or-later`, and all existing third-party notices and license headers must be preserved. Do not incorporate incompatible or proprietary dependencies without prior maintainer review.
@@ -40,7 +40,7 @@ Before proposing or implementing changes, review the architecture specifications
 
 - **OS:** Windows 10 / 11 (x86-64)
 - **Toolchain:** Visual Studio 2022 (MSVC `cl.exe` and MASM64 `ml64.exe`) and Windows SDK DirectX Shader Compiler (`dxc.exe`)
-- **Graphics Hardware (for `pz_graphics_tests` / `pz_m6_tests` / `pz_m7_tests` / `pz_graphics_benchmarks` / `pz_m6_benchmarks` / `pz_m7_benchmarks` / `pz_synthetic_scene_app` / `pz_m7_heavy_workload_app`):** Direct3D 12-capable physical GPU (plus Windows *Graphics Tools* optional feature for D3D12 Debug Layer / GBV)
+- **Graphics Hardware (for `pz_graphics_tests` / `pz_m6_tests` / `pz_m7_tests` / `pz_m8_tests` / `pz_graphics_benchmarks` / `pz_m6_benchmarks` / `pz_m7_benchmarks` / `pz_m8_benchmarks` / `pz_synthetic_scene_app` / `pz_m7_heavy_workload_app` / `pz_m8_app_harness` / `pz_m8_complex_app_runner`):** Direct3D 12-capable physical GPU (plus Windows *Graphics Tools* optional feature for D3D12 Debug Layer / GBV)
 - **Build System:** CMake **3.28+** and **Ninja**
 - **Test Framework:** GoogleTest & CTest (configured automatically via CMake)
 
@@ -48,10 +48,10 @@ Run commands from an **x64 Native Tools Command Prompt for VS 2022** (or a shell
 
 ### Configure, Build, and Test Presets
 
-Project Zero defines standard presets in [`CMakePresets.json`](CMakePresets.json). All pull requests are expected to pass the full test suite (**95 distinct CTest cases** as of `v0.7.0-scale-compatibility`: `73` CPU-only cases across `pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, `pz_kernel`, `pz_services` (XInput/WASAPI), and M7 CPU-only tests, plus `22` GPU-dependent cases — `10` `pz_graphics_tests` + `9` `pz_m6_tests` + `3` M7 GPU tests) across Debug, Release, and ASan presets:
+Project Zero defines standard presets in [`CMakePresets.json`](CMakePresets.json). All pull requests are expected to pass the full test suite (**104 distinct CTest cases** as of `v0.8.0-translation-compat`: `76` CPU-only cases across `pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, `pz_kernel`, `pz_services` (XInput/WASAPI/`SaveContainerService`/`SystemInfoService`), M7 CPU-only tests, and `3` M8 CPU-only `M8ExeImportsSaveDiagTest.*` tests, plus `28` GPU-dependent cases — `10` `pz_graphics_tests` + `9` `pz_m6_tests` + `3` M7 GPU tests + `6` M8 GPU tests) across Debug, Release, and ASan presets:
 
 > [!NOTE]
-> `pz_graphics`, `pz_services`, `pz_tls_donor_0..7.dll`, offline `dxc.exe` HLSL shaders, `pz_m6_benchmarks`, `pz_m7_benchmarks`, `pz_synthetic_scene_app`, and `pz_m7_heavy_workload_app` compile on any Windows x64 toolchain with `dxc.exe`, while executing the `22` GPU-dependent `^(Graphics|M6|M7Scale|M7ResidencyAndBudgetTest\.MultiHeap)` tests (`10` `pz_graphics_tests` + `9` `pz_m6_tests` + `3` M7 GPU tests) requires a D3D12 hardware GPU (`allow_software_warp_fallback` defaults to `false`). On GPU-less machines or VMs, run the `73` CPU-only cases explicitly with `ctest --preset <preset> -E "^(Graphics|M6|M7Scale|M7ResidencyAndBudgetTest\.MultiHeap)" --output-on-failure` (and list or run GPU-dependent tests with `-R "^(Graphics|M6|M7Scale|M7ResidencyAndBudgetTest\.MultiHeap)"`).
+> `pz_graphics`, `pz_services`, `pz_tls_donor_0..7.dll`, offline `dxc.exe` HLSL shaders, live `IDxcCompiler3` `ShaderTranslator` (`PZSH` IR -> DXIL), `pz_m6_benchmarks`, `pz_m7_benchmarks`, `pz_m8_benchmarks`, `pz_synthetic_scene_app`, `pz_m7_heavy_workload_app`, `pz_m8_app_harness`, and `pz_m8_complex_app_runner` compile on any Windows x64 toolchain with `dxc.exe`, while executing the `28` GPU-dependent `^(Graphics|M6|M7Scale|M7ResidencyAndBudgetTest\.MultiHeap|M8(Shader|Formats|MultiGb))` tests (`10` `pz_graphics_tests` + `9` `pz_m6_tests` + `3` M7 GPU tests + `6` M8 GPU tests) requires a D3D12 hardware GPU (`allow_software_warp_fallback` defaults to `false`). On GPU-less machines or VMs, run the `76` CPU-only cases explicitly with `ctest --preset <preset> -E "^(Graphics|M6|M7Scale|M7ResidencyAndBudgetTest\.MultiHeap|M8(Shader|Formats|MultiGb))" --output-on-failure` (and list or run GPU-dependent tests with `-R "^(Graphics|M6|M7Scale|M7ResidencyAndBudgetTest\.MultiHeap|M8(Shader|Formats|MultiGb))"`).
 
 #### MSVC Debug (`msvc-debug`)
 

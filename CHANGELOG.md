@@ -13,6 +13,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.8.0-translation-compat] — Translation Completeness, Multi-Module Execution & Multi-GB Compatibility
+
+### Added
+- **`PZSH` Shader IR & Live DXIL Compilation (`ShaderTranslator`, `ADR-037`):**
+  - Clean-room `PZSH` shader IR translation paired with live `IDxcCompiler3` DXIL compilation (`ShaderTranslator`), persistent disk/memory shader caching, and `0` runtime translation fallbacks.
+- **Graphics Pipeline Reconstruction & Format Compatibility (`PipelineReconstructor`, `FormatCompatibility`, `ADR-038`, `ADR-039`):**
+  - Added `PipelineReconstructor` supporting multi-pass rendering, MRT, stencil operations, reversed-Z depth, and independent per-render-target blending under `PipelineFallbackPolicy::StrictExactOnly` (`0` fallbacks).
+  - Added `FormatCompatibility` covering `BC1`–`BC7` block-compressed formats, component swizzles, and typeless depth formats.
+  - Added `DifferentialRenderValidator` verifying bit-exact parity against native D3D12 reference rendering (**`14/14` bit-exact**, **`max_diff = 0`**).
+- **Multi-Module PE32+ Execution & Compatibility Diagnostics (`CompatibilityDiagnostics`, `ADR-040`):**
+  - Extended native PE32+ execution to multi-module `.exe` + `.dll` dependency graphs with ordinal import resolution and `CompatibilityDiagnostics` capturing `UD2` / privileged instruction fault RVAs deterministically.
+- **Host Save Container & System Info Services (`SaveContainerService`, `SystemInfoService`, `ADR-041`):**
+  - Added `SaveContainerService` providing `PZSV` atomic save containers with `FNV-1a64` CRC integrity verification, plus `SystemInfoService` in `pz_services`.
+- **Multi-GB Memory Validation & Application Harness (`GuestApplicationHarness`, `pz_m8_app_harness`, `pz_m8_complex_app_runner`, `ADR-042`):**
+  - Validated 5-category multi-GB console memory profiles across Xbox Series S (**`6.281 GiB` / `6.745 GB`**, **`88.8%`** of budget) and Xbox Series X (**`9.531 GiB` / `10.234 GB`**, **`75.8%`** of budget, **`3.570 GiB`** active).
+  - Added `GuestApplicationHarness` (**`6/6` gates** passing) and `pz_m8_complex_app_runner` exercising multi-module execution, shader translation, multi-pass rendering, audio, input, and atomic saves.
+- **Architecture & Retail-Readiness Documentation:**
+  - Accepted `ADR-037` through `ADR-042` in `docs/architecture/decisions.md` and documented remaining retail-readiness gaps in `docs/architecture/retail-readiness-blockers.md`.
+
+### Benchmarks & Endurance (`pz_m8_benchmarks.exe`, `pz_m8_complex_app_runner.exe`, `msvc-release`, AMD Ryzen 9 9950X3D + AMD Radeon RX 9070 XT)
+- **`ShaderTranslator` Warm vs. Cold Cache:** **`3.36 ms`** cold `IDxcCompiler3` DXIL compilation vs. **`2.3 µs`** warm cache lookup (**`~1,460×`** speedup).
+- **`DifferentialRenderValidator` & Strict Pipeline Policy:** **`14/14` bit-exact** (`max_diff = 0`) with `PipelineFallbackPolicy::StrictExactOnly` (**`0` fallbacks**).
+- **`GuestApplicationHarness`:** **`6/6` gates** passing.
+- **15.50-Minute Multi-GB Endurance Run:** **`7,994,576` frames** executed at **`5.019 GiB`** committed memory and **`2.105 GiB`** DXGI VRAM residency, with **`133,263` `Evict` / `133,242` `MakeResident`** operations, **`93/93` atomic saves**, **`0` audio underruns**, **`0` D3D12 validation errors**, and **`0` resource leaks**.
+
+### Verified
+- **Hardware Reference Run (`AMD Ryzen 9 9950X3D` + `AMD Radeon RX 9070 XT`, Windows 11):** **104 distinct CTest entries** (`76` CPU-only + `28` GPU-dependent: `10` `pz_graphics_tests` + `9` `pz_m6_tests` + `3` M7 GPU tests + `6` M8 GPU tests) passing across **2,080 / 2,080** repeated runs spanning 4 MSVC configurations (`0` compiler warnings, `0` ASan errors, and `0` D3D12 validation errors).
+- **Correctness Hardening:** **7 substantive correctness issues** independently identified and resolved during Milestone 8 verification.
+
+---
+
 ## [0.7.0-scale-compatibility] — Scale Hardening, Static TLS Donor Bank, Host Services & Compatibility
 
 ### Added
