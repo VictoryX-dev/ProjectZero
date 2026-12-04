@@ -1,0 +1,38 @@
+# Build directories
+build/
+out/
+cmake-build-*/
+
+# Third-party staged dependencies (kept on disk for offline builds)
+third_party/
+
+# IDE & Editor files
+.vs/
+.vscode/
+.idea/
+.cache/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+*.filters
+
+# CMake generated user presets
+CMakeUserPresets.json
+
+# Compiled binaries & artifacts
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.obj
+*.exp
+*.log
+Testing/
+
+# Local internal development & agent configuration (never publish)
+AGENTS.md
+*.local.md
+.swarm/
+.antigravity/

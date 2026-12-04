@@ -1,0 +1,165 @@
+# Project Zero — Subsystem Boundaries & Contracts
+
+> **Authority:** Formalizes `ADR-001` from [foundation-zero-spec.md](foundation-zero-spec.md).
+> **Status:** Foundation Zero baseline. Only Subsystems 2 (host VM primitives in `pz::platform::vm`) and 11 (core diagnostics/timing/caps in `pz::core`) have active implementation in Milestone 1; all 11 boundaries are binding for every subsequent milestone.
+
+---
+
+## 1. Architectural Layering Principles
+
+Project Zero is decomposed into **11 explicit subsystems** arranged in a directed acyclic dependency graph (DAG). No circular dependencies are permitted between subsystems. Cross-subsystem communication must occur exclusively through narrow, strongly typed public headers (`include/pz/<subsystem>/...`) returning `pz::core::Result<T>` or `pz::core::Status`.
+
+```mermaid
+flowchart TD
+    S11["11. Diagnostics & Profiling (pz::core)"]
+    S2["2. Guest VA & Host VM Primitives (pz::platform::vm)"]
+    S3["3. CPU/GPU Memory Domains"]
+    S4["4. Coherency & Ownership State Machine"]
+    S5["5. Resource Lifetime & Epoch Retirement"]
+    S6["6. Windows OS / Kernel Surface Translation"]
+    S1["1. Native Execution & ABI Compatibility"]
+    S7["7. Graphics Command Processing (Direct + Optional IR)"]
+    S8["8. Descriptor Heap & Publication Management"]
+    S9["9. Queue Submission & Batching"]
+    S10["10. Synchronization & Dependency DAG / Timelines"]
+
+    S2 --> S11
+    S3 --> S2
+    S3 --> S5
+    S3 --> S11
+    S4 --> S2
+    S4 --> S3
+    S4 --> S10
+    S5 --> S10
+    S5 --> S11
+    S6 --> S2
+    S6 --> S4
+    S6 --> S10
+    S6 --> S11
+    S1 --> S2
+    S1 --> S4
+    S1 --> S6
+    S1 --> S11
+    S7 --> S4
+    S7 --> S5
+    S7 --> S8
+    S7 --> S10
+    S8 --> S5
+    S8 --> S10
+    S9 --> S5
+    S9 --> S7
+    S9 --> S10
+    S9 --> S11
+    S10 --> S11
+```
+
+---
+
+## 2. Subsystem Contracts (1–11)
+
+### Subsystem 1: Native Execution & ABI Compatibility
+- **Responsibility:** Loading guest x86-64 modules (PE/COFF), resolving imports/relocations, managing guest thread entry/exit, ABI/calling-convention shims, TEB/TLS isolation, and SEH unwind registration.
+- **Inputs:** Guest executable images, guest virtual address reservations (from Subsystem 2), translated kernel primitives (from Subsystem 6).
+- **Outputs:** Executable guest code mappings, guest thread execution contexts, structured fault/exception reports to Subsystem 11.
+- **Forbidden Couplings:**
+  - Must **not** directly call D3D12 APIs or inspect GPU resource states (Subsystems 7–9).
+  - Must **not** directly invoke raw Win32 `VirtualAlloc`/`VirtualFree` bypassing Subsystem 2.
+  - Must **not** mutate memory coherency states directly without going through Subsystem 4.
+
+### Subsystem 2: Guest Virtual Address Management (& Host VM Primitives)
+- **Responsibility:**
+  - *Tier 1 (Foundation Zero — Implemented):* `pz::platform::vm` — deterministic, RAII-managed Windows host virtual memory primitives (`VirtualReservation`, `VirtualAlloc2`/`VirtualAlloc`, `VirtualFree`, `VirtualProtect`, `VirtualQuery`) enforcing `64 KiB` allocation granularity vs. `4 KiB` page granularity.
+  - *Tier 2 (Future Milestone):* Guest VA reservation trees, placeholder splitting, physical aperture tables, aliasing views (`MapViewOfFile3`), and Series S/X VA layout enforcement.
+- **Inputs:** `ByteSize`, `HostVirtAddr`/`GuestVirtAddr`, alignment/granularity constraints, `ReserveOptions`, `PageAccess`.
+- **Outputs:** `VirtualReservation` handles, `MemoryRegionInfo`, guest-to-host VA translation records.
+- **Forbidden Couplings:**
+  - Must **not** depend on D3D12 heap types (`D3D12_HEAP_TYPE`), GPU descriptors, or graphics command lists.
+  - Must **not** embed page-fault trapping heuristics or implicit GPU upload triggers inside VM allocation primitives.
+
+### Subsystem 3: CPU-Visible & GPU-Visible Memory Domains
+- **Responsibility:** Managing physical backing allocations across distinct host memory domains: host system RAM (DDR5), PCIe upload/readback staging pools, ReBAR device-local CPU-visible pools (when available), and pure GPU-local VRAM heaps (`D3D12_HEAP_TYPE_DEFAULT`). Enforces Series S (10 GB) / Series X (16 GB) memory budgets against actual host RAM/VRAM capacities.
+- **Inputs:** Backing allocation requests with domain hints, alignment, size, and budget class; host capability profile.
+- **Outputs:** Opaque physical backing handles (`StrongId`), sub-allocated arena slices, residency telemetry.
+- **Forbidden Couplings:**
+  - Must **not** assume console UMA or vendor-specific (e.g., AMD-only) VRAM layouts.
+  - Must **not** bypass Subsystem 5 when releasing GPU-visible backing memory.
+  - Must **not** directly modify guest page tables (owned by Subsystem 2).
+
+### Subsystem 4: Memory Coherency & Ownership State Machine
+- **Responsibility:** Tracking explicit per-region ownership states (`CpuAuthoritative`, `GpuAuthoritative`, `SharedUploadOrReBar`, `ImmutableShared`) and orchestrating explicit promotion, upload, readback, and invalidation transitions between CPU-visible and GPU-visible domains.
+- **Inputs:** Guest address ranges, explicit read/write access declarations from Subsystems 1, 6, and 7, timeline fence completions from Subsystem 10.
+- **Outputs:** Coherency transition plans (copy/upload/readback/barrier requests), validated domain bindings.
+- **Forbidden Couplings:**
+  - Must **not** implement blanket `VirtualProtect` write-watch storms as the primary coherency mechanism.
+  - Must **not** hold a single global mutex across all memory regions; must use sharded/interval-partitioned ownership tables.
+  - Must **not** execute D3D12 `ExecuteCommandLists` directly (delegated to Subsystem 9).
+
+### Subsystem 5: Resource Lifetime & Epoch/Fence Retirement
+- **Responsibility:** Guaranteeing that no CPU-visible backing buffer, GPU resource, descriptor slice, command allocator, or host VA alias is destroyed or recycled while still referenced by in-flight CPU or GPU work. Tracks deferred retirements keyed by monotonic `uint64_t` timeline fence epochs.
+- **Inputs:** Retire requests `(ResourceHandle, TimelineId, CompletionEpoch)` from Subsystems 3, 7, 8, and 9; completed timeline values from Subsystem 10.
+- **Outputs:** Deterministic deferred reclamation batches executed only once `completed_epoch >= retirement_epoch`.
+- **Forbidden Couplings:**
+  - Must **not** rely on non-deterministic reference-counting races or synchronous `WaitForGpuIdle()` stalls to free normal per-frame resources.
+  - Must **not** directly mutate graphics pipeline state or guest VA trees.
+
+### Subsystem 6: Windows OS / Kernel Surface Translation
+- **Responsibility:** Translating guest OS/kernel synchronization objects, file/storage I/O, threading, virtual memory syscalls, and system queries onto native Windows primitives with faithful wait, priority, and error semantics.
+- **Inputs:** Guest syscall/API invocations, configuration profiles, host platform capabilities.
+- **Outputs:** Translated kernel handles, wait results, I/O completions routed through Subsystem 2 (VM) and Subsystem 10 (sync).
+- **Forbidden Couplings:**
+  - Must **not** directly allocate or mutate GPU resources or descriptor heaps.
+  - Must **not** silently swallow Win32 `GetLastError()` failures; every failure must map to `pz::core::Error` with `os_code` preserved.
+
+### Subsystem 7: Graphics Command Processing (Direct D3D12 + Optional Lightweight IR)
+- **Responsibility:** Translating guest GPU command streams into D3D12 command lists. Provides a direct low-overhead lowering fast path for 1:1 state/draw mappings and an optional compact, linear, arena-allocated Command IR for barrier coalescing, state validation, indirect/predicated lowering, future DXR acceleration-structure barrier synthesis, and deterministic replay.
+- **Inputs:** Guest command buffers, resource bindings (Subsystems 4 & 8), pipeline/shader metadata, runtime config (`enable_experimental_command_ir`).
+- **Outputs:** Recorded D3D12 command lists (or linear IR packets lowered into D3D12 command lists) ready for Subsystem 9.
+- **Forbidden Couplings:**
+  - Must **not** call `ID3D12CommandQueue::ExecuteCommandLists` directly (owned by Subsystem 9).
+  - Must **not** mutate shader-visible descriptor heaps in place without going through Subsystem 8's publication protocol.
+  - Must **not** directly allocate raw OS virtual memory (owned by Subsystem 2).
+
+### Subsystem 8: Descriptor Heap & Publication Management
+- **Responsibility:** Managing CPU staging descriptor heaps and GPU shader-visible descriptor heaps (CBV/SRV/UAV and Sampler). Implements double-buffered/ring-buffered or immutable-table descriptor publication so in-flight GPU work never observes torn or overwritten descriptors.
+- **Inputs:** Descriptor creation/update requests from Subsystem 7; timeline epochs from Subsystem 10.
+- **Outputs:** Validated GPU descriptor handles/table offsets; retired descriptor ranges handed to Subsystem 5.
+- **Forbidden Couplings:**
+  - Must **not** overwrite shader-visible descriptor slots whose retirement epoch has not completed.
+  - Must **not** serialize all threads behind a single global descriptor mutex; uses per-frame/per-thread staging arenas merged or published atomically by epoch.
+
+### Subsystem 9: Queue Submission & Batching
+- **Responsibility:** Owning D3D12 command queues (Direct, Compute, Copy), batching recorded command lists to minimize kernel submission overhead, inserting cross-queue timeline fence signals/waits, and driving swap-chain presentation and frame pacing.
+- **Inputs:** Recorded command lists from Subsystem 7, dependency edges from Subsystem 10, presentation targets.
+- **Outputs:** Batched `ExecuteCommandLists` submissions, monotonic fence signal values returned to Subsystem 10, frame-pacing telemetry to Subsystem 11.
+- **Forbidden Couplings:**
+  - Must **not** parse guest command streams or rewrite shaders (owned by Subsystem 7).
+  - Must **not** perform synchronous CPU-GPU stalls on the hot submission path except on explicit guest fence waits or shutdown.
+
+### Subsystem 10: Synchronization & Dependency DAG / Timeline Tracking
+- **Responsibility:** Maintaining monotonic `uint64_t` timeline counters across CPU threads and GPU queues (Direct/Compute/Copy), tracking cross-queue hazard edges, coalescing resource transition/UAV/aliasing barriers, and publishing completed epochs to Subsystems 4, 5, 8, and 9.
+- **Inputs:** Resource access declarations (read/write/queue/subresource), fence signals from Subsystem 9, wait requests from Subsystems 4, 6, and 9.
+- **Outputs:** Minimal barrier batches, cross-queue wait/signal directives, monotonically advancing completed epoch numbers.
+- **Forbidden Couplings:**
+  - Must **not** own physical memory allocations (Subsystem 3) or parse guest machine code (Subsystem 1).
+  - Must **not** introduce unproven lock-free synchronization primitives (`ADR-004`).
+
+### Subsystem 11: Structured Diagnostics & Profiling (`pz::core`)
+- **Responsibility:** Providing low-overhead monotonic timing (`MonotonicClock`), structured logging (`DiagnosticsSystem`, `ILogSink`, `MemoryRingLogSink`), error taxonomy (`Error`, `ErrorCategory`), CPU/platform capability probing (`cpu_features`, `platform_capabilities`), strict configuration (`ConfigStore`, `RuntimeConfig`), and future ETW/PIX/Tracy instrumentation hooks.
+- **Inputs:** Events, spans, error codes, config files, hardware queries from all other subsystems.
+- **Outputs:** Structured log records, diagnostic counters, profiling markers, capability snapshots.
+- **Forbidden Couplings:**
+  - Must **not** depend on any higher-level subsystem (Subsystems 1–10). It is the leaf dependency of the entire runtime.
+  - Fast-path disabled logging/profiling must perform **zero locks** and **zero heap allocations**.
+
+---
+
+## 3. Forbidden Cross-Cutting Anti-Patterns
+
+| Anti-Pattern | Violated Boundary | Enforcement Mechanism |
+| :--- | :--- | :--- |
+| Calling `VirtualAlloc` directly from graphics or kernel code | Subsystem 2 | Code review + CMake target isolation (`pz_platform_vm` sole Win32 VM owner) |
+| Freeing a GPU buffer immediately on guest `Release()` | Subsystem 5 | All GPU handles require epoch retirement via Subsystem 5 |
+| Using `VirtualProtect` traps to detect every CPU write to GPU buffers | Subsystem 4 | Explicit ownership states + staging/ReBAR uploads |
+| Acquiring a global lock during per-draw descriptor binding | Subsystem 8 | Thread-local staging + epoch-versioned publication |
+| Submitting one `ExecuteCommandLists` per guest draw call | Subsystem 9 | Explicit queue batching boundary |
+| Swallowing `GetLastError()` or returning `bool` without diagnostics | Subsystem 11 | Mandatory `pz::core::Result<T>` / `Status` with `Error::os_code` |
