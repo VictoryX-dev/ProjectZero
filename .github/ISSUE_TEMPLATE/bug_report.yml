@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Use this form for reproducible **runtime, build, or test suite bugs** in Project Zero (`v0.9.0-external-compat`, Windows x86-64).
+        Use this form for reproducible **runtime, build, or test suite bugs** in Project Zero (`v0.10.0-dxr-complete`, Windows x86-64).
         **Do NOT use this form for retail game or commercial application compatibility reports** — Project Zero has no retail application compatibility yet.
         For security vulnerabilities, see `SECURITY.md` instead of opening a public issue.
 

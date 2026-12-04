@@ -57,7 +57,7 @@ body:
         - **RAM:** (e.g., 64 GiB DDR5-6000)
         - **Windows Build:** (e.g., Windows 11 23H2 Build 22631)
         - **VBS / HVCI Status:** (Enabled / Disabled)
-        - **GPU Model & Driver (if `pz_graphics_benchmarks`, `pz_m6_benchmarks`, `pz_m7_benchmarks`, `pz_m8_benchmarks`, `pz_m9_benchmarks`, `pz_synthetic_scene_app`, `pz_m7_heavy_workload_app`, `pz_m8_complex_app_runner`, or `pz_m9_external_app_runner`):** (e.g., AMD Radeon RX 9070 XT)
+        - **GPU Model & Driver (if `pz_graphics_benchmarks`, `pz_m6_benchmarks`, `pz_m7_benchmarks`, `pz_m8_benchmarks`, `pz_m9_benchmarks`, `pz_m10_benchmarks`, `pz_synthetic_scene_app`, `pz_m7_heavy_workload_app`, `pz_m8_complex_app_runner`, or `pz_m9_external_app_runner`):** (e.g., AMD Radeon RX 9070 XT)
         - **Commit / Tag:** (e.g., v0.9.0-external-compat)
     validations:
       required: true

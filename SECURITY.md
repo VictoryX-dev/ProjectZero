@@ -36,7 +36,8 @@ In-scope security issues include:
 
 | Version / Branch | Status | Notes |
 | :--- | :--- | :--- |
-| `v0.9.0-external-compat` / `master` | Supported | Active development (`HEAD`) |
+| `v0.10.0-dxr-complete` / `master` | Supported | Active development (`HEAD`) — Phase I architecture complete; Phase II compatibility engineering |
+| `v0.9.0-external-compat` | Unsupported | Superseded by `v0.10.0-dxr-complete` |
 | `v0.8.0-translation-compat` | Unsupported | Superseded by `v0.9.0-external-compat` |
 | `v0.7.0-scale-compatibility` | Unsupported | Superseded by `v0.8.0-translation-compat` |
 | `v0.6.0-graphics-execution` | Unsupported | Superseded by `v0.7.0-scale-compatibility` |
@@ -61,7 +62,7 @@ Please **do not** disclose security vulnerabilities, parser exploits, or memory-
 
 To help maintainers reproduce and triage your report quickly, please include:
 
-1. **Affected Target & Commit:** Subsystem (`pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, `pz_win32_shim`, `pz_kernel`, `pz_graphics`, `pz_services`), file paths, and commit hash / tag (e.g., `v0.9.0-external-compat`).
+1. **Affected Target & Commit:** Subsystem (`pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, `pz_win32_shim`, `pz_kernel`, `pz_graphics`, `pz_services`), file paths, and commit hash / tag (e.g., `v0.10.0-dxr-complete`).
 2. **Environment Details:** Windows build, MSVC 2022 version, Windows SDK `dxc.exe` version, CMake preset (`msvc-debug`, `msvc-release`, `msvc-asan`), and D3D12 hardware GPU adapter/driver (if reporting a `pz_graphics` issue; `pz_graphics_tests`, `pz_m6_tests`, `pz_m7_tests`, `pz_m8_tests`, `pz_m9_tests`, `pz_synthetic_scene_app`, `pz_m7_heavy_workload_app`, `pz_m8_app_harness`, `pz_m8_complex_app_runner`, `pz_m9_app_harness`, and `pz_m9_external_app_runner` require `dxc.exe` and a physical D3D12 GPU).
 3. **Minimal Reproducer:** A minimal synthetic test case (for example, malformed PE32+ input bytes or unit test snippet) — **never** include retail binaries or proprietary files.
 4. **Observed Output:** Sanitizer report (`msvc-asan`), crash dump summary, or CTest failure output.

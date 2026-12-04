@@ -13,6 +13,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.10.0-dxr-complete] — The Architecture Is Complete: Production DXR, Mesh/VRS/Sampler Feedback/Enhanced Barriers & Independent D3D12 Audit
+
+Completes the original ten-milestone architectural roadmap (Phase I). This is not a retail-compatibility milestone; Phase II (real-world compatibility engineering) is planned in [`docs/architecture/post-m10-readiness-and-roadmap.md`](docs/architecture/post-m10-readiness-and-roadmap.md).
+
+### Added
+- **Production Hardware Raytracing (`RaytracingManager`, `ADR-049`):** DXR 1.0 `DispatchRays` and DXR 1.1 inline `RayQuery`; BLAS/TLAS lifecycle with dynamic updates; two-phase fence-gated BLAS compaction; `256 B`-aligned acceleration-structure and scratch allocations with fence-retired scratch; validated shader binding tables (`64 B` table base / `32 B` record stride).
+- **Mesh & Amplification Shaders, Variable Rate Shading, Sampler Feedback & Enhanced Barriers (`ADR-050`, `ADR-051`):** `as_6_5` / `ms_6_5` pipelines with `DispatchMesh`, Tier-1/Tier-2 VRS, capability-gated Sampler Feedback, and native `ID3D12GraphicsCommandList7` Enhanced Barriers.
+- **Independent Binary Audit & Standalone D3D12 Comparison (`ADR-052`):** Read-only audit of unmodified host D3D12 tools (`dxcapsviewer.exe`, `d3dconfig.exe`; identical SHA-256 before and after) with a structured import-gap report, and an unmodified standalone Win32 D3D12 test application producing bit-identical GPU checksums natively and under Project Zero.
+- **Integrated DXR Flagship Runner (`pz_m10_flagship_runner`):** Synthetic DXR + mesh + audio + save scene with endurance telemetry export.
+- **Compatibility Matrix & Diagnostics:** `53`-entry machine-queryable compatibility matrix.
+- **Toolchain Validation (`ADR-053`):** LLVM `clang-tidy` 18.1.8 C++23 AST check on the new M10 headers.
+- **Documentation:** Milestone 10 specification, verification report, benchmarks, `ADR-049`–`ADR-053`, and the [Post-M10 Readiness Assessment & Phase II Roadmap](docs/architecture/post-m10-readiness-and-roadmap.md).
+
+### Benchmarks & Endurance (`pz_m10_benchmarks.exe`, `pz_m10_flagship_runner.exe`, `msvc-release`, AMD Ryzen 9 9950X3D + AMD Radeon RX 9070 XT; synthetic workloads only)
+- **Differential Rendering:** `7/7` bit-exact passes (`max_diff = 0`) with `0` fallback PSOs.
+- **BLAS Compaction:** `3,561.00 KiB` → `1,798.25 KiB` (`49.502%` saved) on a 20,000-triangle BLAS.
+- **Mesh / VRS / Barriers:** VRS `2×2` `4.223×` faster than `1×1`; `DispatchMesh` `p50 = 0.087 ms` (528 meshlets @ 1440p).
+- **930-Second Integrated Endurance (`2560×1440`):** `883,542` synthetic frames (mean `950.044 FPS`), `6.105 GiB` committed, `0 B` drift in VRAM / acceleration-structure / scratch memory, `92/92` saves, `0` fallbacks, `0` InfoQueue errors, `0` device losses, `0` audio underruns. Synthetic FPS does not predict game performance.
+
+### Verified
+- **Hardware Reference Run:** **114 distinct CTest entries** passing across **2,280 / 2,280** repeated runs spanning 4 MSVC configurations (`Release`, `Debug`, `RelWithDebInfo`, `ASan`) with `0` warnings/errors and `0` ASan errors; D3D12 Debug Layer + GBV smoke run clean.
+- **Known limits:** Retail Xbox gameplay unsupported; console-specific ABI gaps remain; Class 7 CPU/GPU aliasing unsupported; encrypted retail packages out of scope; native in-process execution is not a security sandbox; full `clang-cl` compilation unverified.
+
+### Changed
+- **CI:** CPU-only / GPU-dependent CTest split updated to `78` CPU-only + `36` GPU-dependent entries (`M10` suites require physical D3D12 DXR/mesh hardware); manual benchmark workflow gains an `m10` suite.
+- **Docs & Policies:** README, CONTRIBUTING, SUPPORT, SECURITY and issue/PR templates updated for `v0.10.0-dxr-complete`.
+
+---
+
 ## [0.9.0-external-compat] — External Application Compatibility, Precompiled DXIL, SM 6.6 Bindless & Full-Budget Validation
 
 ### Added
