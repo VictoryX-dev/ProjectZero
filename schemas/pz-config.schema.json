@@ -1,0 +1,1215 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://projectzero.invalid/schemas/pz-config.schema.json",
+  "title": "Project Zero configuration",
+  "description": "Authoritative configuration shared by the launcher and the runtime. Settings groups are defined once in $defs/settings; global defaults, custom profiles and per-game overrides all use it (nothing is required inside it, so a partial object is a valid override; only global is completed from the defaults).",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "runtime",
+    "launcher",
+    "selectedGameId",
+    "global",
+    "games",
+    "profiles"
+  ],
+  "additionalProperties": false,
+  "x-presets": {
+    "quality": {
+      "graphics.textureQuality": "ultra",
+      "graphics.shadowQuality": "ultra",
+      "graphics.reflectionQuality": "ultra",
+      "graphics.anisotropicFiltering": 16,
+      "graphics.renderScale": 100,
+      "graphics.renderingMode": "native",
+      "performance.shaderCompilation": "precompile",
+      "performance.framePacing": "standard"
+    },
+    "balanced": {
+      "graphics.textureQuality": "high",
+      "graphics.shadowQuality": "high",
+      "graphics.reflectionQuality": "high",
+      "graphics.anisotropicFiltering": 8,
+      "graphics.renderScale": 100,
+      "graphics.renderingMode": "fsr",
+      "graphics.upscalingQuality": "quality",
+      "performance.shaderCompilation": "background",
+      "performance.framePacing": "standard"
+    },
+    "performance": {
+      "graphics.textureQuality": "medium",
+      "graphics.shadowQuality": "medium",
+      "graphics.reflectionQuality": "low",
+      "graphics.anisotropicFiltering": 4,
+      "graphics.renderScale": 75,
+      "graphics.renderingMode": "fsr",
+      "graphics.upscalingQuality": "performance",
+      "performance.shaderCompilation": "background",
+      "performance.framePacing": "low-latency"
+    }
+  },
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "Version of this schema. Older files are migrated by the launcher."
+    },
+    "runtime": {
+      "type": "object",
+      "required": [
+        "executablePath"
+      ],
+      "additionalProperties": false,
+      "default": {
+        "executablePath": null
+      },
+      "properties": {
+        "executablePath": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Runtime executable the launcher starts."
+        }
+      }
+    },
+    "launcher": {
+      "type": "object",
+      "required": [
+        "minimizeWhilePlaying"
+      ],
+      "additionalProperties": false,
+      "default": {
+        "minimizeWhilePlaying": true
+      },
+      "properties": {
+        "minimizeWhilePlaying": {
+          "type": "boolean",
+          "default": true,
+          "title": "Minimize the launcher while a game runs"
+        }
+      }
+    },
+    "selectedGameId": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "global": {
+      "type": "object",
+      "required": [
+        "settings"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "settings": {
+          "$ref": "#/$defs/settings"
+        }
+      }
+    },
+    "profiles": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "settings"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "settings": {
+            "$ref": "#/$defs/settings"
+          }
+        }
+      }
+    },
+    "games": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/game"
+      }
+    }
+  },
+  "$defs": {
+    "settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "console": {
+          "type": "object",
+          "title": "Console profile",
+          "additionalProperties": false,
+          "default": {
+            "profile": "series-x"
+          },
+          "properties": {
+            "profile": {
+              "type": "string",
+              "enum": [
+                "series-x",
+                "series-s"
+              ],
+              "default": "series-x",
+              "title": "Console profile",
+              "description": "Which console a console title is told it runs on (the reported device form). Memory and performance budgets do not follow it yet.",
+              "x-enumLabels": {
+                "series-x": "Xbox Series X",
+                "series-s": "Xbox Series S"
+              }
+            }
+          }
+        },
+        "graphics": {
+          "type": "object",
+          "title": "Graphics",
+          "additionalProperties": false,
+          "default": {
+            "outputResolution": "auto",
+            "renderScale": 100,
+            "windowMode": "borderless",
+            "renderingMode": "native",
+            "upscalingQuality": "quality",
+            "frameGeneration": false,
+            "sharpness": 50,
+            "dynamicResolution": false,
+            "rayTracing": false,
+            "hdr": false,
+            "vsync": true,
+            "fpsUnlocked": false,
+            "fpsLimit": 0,
+            "textureQuality": "high",
+            "textureStreaming": true,
+            "anisotropicFiltering": 8,
+            "shadowQuality": "high",
+            "reflectionQuality": "high",
+            "shaderCache": true
+          },
+          "properties": {
+            "outputResolution": {
+              "type": "string",
+              "default": "auto",
+              "title": "Output resolution",
+              "description": "Resolution of the presented image. \"auto\" follows the display.",
+              "x-control": "select"
+            },
+            "renderScale": {
+              "type": "integer",
+              "minimum": 25,
+              "maximum": 200,
+              "default": 100,
+              "title": "Internal render scale",
+              "description": "Share of the output resolution the game renders at.",
+              "x-unit": "%",
+              "x-control": "slider"
+            },
+            "windowMode": {
+              "type": "string",
+              "enum": [
+                "fullscreen",
+                "borderless",
+                "windowed"
+              ],
+              "default": "borderless",
+              "title": "Window mode",
+              "description": "Fullscreen, borderless or windowed.",
+              "x-enumLabels": {
+                "fullscreen": "Fullscreen",
+                "borderless": "Borderless",
+                "windowed": "Windowed"
+              }
+            },
+            "renderingMode": {
+              "type": "string",
+              "enum": [
+                "native",
+                "fsr",
+                "fsr-native-aa"
+              ],
+              "default": "native",
+              "title": "Rendering mode",
+              "description": "Native rendering, AMD FSR upscaling or FSR Native AA.",
+              "x-enumLabels": {
+                "native": "Native",
+                "fsr": "AMD FSR upscaling",
+                "fsr-native-aa": "FSR Native AA"
+              }
+            },
+            "upscalingQuality": {
+              "type": "string",
+              "enum": [
+                "ultra-quality",
+                "quality",
+                "balanced",
+                "performance",
+                "ultra-performance"
+              ],
+              "default": "quality",
+              "title": "FSR quality preset",
+              "description": "Upscaling quality level.",
+              "x-enumLabels": {
+                "ultra-quality": "Ultra Quality",
+                "quality": "Quality",
+                "balanced": "Balanced",
+                "performance": "Performance",
+                "ultra-performance": "Ultra Performance"
+              }
+            },
+            "frameGeneration": {
+              "type": "boolean",
+              "default": false,
+              "title": "Frame generation",
+              "description": "Generated frames are reported separately from rendered frames."
+            },
+            "sharpness": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 50,
+              "title": "Upscaling sharpness",
+              "description": "Sharpening applied after upscaling.",
+              "x-unit": "%",
+              "x-control": "slider"
+            },
+            "dynamicResolution": {
+              "type": "boolean",
+              "default": false,
+              "title": "Dynamic resolution",
+              "description": "Adjust the render scale to hold the frame-rate target."
+            },
+            "rayTracing": {
+              "type": "boolean",
+              "default": false,
+              "title": "Ray tracing",
+              "description": "Hardware ray tracing."
+            },
+            "hdr": {
+              "type": "boolean",
+              "default": false,
+              "title": "HDR",
+              "description": "High dynamic range output."
+            },
+            "vsync": {
+              "type": "boolean",
+              "default": true,
+              "title": "VSync",
+              "description": "Synchronize presentation with the display."
+            },
+            "fpsUnlocked": {
+              "type": "boolean",
+              "default": false,
+              "title": "Unlock FPS",
+              "description": "Do not cap the frame rate at the display refresh rate."
+            },
+            "fpsLimit": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000,
+              "default": 0,
+              "title": "FPS limit",
+              "description": "Custom frame-rate limiter. 0 means no limit.",
+              "x-unit": "fps",
+              "x-control": "number"
+            },
+            "textureQuality": {
+              "type": "string",
+              "enum": [
+                "low",
+                "medium",
+                "high",
+                "ultra"
+              ],
+              "default": "high",
+              "title": "Texture quality",
+              "description": "Texture detail level.",
+              "x-enumLabels": {
+                "low": "Low",
+                "medium": "Medium",
+                "high": "High",
+                "ultra": "Ultra"
+              }
+            },
+            "textureStreaming": {
+              "type": "boolean",
+              "default": true,
+              "title": "Texture streaming",
+              "description": "Stream textures in as needed."
+            },
+            "anisotropicFiltering": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16,
+              "default": 8,
+              "title": "Anisotropic filtering",
+              "description": "Texture filtering sample count.",
+              "x-unit": "x",
+              "enum": [
+                1,
+                2,
+                4,
+                8,
+                16
+              ],
+              "x-control": "select"
+            },
+            "shadowQuality": {
+              "type": "string",
+              "enum": [
+                "low",
+                "medium",
+                "high",
+                "ultra"
+              ],
+              "default": "high",
+              "title": "Shadow quality",
+              "description": "Shadow detail level.",
+              "x-enumLabels": {
+                "low": "Low",
+                "medium": "Medium",
+                "high": "High",
+                "ultra": "Ultra"
+              }
+            },
+            "reflectionQuality": {
+              "type": "string",
+              "enum": [
+                "low",
+                "medium",
+                "high",
+                "ultra"
+              ],
+              "default": "high",
+              "title": "Reflection quality",
+              "description": "Reflection detail level.",
+              "x-enumLabels": {
+                "low": "Low",
+                "medium": "Medium",
+                "high": "High",
+                "ultra": "Ultra"
+              }
+            },
+            "shaderCache": {
+              "type": "boolean",
+              "default": true,
+              "title": "Shader and pipeline caching",
+              "description": "Keep compiled shaders between runs."
+            }
+          }
+        },
+        "performance": {
+          "type": "object",
+          "title": "Performance",
+          "additionalProperties": false,
+          "default": {
+            "preset": "custom",
+            "autoGpu": true,
+            "gpuAdapter": "",
+            "gpuMemoryBudgetMb": 0,
+            "systemMemoryBudgetMb": 0,
+            "autoMemoryBudget": true,
+            "shaderCompilation": "background",
+            "cpuWorkerThreads": 0,
+            "asyncStreaming": true,
+            "pipelineCacheMaxMb": 0,
+            "framePacing": "standard"
+          },
+          "properties": {
+            "preset": {
+              "type": "string",
+              "enum": [
+                "quality",
+                "balanced",
+                "performance",
+                "custom"
+              ],
+              "default": "custom",
+              "title": "Performance preset",
+              "description": "Records the last preset applied. Applying a preset is always an explicit action.",
+              "x-enumLabels": {
+                "quality": "Quality",
+                "balanced": "Balanced",
+                "performance": "Performance",
+                "custom": "Custom"
+              }
+            },
+            "autoGpu": {
+              "type": "boolean",
+              "default": true,
+              "title": "Automatic GPU selection",
+              "description": "Let the runtime choose the adapter."
+            },
+            "gpuAdapter": {
+              "type": "string",
+              "default": "",
+              "title": "GPU adapter",
+              "description": "Adapter to use when automatic selection is off (name as reported by this machine).",
+              "x-control": "adapter"
+            },
+            "gpuMemoryBudgetMb": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 262144,
+              "default": 0,
+              "title": "Dedicated GPU memory budget",
+              "description": "0 lets the runtime decide.",
+              "x-unit": "MB",
+              "x-control": "number"
+            },
+            "systemMemoryBudgetMb": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1048576,
+              "default": 0,
+              "title": "System memory budget",
+              "description": "0 lets the runtime decide.",
+              "x-unit": "MB",
+              "x-control": "number"
+            },
+            "autoMemoryBudget": {
+              "type": "boolean",
+              "default": true,
+              "title": "Automatic memory budget management",
+              "description": "Let the runtime manage the budgets."
+            },
+            "shaderCompilation": {
+              "type": "string",
+              "enum": [
+                "background",
+                "blocking",
+                "precompile"
+              ],
+              "default": "background",
+              "title": "Shader compilation behavior",
+              "description": "When shaders are compiled.",
+              "x-enumLabels": {
+                "background": "Compile in the background",
+                "blocking": "Compile when needed (may stutter)",
+                "precompile": "Precompile before play"
+              }
+            },
+            "cpuWorkerThreads": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 256,
+              "default": 0,
+              "title": "CPU worker threads",
+              "description": "0 lets the runtime decide.",
+              "x-control": "number"
+            },
+            "asyncStreaming": {
+              "type": "boolean",
+              "default": true,
+              "title": "Asynchronous resource streaming",
+              "description": "Load resources on worker threads."
+            },
+            "pipelineCacheMaxMb": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65536,
+              "default": 0,
+              "title": "Pipeline cache size limit",
+              "description": "0 means no explicit limit.",
+              "x-unit": "MB",
+              "x-control": "number"
+            },
+            "framePacing": {
+              "type": "string",
+              "enum": [
+                "off",
+                "standard",
+                "low-latency"
+              ],
+              "default": "standard",
+              "title": "Frame pacing",
+              "description": "Frame delivery strategy.",
+              "x-enumLabels": {
+                "off": "Off",
+                "standard": "Standard",
+                "low-latency": "Low latency"
+              }
+            }
+          }
+        },
+        "input": {
+          "type": "object",
+          "title": "Controls",
+          "additionalProperties": false,
+          "default": {
+            "controller": "auto",
+            "source": "xinput",
+            "keyboardMouse": false,
+            "glyphSet": "auto",
+            "autoSwitch": true,
+            "mouseSensitivity": 1,
+            "mouseSensitivityX": 1,
+            "mouseSensitivityY": 1,
+            "mouseAcceleration": false,
+            "leftStickDeadzone": 0,
+            "rightStickDeadzone": 0,
+            "leftTriggerDeadzone": 0,
+            "rightTriggerDeadzone": 0,
+            "vibrationStrength": 100,
+            "gyroAiming": false,
+            "adaptiveTriggers": false,
+            "hapticFeedback": false,
+            "controllerBindings": {},
+            "keyboardBindings": {}
+          },
+          "properties": {
+            "controller": {
+              "type": "string",
+              "default": "auto",
+              "title": "Controller",
+              "description": "\"auto\" uses the first connected controller.",
+              "x-control": "select"
+            },
+            "source": {
+              "type": "string",
+              "enum": [
+                "xinput",
+                "sdl3"
+              ],
+              "default": "xinput",
+              "title": "Controller backend",
+              "description": "Where a console title's controllers come from. SDL3 also reads PlayStation controllers (DualSense, DualShock 4); if it cannot start, the runtime uses XInput.",
+              "x-enumLabels": {
+                "xinput": "XInput (Xbox and compatible controllers)",
+                "sdl3": "SDL3 (also PlayStation controllers)"
+              }
+            },
+            "keyboardMouse": {
+              "type": "boolean",
+              "default": false,
+              "title": "Keyboard and mouse as a controller",
+              "description": "Drives controller 1 of a console title from the keyboard and the mouse buttons while the game window is in front, merged with a physical controller. Layouts: see Keyboard bindings."
+            },
+            "glyphSet": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "xbox",
+                "playstation",
+                "generic"
+              ],
+              "default": "auto",
+              "title": "Controller glyphs",
+              "description": "Button glyph style.",
+              "x-enumLabels": {
+                "auto": "Match controller",
+                "xbox": "Xbox",
+                "playstation": "PlayStation",
+                "generic": "Generic"
+              }
+            },
+            "autoSwitch": {
+              "type": "boolean",
+              "default": true,
+              "title": "Automatic input device switching",
+              "description": "Switch glyphs and input device automatically."
+            },
+            "mouseSensitivity": {
+              "type": "number",
+              "minimum": 0.1,
+              "maximum": 10,
+              "default": 1,
+              "title": "Mouse sensitivity",
+              "description": "Overall mouse sensitivity.",
+              "x-unit": "x",
+              "x-control": "slider"
+            },
+            "mouseSensitivityX": {
+              "type": "number",
+              "minimum": 0.1,
+              "maximum": 10,
+              "default": 1,
+              "title": "Horizontal sensitivity",
+              "description": "Horizontal axis multiplier.",
+              "x-unit": "x",
+              "x-control": "slider"
+            },
+            "mouseSensitivityY": {
+              "type": "number",
+              "minimum": 0.1,
+              "maximum": 10,
+              "default": 1,
+              "title": "Vertical sensitivity",
+              "description": "Vertical axis multiplier.",
+              "x-unit": "x",
+              "x-control": "slider"
+            },
+            "mouseAcceleration": {
+              "type": "boolean",
+              "default": false,
+              "title": "Mouse acceleration",
+              "description": "Pointer acceleration."
+            },
+            "leftStickDeadzone": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 50,
+              "default": 0,
+              "title": "Left stick deadzone",
+              "description": "Ignore small stick movement; the range past the dead zone still reaches full deflection. 0 leaves the stick raw (the title applies its own dead zone).",
+              "x-unit": "%",
+              "x-control": "slider"
+            },
+            "rightStickDeadzone": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 50,
+              "default": 0,
+              "title": "Right stick deadzone",
+              "description": "Ignore small stick movement; the range past the dead zone still reaches full deflection. 0 leaves the stick raw (the title applies its own dead zone).",
+              "x-unit": "%",
+              "x-control": "slider"
+            },
+            "leftTriggerDeadzone": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 50,
+              "default": 0,
+              "title": "Left trigger deadzone",
+              "description": "Ignore small trigger travel; the range past the dead zone still reaches a full pull. 0 leaves the trigger raw (the title applies its own dead zone).",
+              "x-unit": "%",
+              "x-control": "slider"
+            },
+            "rightTriggerDeadzone": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 50,
+              "default": 0,
+              "title": "Right trigger deadzone",
+              "description": "Ignore small trigger travel; the range past the dead zone still reaches a full pull. 0 leaves the trigger raw (the title applies its own dead zone).",
+              "x-unit": "%",
+              "x-control": "slider"
+            },
+            "vibrationStrength": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 100,
+              "title": "Vibration strength",
+              "description": "Controller rumble strength. 0 turns vibration off: a title's rumble requests are accepted but nothing is sent to the controller.",
+              "x-unit": "%",
+              "x-control": "slider"
+            },
+            "gyroAiming": {
+              "type": "boolean",
+              "default": false,
+              "title": "Gyroscope aiming",
+              "description": "Aim with the controller gyroscope."
+            },
+            "adaptiveTriggers": {
+              "type": "boolean",
+              "default": false,
+              "title": "Adaptive triggers (DualSense)",
+              "description": "Trigger resistance effects."
+            },
+            "hapticFeedback": {
+              "type": "boolean",
+              "default": false,
+              "title": "Haptic feedback (DualSense)",
+              "description": "Advanced haptics."
+            },
+            "controllerBindings": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "title": "Button remapping",
+              "x-control": "bindings",
+              "description": "Remaps the buttons of a physical controller to the buttons a console title sees: a title button (menu, view, a, b, x, y, up, down, left, right, leftShoulder, rightShoulder, leftStick, rightStick) to the physical button that drives it, e.g. \"a\": \"b\" makes the title's A read the controller's B. A button that another entry takes as its source no longer drives its own control (swap with \"a\": \"b\" and \"b\": \"a\"); one physical button may drive several controls; an empty value unbinds a control; naming a control twice or a name this runtime does not know is an error. Sticks and triggers cannot be remapped. The in-game menu keeps the physical buttons, and the keyboard layout (Keyboard bindings) is not remapped."
+            },
+            "keyboardBindings": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "title": "Keyboard bindings",
+              "x-control": "bindings",
+              "description": "Overrides the keyboard layout of Keyboard and mouse as a controller: a controller action (menu, view, a, b, x, y, up, down, left, right, leftShoulder, rightShoulder, leftStick, rightStick, leftTrigger, rightTrigger, leftStickUp, leftStickDown, leftStickLeft, leftStickRight, rightStickUp, rightStickDown, rightStickLeft, rightStickRight) to a key (A to Z, 0 to 9, F1 to F24, Enter, Escape, Tab, Backspace, Space, arrows, Shift, Ctrl, Alt, Mouse1 to Mouse5). An empty key unbinds the action."
+            }
+          }
+        },
+        "audio": {
+          "type": "object",
+          "title": "Audio",
+          "additionalProperties": false,
+          "default": {
+            "masterVolume": 100,
+            "outputDevice": "default",
+            "muteWhenUnfocused": false
+          },
+          "properties": {
+            "masterVolume": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "default": 100,
+              "title": "Master volume",
+              "description": "Overall game volume.",
+              "x-unit": "%",
+              "x-control": "slider"
+            },
+            "outputDevice": {
+              "type": "string",
+              "default": "default",
+              "title": "Output device",
+              "description": "\"default\" follows the system default device.",
+              "x-control": "text"
+            },
+            "muteWhenUnfocused": {
+              "type": "boolean",
+              "default": false,
+              "title": "Mute when unfocused",
+              "description": "Mute while the game window is not focused."
+            }
+          }
+        },
+        "overlay": {
+          "type": "object",
+          "title": "Overlay",
+          "additionalProperties": false,
+          "default": {
+            "enabled": false,
+            "shortcut": "F10",
+            "mode": "minimal",
+            "position": "top-left",
+            "opacity": 85,
+            "textSize": 100,
+            "refreshRateHz": 4,
+            "metrics": [
+              "baseFps",
+              "frameTime"
+            ]
+          },
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false,
+              "title": "In-game overlay",
+              "description": "Show the performance overlay in the game."
+            },
+            "shortcut": {
+              "type": "string",
+              "default": "F10",
+              "title": "Overlay shortcut",
+              "description": "Key that toggles the overlay.",
+              "x-control": "text"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "minimal",
+                "detailed",
+                "developer"
+              ],
+              "default": "minimal",
+              "title": "Overlay mode",
+              "description": "How much the overlay shows.",
+              "x-enumLabels": {
+                "minimal": "Minimal (FPS, frame time)",
+                "detailed": "Detailed (hardware and rendering)",
+                "developer": "Developer (runtime diagnostics)"
+              }
+            },
+            "position": {
+              "type": "string",
+              "enum": [
+                "top-left",
+                "top-right",
+                "bottom-left",
+                "bottom-right"
+              ],
+              "default": "top-left",
+              "title": "Position",
+              "description": "Screen corner.",
+              "x-enumLabels": {
+                "top-left": "Top left",
+                "top-right": "Top right",
+                "bottom-left": "Bottom left",
+                "bottom-right": "Bottom right"
+              }
+            },
+            "opacity": {
+              "type": "integer",
+              "minimum": 20,
+              "maximum": 100,
+              "default": 85,
+              "title": "Opacity",
+              "description": "Overlay opacity.",
+              "x-unit": "%",
+              "x-control": "slider"
+            },
+            "textSize": {
+              "type": "integer",
+              "minimum": 50,
+              "maximum": 250,
+              "default": 100,
+              "title": "Text size",
+              "description": "Overlay text scale.",
+              "x-unit": "%",
+              "x-control": "slider"
+            },
+            "refreshRateHz": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 60,
+              "default": 4,
+              "title": "Refresh rate",
+              "description": "How often the overlay values update.",
+              "x-unit": "Hz",
+              "enum": [
+                1,
+                2,
+                4,
+                10,
+                30,
+                60
+              ],
+              "x-control": "select"
+            },
+            "metrics": {
+              "type": "array",
+              "uniqueItems": true,
+              "default": [
+                "baseFps",
+                "frameTime"
+              ],
+              "title": "Metrics",
+              "x-control": "metrics",
+              "description": "Which metrics the overlay shows.",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "baseFps",
+                  "generatedFps",
+                  "frameTime",
+                  "frameTimeGraph",
+                  "low1Percent",
+                  "low01Percent",
+                  "gpuUtilization",
+                  "gpuTemperature",
+                  "gpuClock",
+                  "gpuPower",
+                  "vramUsage",
+                  "ramUsage",
+                  "cpuUtilization",
+                  "cpuTemperature",
+                  "renderResolution",
+                  "outputResolution",
+                  "consoleProfile",
+                  "upscalingMode",
+                  "frameGenerationStatus",
+                  "rayTracingStatus",
+                  "shaderCompilation",
+                  "textureStreaming"
+                ],
+                "x-enumLabels": {
+                  "baseFps": "Base FPS",
+                  "generatedFps": "Generated FPS",
+                  "frameTime": "Frame time",
+                  "frameTimeGraph": "Frame-time history",
+                  "low1Percent": "1% low FPS",
+                  "low01Percent": "0.1% low FPS",
+                  "gpuUtilization": "GPU utilization",
+                  "gpuTemperature": "GPU temperature",
+                  "gpuClock": "GPU clock",
+                  "gpuPower": "GPU power",
+                  "vramUsage": "Dedicated VRAM",
+                  "ramUsage": "System RAM",
+                  "cpuUtilization": "CPU utilization",
+                  "cpuTemperature": "CPU temperature",
+                  "renderResolution": "Internal resolution",
+                  "outputResolution": "Output resolution",
+                  "consoleProfile": "Console profile",
+                  "upscalingMode": "Upscaling mode",
+                  "frameGenerationStatus": "Frame generation",
+                  "rayTracingStatus": "Ray tracing",
+                  "shaderCompilation": "Shader compilation",
+                  "textureStreaming": "Texture streaming"
+                }
+              }
+            }
+          }
+        },
+        "advanced": {
+          "type": "object",
+          "title": "Advanced",
+          "additionalProperties": false,
+          "default": {
+            "logLevel": "info",
+            "allowSoftwareAdapter": false,
+            "timeoutMs": 0
+          },
+          "properties": {
+            "logLevel": {
+              "type": "string",
+              "enum": [
+                "error",
+                "warning",
+                "info",
+                "debug"
+              ],
+              "default": "info",
+              "title": "Runtime log level",
+              "description": "Verbosity of the runtime log.",
+              "x-enumLabels": {
+                "error": "Errors only",
+                "warning": "Warnings",
+                "info": "Information",
+                "debug": "Debug"
+              }
+            },
+            "allowSoftwareAdapter": {
+              "type": "boolean",
+              "default": false,
+              "title": "Allow software (WARP) adapter",
+              "description": "Accept a software-rasterized D3D12 device. Runs are labelled as such."
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 86400000,
+              "default": 0,
+              "title": "Run time limit",
+              "description": "Wall-clock limit of a single run. 0 means the runtime default.",
+              "x-unit": "ms",
+              "x-control": "number"
+            }
+          }
+        },
+        "diagnostics": {
+          "type": "object",
+          "title": "Diagnostics (not for play)",
+          "description": "Developer diagnostics. Nothing here is a compatibility setting or describes a console; the launcher shows no control for them (configuration file only).",
+          "additionalProperties": false,
+          "default": {
+            "textureSwizzle": {}
+          },
+          "properties": {
+            "textureSwizzle": {
+              "type": "object",
+              "title": "Diagnostic pipe / bank XOR texture addressing",
+              "description": "DIAGNOSTIC. Addresses console textures in the pipe / bank XOR swizzle modes with these explicitly supplied parameters: the GPU's pipes and packers (log2) and one base pipe / bank XOR for every such texture. They are not verified against console hardware and are never derived from the console profile. Empty (the default): off, those textures stay unsupported. All three values or none; the pipe / packer pair must be one AMD addrlib has RB+ patterns for (packers <= pipes <= packers * 4) and the XOR must fit the widest mode's mask under it (a texture whose mode takes fewer bits stays unsupported).",
+              "additionalProperties": false,
+              "default": {},
+              "properties": {
+                "pipesLog2": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 6
+                },
+                "packersLog2": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 5
+                },
+                "pipeBankXor": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                }
+              },
+              "dependentRequired": {
+                "pipesLog2": [
+                  "packersLog2",
+                  "pipeBankXor"
+                ],
+                "packersLog2": [
+                  "pipesLog2",
+                  "pipeBankXor"
+                ],
+                "pipeBankXor": [
+                  "pipesLog2",
+                  "packersLog2"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "game": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "executablePath",
+        "manifestPath",
+        "artworkPath",
+        "launchArguments",
+        "profileId",
+        "overrides",
+        "lastPlayed"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "executablePath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path only; the launcher never copies game files."
+        },
+        "manifestPath": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Authorization manifest passed to the runtime with --manifest. Null uses the runtime default."
+        },
+        "artworkPath": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Image file chosen by the user."
+        },
+        "launchArguments": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Passed to the game after --."
+        },
+        "profileId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Custom profile applied between the global defaults and the overrides."
+        },
+        "overrides": {
+          "$ref": "#/$defs/settings"
+        },
+        "lastPlayed": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/lastPlayed"
+            }
+          ]
+        }
+      }
+    },
+    "lastPlayed": {
+      "type": "object",
+      "required": [
+        "startedUtc",
+        "outcome"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "startedUtc": {
+          "type": "string"
+        },
+        "finishedUtc": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "durationSeconds": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "passed",
+            "gate-failed",
+            "usage-error",
+            "runner-error",
+            "passed-with-fault",
+            "passed-with-stranded-threads",
+            "diagnostic",
+            "not-started",
+            "unknown-exit"
+          ]
+        },
+        "exitCode": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reportPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "compatibility": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "allEvaluatedGatesPassed": {
+                  "type": "boolean"
+                },
+                "diagnostic": {
+                  "type": "boolean"
+                },
+                "highestPassedGate": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "firstFailedGate": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "firstFailedSummary": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -36,7 +36,8 @@ In-scope security issues include:
 
 | Version / Branch | Status | Notes |
 | :--- | :--- | :--- |
-| `v0.10.0-dxr-complete` / `master` | Supported | Active development (`HEAD`) — Phase I architecture complete; Phase II compatibility engineering |
+| `v0.11.0-boot-candidate.1` / `master` | Pre-release (unverified checkpoint) | Active development (`HEAD`) — application-driven compatibility work |
+| `v0.10.0-dxr-complete` | Supported | Latest verified milestone — Phase I architecture complete |
 | `v0.9.0-external-compat` | Unsupported | Superseded by `v0.10.0-dxr-complete` |
 | `v0.8.0-translation-compat` | Unsupported | Superseded by `v0.9.0-external-compat` |
 | `v0.7.0-scale-compatibility` | Unsupported | Superseded by `v0.8.0-translation-compat` |

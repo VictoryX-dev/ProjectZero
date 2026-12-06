@@ -1,0 +1,138 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+
+  --color-ink-950: #0b0c10;
+  --color-ink-900: #101217;
+  --color-ink-850: #14161c;
+  --color-ink-800: #191c23;
+  --color-ink-700: #22262f;
+  --color-ink-600: #2c313c;
+  --color-ink-500: #3a404d;
+  --color-fog-100: #eceef4;
+  --color-fog-300: #b9bece;
+  --color-fog-500: #6b7183;
+  --color-fog-400: #8c92a6;
+  --color-accent: #8b5cf6;
+  --color-accent-400: #a78bfa;
+  --color-accent-600: #7c4be8;
+  --color-ok: #4ade80;
+  --color-warn: #fbbf24;
+  --color-bad: #f87171;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-ink-950);
+  color: var(--color-fog-100);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+input,
+textarea,
+pre,
+.selectable {
+  user-select: text;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-ink-600);
+  border-radius: 8px;
+  border: 2px solid var(--color-ink-950);
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* range slider */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 4px;
+  background: linear-gradient(to right, var(--color-accent) var(--fill, 0%), var(--color-ink-600) var(--fill, 0%));
+  outline: none;
+}
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--color-fog-100);
+  border: 2px solid var(--color-accent);
+  cursor: pointer;
+}
+input[type="range"]:disabled {
+  background: var(--color-ink-600);
+}
+input[type="range"]:disabled::-webkit-slider-thumb {
+  border-color: var(--color-ink-500);
+  background: var(--color-ink-500);
+  cursor: not-allowed;
+}
+
+@keyframes page-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.page-in {
+  animation: page-in 180ms ease-out;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.spin {
+  animation: spin 900ms linear infinite;
+}
+
+/* While a game runs the launcher draws nothing that moves. */
+.is-idle *,
+.is-idle *::before,
+.is-idle *::after {
+  animation: none !important;
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* Controller navigation moves focus from a script, which browsers do not outline; draw it explicitly. */
+html[data-input="pad"] :is(button, select, input, textarea, a, [tabindex]):focus {
+  outline: 2px solid var(--color-accent-400);
+  outline-offset: 2px;
+}

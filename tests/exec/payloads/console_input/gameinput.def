@@ -1,0 +1,7 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Import library definition for the console input probe guest. gameinput.dll exists on the console
+; only (here it is served by the console runtime provider); no DLL is built from this file. The
+; function is exported by ordinal only, as a title imports it.
+LIBRARY gameinput
+EXPORTS
+    GameInputCreate @1 NONAME

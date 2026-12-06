@@ -1,0 +1,20 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Import library definition for the guest memory observer guest (console_memobs_app). pzmemobs.dll is served
+; by the test provider of tests/console/console_guest_memory_observer_tests.cpp; no DLL is built from this file.
+LIBRARY pzmemobs
+EXPORTS
+    PzObsExpect
+    PzObsClear
+    PzObsDrive
+    PzObsClaim
+    PzObsUnclaim
+    PzObsBacking
+    PzObsViews
+    PzObsHostWrite
+    PzObsHarvest
+    PzObsHostProtect
+    PzObsPhysReserve
+    PzObsPhysAllocate
+    PzObsPhysFree
+    PzObsPhysMap
+    PzObsPhysScatter

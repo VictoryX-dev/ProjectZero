@@ -13,6 +13,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.11.0-boot-candidate.1] — First Application-Boot Candidate (Pre-release, Unverified Development Checkpoint)
+
+**Not a playable release.** A frozen development checkpoint for application-driven compatibility work ([`ADR-063`](docs/architecture/decisions.md)). It makes no claim of compatibility with any commercial title: **no authorized console application has been run**; everything is proven on the project's own probe guests. The latest *verified* milestone remains `0.10.0-dxr-complete`.
+
+### Added
+- **Guest process runtime (Milestone 11-A, `ADR-054`–`ADR-062`; unverified):** `GuestProcess` with a dedicated guest main thread and per-guest startup/exit state, a virtual package root over `SandboxedFileSystem`, modular ABI providers with an import ledger (`Interposed` / `HostForwarded` / `Rejected`), a guest-private instance of the Microsoft C/C++ runtime, a window provider and a DXGI/D3D12 bridge, and progressive application gates `G1`–`G7` with evidence, diagnostics and exit codes. Three independent verification waves were run; the final verification was stopped by direction of the project owner before completion ([report](docs/verification/milestone-11a-verification.md)).
+- **Console runtime provider (`ADR-064`):** provider modules with no host DLL behind them; unimplemented entry points are explicit, recorded refusals. Console command queue/list layouts (older and newer), command signatures and `ExecuteIndirect`, query heaps, page pools, console shader container handling ("original bitcode" path), render-target/depth/UAV textures at title addresses, and pipe/bank-XOR texture layouts following AMD's addrlib (MIT) with explicitly supplied parameters only.
+- **Ownership-aware, on-demand texture coherency:** per-subresource ownership (CPU / GPU), uploads only before a reading submission, readbacks only on CPU access with fence waits limited to that subresource, backing-page-aware protection and alias synchronisation, claims so the title keeps seeing its own page protection, write-watched title reservations with page harvest, and G5 reporting of transfers and costs.
+- **Input system:** `gameinput` provider over the host's XInput controllers; trigger and stick dead zones, button remapping and vibration strength applied by the runtime.
+- **Performance overlay:** `Minimal` / `Detailed` / `Developer` panels, quick-settings menu (including vibration) and gamepad navigation via a present hook.
+- **Launcher:** Tauri 2 + React desktop application over a JSON-Schema-validated shared configuration (`schemas/`); a run made with `diagnostics.textureSwizzle` is shown as **Diagnostic**.
+- **Publication provenance:** [release provenance manifest](docs/verification/release-provenance.md) and `tools/verify_publication_provenance.py`.
+
+### Measured (one development machine, `msvc-release`; not game performance)
+- **Title-texture change detection** (256 MiB of title textures, 24 submissions, detection only): hashing `36.4 ms` per submission; **write watch `0.25 ms`** (`0.34 ms` with 8,192 pages written per frame); page guards (measured only, not used) `3.5 ms` with re-arming. With a concurrent writer: hashing `60.9 ms` (max `73 ms`) vs write watch `0.43 ms` (max `0.72 ms`).
+- **`before_submission` cost** with nothing changed: about `67 µs` at 2,000 and `0.97 ms` at 20,000 write-watched subresources.
+
+### Verified (targeted suites only; no full regression)
+- `msvc-release`: whole preset builds; Console 167 passed (3 benchmarks skipped by design); Gate 154/154; RuntimeConfig 17/17; Overlay 52/52; WindowProviderTest 26/26; M11GuestProcess 12/12; M11WritableDrive 7/7; M11PrivateWin32 3/3; GuestMemoryObserver 1/1; launcher `cargo test --lib` 13 passed; `tsc --noEmit` clean.
+
+### Known limitations
+- Default (pipe / bank XOR) texture layouts for render targets and depth textures in title memory stay host-only for both console profiles; the pipe / packer configuration and the origin of a texture's base XOR are not established from a usable source. Multisampled addressing, layout 3 and render-target / depth metadata are unsupported.
+- `diagnostics.textureSwizzle` takes explicitly supplied, unverified parameters; a run with it is classified `DIAGNOSTIC` (`run_classification`, runner exit code 6) and is never a verified pass.
+- Claim windows: in three documented cases the title can briefly see `PAGE_NOACCESS` or read-write instead of its own protection on pages the GPU owns.
+- No physical controller, keyboard or vibration hardware has been validated; mouse readings are not served. The launcher and overlay UI have not been exercised in a window. Production store entitlement queries are unsupported by decision.
+- Milestone 11-A is unverified (see above). Console interfaces are known only through ReVIctory's reading of them until an authorized console executable is available.
+
+### Attribution
+- Console runtime work adapts the general parts of ReVIctory (GPL-3.0-or-later, studied at commit `22c60db`) with the source named in each file; swizzle addressing follows AMD's addrlib (MIT). See the README's third-party attribution.
+
+### Changed
+- Engineering documentation refreshed for Phase I completion and the application-driven Phase II order (`development-roadmap.md`, `retail-readiness-blockers.md`, `post-m10-readiness-and-roadmap.md`, and others); `.gitignore` extended with private-file patterns.
+
+---
+
 ## [0.10.0-dxr-complete] — The Architecture Is Complete: Production DXR, Mesh/VRS/Sampler Feedback/Enhanced Barriers & D3D12 Binary Audit
 
 Completes the original ten-milestone architectural roadmap (Phase I). This is not a retail-compatibility milestone; Phase II (real-world compatibility engineering) is planned in [`docs/architecture/post-m10-readiness-and-roadmap.md`](docs/architecture/post-m10-readiness-and-roadmap.md).

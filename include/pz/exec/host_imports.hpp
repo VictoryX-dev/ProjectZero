@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 #include "pz/core/error.hpp"
 #include "pz/core/types.hpp"
@@ -44,9 +46,55 @@ struct AsciiICaseLess {
 #pragma warning(disable : 4324)
 #endif
 
+// One import request that reached a module-level resolver (ADR-054).
+struct ModuleImportRequest {
+    std::string_view module_name{};
+    std::string_view symbol_name{};  // Empty when by_ordinal.
+    std::uint16_t ordinal{0};
+    bool by_ordinal{false};
+};
+
+// How a module-level resolver key is matched against an import's module name.
+enum class ModuleResolverMatch : std::uint8_t {
+    ExactName,   // ASCII case-insensitive, ".dll" suffix optional on either side.
+    NamePrefix,  // ASCII case-insensitive prefix, e.g. "api-ms-win-crt-".
+};
+
+// A module-level resolver classifies a whole DLL from a policy table. It is invoked without any
+// HostImportRegistry lock held, so it may call resolve()/register_*() on the same registry.
+// Returning an error rejects the import; the error is propagated to the caller unchanged.
+using ModuleResolverFn = std::function<core::Result<core::HostVirtAddr>(const ModuleImportRequest&)>;
+
 class HostImportRegistry {
 public:
     HostImportRegistry() = default;
+
+    // Bounded: at most kMaxModuleResolvers resolvers per registry.
+    static constexpr std::size_t kMaxModuleResolvers = 256u;
+
+    // Registers a module-level resolver. Resolution order is: exact symbols/ordinals, then
+    // registered forwarders, then module resolvers (exact-name resolvers before prefix
+    // resolvers; the longest matching prefix wins). A resolver is consulted for the module at
+    // which the exact/forwarder lookup ended unresolved, so forwarder chains may end in one.
+    // Registering the same (key, match) again replaces the previous resolver.
+    [[nodiscard]] core::Status register_module_resolver(
+        std::string_view module_key,
+        ModuleResolverMatch match,
+        ModuleResolverFn resolver);
+
+    [[nodiscard]] std::size_t registered_module_resolver_count() const noexcept;
+
+    // True if any exact symbol, ordinal, forwarder or module resolver covers `module_name`.
+    [[nodiscard]] bool knows_module(std::string_view module_name) const noexcept;
+
+    // Enumerates exact registrations (used to report pre-existing bindings into an import ledger).
+    // The callback must not call back into this registry.
+    void for_each_symbol(
+        const std::function<void(std::string_view module, std::string_view symbol)>& fn) const;
+    void for_each_ordinal(
+        const std::function<void(std::string_view module, std::uint16_t ordinal)>& fn) const;
+    void for_each_forwarder(
+        const std::function<void(std::string_view module, std::string_view symbol, std::uint16_t ordinal)>& fn) const;
 
     [[nodiscard]] core::Status register_symbol(
         std::string_view module_name,
@@ -112,12 +160,37 @@ private:
         bool target_by_ordinal{false};
     };
 
+    // Where an exact/forwarder walk ended unresolved (the candidate for a module resolver).
+    struct UnresolvedTail {
+        bool valid{false};
+        std::string module_name{};
+        std::string symbol_name{};
+        std::uint16_t ordinal{0};
+        bool by_ordinal{false};
+    };
+
+    struct ModuleResolverEntry {
+        std::string key{};
+        ModuleResolverMatch match{ModuleResolverMatch::ExactName};
+        std::shared_ptr<const ModuleResolverFn> fn{};
+    };
+
     [[nodiscard]] core::Result<core::HostVirtAddr> resolve_internal_unlocked(
         std::string_view module_name,
         std::string_view symbol_name,
         std::uint16_t ordinal,
         bool by_ordinal,
-        std::uint32_t depth_remaining) const noexcept;
+        std::uint32_t depth_remaining,
+        UnresolvedTail* tail = nullptr) const noexcept;
+
+    [[nodiscard]] std::shared_ptr<const ModuleResolverFn> find_module_resolver_unlocked(
+        std::string_view module_name) const noexcept;
+
+    [[nodiscard]] core::Result<core::HostVirtAddr> resolve_with_resolvers(
+        std::string_view module_name,
+        std::string_view symbol_name,
+        std::uint16_t ordinal,
+        bool by_ordinal) const noexcept;
 
     using SymbolMap = std::map<std::string, core::HostVirtAddr, std::less<>>;
     using ModuleMap = std::map<std::string, SymbolMap, detail::AsciiICaseLess>;
@@ -133,6 +206,7 @@ private:
     ModuleOrdinalMap module_ordinals_{};
     ModuleForwarderNameMap forwarder_names_{};
     ModuleForwarderOrdinalMap forwarder_ordinals_{};
+    std::vector<ModuleResolverEntry> module_resolvers_{};
     std::size_t total_count_{0};
     std::size_t total_ordinal_count_{0};
     std::size_t total_forwarder_count_{0};

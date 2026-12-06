@@ -36,3 +36,15 @@ AGENTS.md
 *.local.md
 .swarm/
 .antigravity/
+CLAUDE.md
+GEMINI.md
+HANDOVER.md
+*.local.json
+.claude/
+.gemini/
+.agent/
+.agents/
+.cursor/
+agent-logs/
+swarm-logs/
+private-prompts/

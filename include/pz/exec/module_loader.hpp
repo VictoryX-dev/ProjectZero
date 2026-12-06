@@ -37,6 +37,26 @@ struct ModuleLoadOptions {
     bool allow_delay_imports{false};
     bool allow_forwarded_exports{false};
     std::vector<ModuleHandle> required_guest_modules{};
+    // WP-E3 (W2A-6): when true, load_module(), unload_module() and ~ModuleLoader() never run the
+    // image's TLS callbacks with DLL_PROCESS_ATTACH / DLL_PROCESS_DETACH (they would run on the
+    // embedder thread). The embedder runs them on the guest threads a native loader would use:
+    // ensure_current_thread_tls(handle, TlsAttachReason::Process) on the first guest thread and
+    // run_process_detach_on_current_thread() on the thread that ends the process. Default off:
+    // unchanged M1-M10 behaviour.
+    bool defer_process_tls_callbacks{false};
+};
+
+// Which notification a thread's first static-TLS initialization delivers to the TLS callbacks.
+enum class TlsAttachReason : std::uint8_t {
+    Thread,   // DLL_THREAD_ATTACH (every thread)
+    Process,  // DLL_PROCESS_ATTACH (once per module; only for defer_process_tls_callbacks modules)
+};
+
+// Result of a batch of TLS callback invocations on the calling thread.
+struct TlsCallbackReport {
+    std::uint32_t invoked{0};       // callbacks entered
+    bool faulted{false};            // a callback raised an SEH exception (the batch stopped there)
+    std::uint32_t seh_exception_code{0};
 };
 
 struct LoadedSectionInfo {
@@ -66,6 +86,17 @@ struct LoadedModuleInfo {
     std::size_t delay_import_count{0};
     std::size_t forwarded_export_count{0};
     std::vector<LoadedSectionInfo> sections{};
+    // ---- TLS callbacks (WP-E3) -------------------------------------------------------------------
+    std::size_t tls_callback_count{0};                // entries in the image's TLS callback array
+    bool process_tls_callbacks_deferred{false};       // loaded with defer_process_tls_callbacks
+    std::uint32_t process_attach_callbacks_run{0};    // DLL_PROCESS_ATTACH callbacks entered
+    std::uint32_t process_attach_host_thread_id{0};   // thread they ran on (0 = not run)
+    std::uint32_t process_detach_callbacks_run{0};    // DLL_PROCESS_DETACH callbacks entered
+    std::uint32_t process_detach_host_thread_id{0};   // thread they ran on (0 = not run)
+    // Faults raised inside DLL_THREAD_DETACH / DLL_PROCESS_DETACH callbacks. The Windows loader
+    // swallows them (measured: the process carries on), so the loader does too and only counts them.
+    std::uint32_t detach_callback_faults{0};
+    std::uint32_t first_detach_callback_fault_code{0};
 };
 
 class ModuleLoader;
@@ -159,11 +190,30 @@ public:
     // DLL_THREAD_ATTACH callbacks for `handle` (zero locks on steady-state fast path).
     // Caller MUST hold a ModuleExecutionLease for `handle`!
     [[nodiscard]] core::Status ensure_current_thread_tls(ModuleHandle handle) noexcept;
+    // Same; with TlsAttachReason::Process the callbacks receive DLL_PROCESS_ATTACH instead of
+    // DLL_THREAD_ATTACH. Process is accepted once per module, only for a module loaded with
+    // defer_process_tls_callbacks, and only on a thread whose block for `handle` is not yet
+    // initialized; the thread and the number of callbacks are recorded (LoadedModuleInfo).
+    [[nodiscard]] core::Status ensure_current_thread_tls(ModuleHandle handle, TlsAttachReason reason) noexcept;
 
-    // Invokes DLL_THREAD_DETACH callbacks in reverse attachment order for all static-TLS
-    // modules attached on the calling OS thread (called by GuestThreadManager before
+    // Invokes DLL_THREAD_DETACH callbacks for all static-TLS modules attached on the calling OS
+    // thread: modules in reverse attachment order, the callbacks of one module in TLS-table order,
+    // as natively (called by GuestThreadManager before
     // releasing ModuleExecutionLease, and by host FLS destructor on thread exit).
     void notify_current_thread_exit() noexcept;
+
+    // Forgets every static-TLS attachment of this loader on the calling OS thread WITHOUT running
+    // any callback (neither now nor from the host FLS destructor at OS thread exit): for a guest
+    // thread that a native process would have killed (WP-E3, W2A-9).
+    void discard_current_thread_exit() noexcept;
+
+    // Runs the DLL_PROCESS_DETACH callbacks of a defer_process_tls_callbacks module, in TLS-table
+    // order (as natively), on the calling thread (the thread that ends the guest process), once per module and
+    // only after its deferred DLL_PROCESS_ATTACH ran. The calling thread's DLL_THREAD_DETACH for
+    // the module is dropped (natively the exiting thread receives only DLL_PROCESS_DETACH). A fault
+    // stops the batch and is swallowed (counted), as by the Windows loader. Caller MUST hold a
+    // ModuleExecutionLease for `handle`.
+    TlsCallbackReport run_process_detach_on_current_thread(ModuleHandle handle) noexcept;
 
     [[nodiscard]] std::size_t loaded_module_count() const noexcept;
 
@@ -190,6 +240,15 @@ private:
         std::uint64_t tls_total_bytes{0};
         std::vector<std::byte> tls_template{};
         std::vector<void*> tls_callbacks{};
+        bool defer_process_tls_callbacks{false};
+        bool process_attach_started{false};
+        bool process_detach_started{false};
+        std::uint32_t process_attach_callbacks_run{0};
+        std::uint32_t process_attach_host_thread_id{0};
+        std::uint32_t process_detach_callbacks_run{0};
+        std::uint32_t process_detach_host_thread_id{0};
+        std::uint32_t detach_callback_faults{0};
+        std::uint32_t first_detach_callback_fault_code{0};
         std::vector<LoadedSectionInfo> sections{};
         std::vector<memory::PhysicalAllocationId> all_backings{};
         std::map<std::string, core::GuestVirtAddr, std::less<>> exports{};
@@ -206,6 +265,8 @@ private:
 
     void release_execution_lease(ModuleHandle handle) noexcept;
     void cleanup_module_unlocked(LoadedModuleRecord& rec) noexcept;
+    // Counts a fault raised inside a detach callback of `handle` (swallowed, as natively).
+    void note_detach_callback_fault(ModuleHandle handle, std::uint32_t code) noexcept;
 
     memory::GuestVaManager& va_mgr_;
     memory::PhysicalMemoryManager& phys_mgr_;

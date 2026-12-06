@@ -89,14 +89,18 @@ std::vector<std::byte> read_payload(const char* name) {
     return buf;
 }
 
-TEST(ThreadAndTlsTest, StaticTlsPayloadDeterministicallyRejected) {
+// Until ADR-060 this test was StaticTlsPayloadDeterministicallyRejected and asserted the opposite:
+// the payload keeps its template in the middle of .rdata, which ADR-032 clause 2 rejected. ADR-060
+// accepts that layout, so the payload (whose file name is historical) now parses as supported and
+// loads. The rejection rules that remain are covered by pz_m11_tls_tests: M11TlsRules.*.
+TEST(ThreadAndTlsTest, MidSectionStaticTlsPayloadAcceptedSinceAdr060) {
     const auto bytes = read_payload("payload_tls_static_rejected.dll");
     ASSERT_FALSE(bytes.empty());
 
     auto parsed = parse_pe_image(bytes);
     ASSERT_TRUE(parsed.has_value());
     EXPECT_TRUE(parsed->features.has_static_tls);
-    EXPECT_FALSE(parsed->features.supported_for_execution);
+    EXPECT_TRUE(parsed->features.supported_for_execution);
 
     MemoryBudgetTracker budget{MemoryBudgetConfig::series_x_configurable()};
     PhysicalMemoryManager phys{budget};
@@ -110,8 +114,8 @@ TEST(ThreadAndTlsTest, StaticTlsPayloadDeterministicallyRejected) {
     HostImportRegistry imports;
 
     auto load_res = loader.load_module(bytes, imports);
-    ASSERT_FALSE(load_res.has_value());
-    EXPECT_EQ(load_res.error().category, ErrorCategory::UnsupportedFeature);
+    ASSERT_TRUE(load_res.has_value()) << load_res.error().message;
+    EXPECT_TRUE(loader.unload_module(*load_res).has_value());
 }
 
 TEST(ThreadAndTlsTest, GuestThreadCreateJoinAndMutexAbandonment) {

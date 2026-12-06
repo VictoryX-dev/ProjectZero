@@ -98,7 +98,7 @@ if(PZ_BUILD_TESTS)
     pz_configure_sanitizers(pz_tests)
 
     include(GoogleTest)
-    gtest_discover_tests(pz_tests)
+    gtest_discover_tests(pz_tests DISCOVERY_TIMEOUT 60)
 endif()
 
 if(PZ_BUILD_BENCHMARKS)
@@ -148,7 +148,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/memory/os_memory_interface.cpp")
         pz_set_compiler_warnings(pz_memory_tests)
         pz_configure_sanitizers(pz_memory_tests)
 
-        gtest_discover_tests(pz_memory_tests)
+        gtest_discover_tests(pz_memory_tests DISCOVERY_TIMEOUT 60)
     endif()
 
     if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/memory_core_bench.cpp")
@@ -243,7 +243,7 @@ if(TARGET pz_memory
         pz_set_compiler_warnings(pz_exec_tests)
         pz_configure_sanitizers(pz_exec_tests)
 
-        gtest_discover_tests(pz_exec_tests)
+        gtest_discover_tests(pz_exec_tests DISCOVERY_TIMEOUT 60)
     endif()
 
     if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/native_exec_bench.cpp")
@@ -320,7 +320,7 @@ if(TARGET pz_exec
         pz_set_compiler_warnings(pz_kernel_tests)
         pz_configure_sanitizers(pz_kernel_tests)
 
-        gtest_discover_tests(pz_kernel_tests)
+        gtest_discover_tests(pz_kernel_tests DISCOVERY_TIMEOUT 60)
     endif()
 
     if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/kernel_compat_bench.cpp")
@@ -452,6 +452,9 @@ if(TARGET pz_kernel
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/dxil_ingestion.cpp")
         list(APPEND PZ_GRAPHICS_SOURCES src/graphics/dxil_ingestion.cpp)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/console_shader.cpp")
+        list(APPEND PZ_GRAPHICS_SOURCES src/graphics/console_shader.cpp)
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/graphics/tiled_textures.cpp")
         list(APPEND PZ_GRAPHICS_SOURCES src/graphics/tiled_textures.cpp)
     endif()
@@ -511,7 +514,7 @@ if(TARGET pz_kernel
         pz_set_compiler_warnings(pz_graphics_tests)
         pz_configure_sanitizers(pz_graphics_tests)
 
-        gtest_discover_tests(pz_graphics_tests)
+        gtest_discover_tests(pz_graphics_tests DISCOVERY_TIMEOUT 60)
     endif()
 
     if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/d3d12_graphics_bench.cpp")
@@ -583,7 +586,7 @@ if(TARGET pz_kernel
         pz_set_compiler_warnings(pz_m6_tests)
         pz_configure_sanitizers(pz_m6_tests)
 
-        gtest_discover_tests(pz_m6_tests)
+        gtest_discover_tests(pz_m6_tests DISCOVERY_TIMEOUT 60)
     endif()
 
     if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/m6_execution_pacing_bench.cpp")
@@ -659,7 +662,7 @@ if(TARGET pz_kernel
         pz_set_compiler_warnings(pz_m7_tests)
         pz_configure_sanitizers(pz_m7_tests)
 
-        gtest_discover_tests(pz_m7_tests)
+        gtest_discover_tests(pz_m7_tests DISCOVERY_TIMEOUT 60)
     endif()
 
     if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/m7_scale_contention_bench.cpp")
@@ -752,7 +755,7 @@ if(TARGET pz_kernel
         )
         pz_set_compiler_warnings(pz_m8_tests)
         pz_configure_sanitizers(pz_m8_tests)
-        gtest_discover_tests(pz_m8_tests)
+        gtest_discover_tests(pz_m8_tests DISCOVERY_TIMEOUT 60)
     endif()
 
     if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/m8_compat_memory_bench.cpp")
@@ -876,6 +879,7 @@ if(TARGET pz_kernel
             tests/m9/m9_pe_delay_forward_win32_tests.cpp
             tests/m9/m9_spatial_adpcm_audio_tests.cpp
             tests/m9/m9_full_budget_and_8stage_gate_tests.cpp
+            tests/m9/console_shader_tests.cpp
         )
             if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${m9_test_src}")
                 list(APPEND PZ_M9_TEST_SOURCES "${m9_test_src}")
@@ -908,7 +912,7 @@ if(TARGET pz_kernel
         )
         pz_set_compiler_warnings(pz_m9_tests)
         pz_configure_sanitizers(pz_m9_tests)
-        gtest_discover_tests(pz_m9_tests)
+        gtest_discover_tests(pz_m9_tests DISCOVERY_TIMEOUT 60)
     endif()
 
     if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/m9_full_budget_compat_bench.cpp")
@@ -1007,6 +1011,7 @@ if(TARGET pz_kernel
             tests/m10/m10_mesh_vrs_feedback_barriers_tests.cpp
             tests/m10/m10_differential_dxr_mesh_tests.cpp
             tests/m10/m10_independent_binary_and_flagship_tests.cpp
+            tests/m10/m10_host_binary_audit_cpu_tests.cpp
         )
             if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${m10_test_src}")
                 list(APPEND PZ_M10_TEST_SOURCES "${m10_test_src}")
@@ -1037,7 +1042,7 @@ if(TARGET pz_kernel
         )
         pz_set_compiler_warnings(pz_m10_tests)
         pz_configure_sanitizers(pz_m10_tests)
-        gtest_discover_tests(pz_m10_tests)
+        gtest_discover_tests(pz_m10_tests DISCOVERY_TIMEOUT 60)
     endif()
 
     if(PZ_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/m10_dxr_advanced_bench.cpp")
@@ -1062,3 +1067,43 @@ if(TARGET pz_kernel
         pz_configure_sanitizers(pz_m10_benchmarks)
     endif()
 endif()
+
+# Milestone 11-A: ABI providers, desktop window/DXGI bridge and application gates.
+# Each file is owned by one work package (milestone-11-guest-process-runtime-spec.md, section 6).
+include(cmake/console_shader_deps.cmake OPTIONAL)
+include(cmake/m11_abi.cmake)
+include(cmake/m11_desktop.cmake)
+include(cmake/console_runtime.cmake)
+include(cmake/console_services.cmake OPTIONAL)
+include(cmake/console_physical_memory.cmake OPTIONAL)
+include(cmake/sdl3.cmake OPTIONAL)
+# The overlay build file is taken only once its test source exists, so that an overlay workstream
+# in progress cannot break the configure step of everything else.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/overlay/overlay_tests.cpp")
+    include(cmake/overlay.cmake OPTIONAL)
+endif()
+include(cmake/runtime_config.cmake)
+include(cmake/m11_gate.cmake)
+include(cmake/overlay_present.cmake OPTIONAL)
+include(cmake/m11_tls.cmake)
+include(cmake/m11_endurance.cmake)
+include(cmake/m11_rtmatrix.cmake)
+include(cmake/m11_private_runtime.cmake)
+include(cmake/m11_private_win32.cmake)
+include(cmake/m11_verify3a.cmake)
+include(cmake/m11_x1.cmake)
+include(cmake/m11_verify3b.cmake)
+include(cmake/m11_x2.cmake)
+include(cmake/m11_x3.cmake)
+include(cmake/m11_x4.cmake)
+include(cmake/m11_x5.cmake)
+include(cmake/m11_x6.cmake)
+include(cmake/m11_x7.cmake)
+include(cmake/m11_x8.cmake)
+include(cmake/m11_x9.cmake)
+include(cmake/m11_x10.cmake)
+include(cmake/m11_x12.cmake)
+include(cmake/m11_x13.cmake)
+include(cmake/m11_f1.cmake)
+include(cmake/m11_x14.cmake)
+include(cmake/m11_writable.cmake)
