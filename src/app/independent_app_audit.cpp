@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <string_view>
 
 #include "pz/core/compatibility_diagnostics.hpp"
 #include "pz/exec/execution_engine.hpp"
@@ -55,6 +56,20 @@ namespace {
     return oss.str();
 }
 
+[[nodiscard]] bool equals_ascii_nocase(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const auto lower = [](char c) noexcept {
+            return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+        };
+        if (lower(a[i]) != lower(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
 }  // namespace
 
 core::Result<PeAuditReport> IndependentBinaryAuditor::audit_host_binary_readonly(
@@ -341,9 +356,22 @@ core::Result<StandaloneD3d12ComparisonResult> IndependentBinaryAuditor::run_stan
             return res;
         }
         const auto mod = *mod_res;
-        const auto mod_info = loader.query_module(mod);
-        res.d3d12_dxgi_resolved_imports = mod_info.has_value()
-            ? static_cast<std::uint64_t>(mod_info->sections.size()) : 1ULL;
+        // The loader binds every import or fails the load, so after a successful load the number
+        // of symbols this image imports from d3d12.dll and dxgi.dll is the number bound through
+        // the COM bridge.
+        res.d3d12_dxgi_resolved_imports = 0;
+        if (const auto parsed = exec::parse_pe_image(exe_bytes); parsed.has_value()) {
+            const auto count_bridge_imports = [&res](const auto& mods) {
+                for (const auto& imp : mods) {
+                    if (equals_ascii_nocase(imp.module_name, "d3d12.dll") ||
+                        equals_ascii_nocase(imp.module_name, "dxgi.dll")) {
+                        res.d3d12_dxgi_resolved_imports += imp.symbols.size();
+                    }
+                }
+            };
+            count_bridge_imports(parsed->imports);
+            count_bridge_imports(parsed->delay_imports);
+        }
         const auto fn_addr = loader.resolve_export(mod, "RunStandaloneD3d12Workload");
         if (!fn_addr.has_value()) {
             res.detail = "RunStandaloneD3d12Workload export not found";

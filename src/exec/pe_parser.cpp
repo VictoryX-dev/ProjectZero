@@ -770,11 +770,19 @@ core::Status parse_tls(
         return core::Status{};
     }
 
-    if (start_raw.value() < img.preferred_image_base || end_raw.value() < start_raw.value()) {
-        return reject_tls("PE TLS StartAddressOfRawData/EndAddressOfRawData range invalid");
+    if (end_raw.value() < start_raw.value()) {
+        return reject_tls("PE TLS EndAddressOfRawData precedes StartAddressOfRawData");
+    }
+    if (start_raw.value() < img.preferred_image_base) {
+        return reject_tls("PE TLS raw template lies outside the image (below PreferredImageBase)");
     }
     const std::uint64_t start_rva = start_raw.value() - img.preferred_image_base;
     const std::uint64_t raw_bytes = end_raw.value() - start_raw.value();
+    const auto end_rva_res = core::checked_add<std::uint64_t>(start_rva, raw_bytes);
+    if (!end_rva_res.has_value() || end_rva_res.value() > img.size_of_image) {
+        return reject_tls("PE TLS raw template lies outside the image (beyond SizeOfImage)");
+    }
+    const std::uint64_t end_rva = end_rva_res.value();
     const auto total_res = core::checked_add<std::uint64_t>(raw_bytes, zero_fill.value());
     if (!total_res.has_value()) {
         return reject_tls("PE static TLS total size overflow");
@@ -787,25 +795,34 @@ core::Status parse_tls(
         return reject_tls("PE static TLS template exceeds 64 KiB donor slot capacity");
     }
 
-    // Dedicated non-executable .tls section starting at EXACT StartAddressOfRawData RVA
-    // (rejects mid-section merged .tls$ inside .rdata such as payload_tls_static_rejected.dll!).
+    // ADR-060 item 1: [StartAddressOfRawData, EndAddressOfRawData) must lie wholly inside ONE
+    // non-executable section, at any offset and under any section name (the reference toolchain
+    // merges .tls/.tls$/.tls$ZZZ into .rdata). The section containing StartAddressOfRawData is the
+    // only candidate (sections never overlap), so the template either fits inside it or spans a
+    // section boundary / unmapped gap and is rejected.
     const PeSectionDesc* tls_sec = nullptr;
+    std::uint64_t tls_sec_end = 0;
     for (const auto& s : img.sections) {
-        if (static_cast<std::uint64_t>(s.virtual_address.value) == start_rva &&
-            std::strncmp(s.name, ".tls", 4) == 0 && !s.executable) {
+        const std::uint64_t sec_start = s.virtual_address.value;
+        const auto sec_end_res = core::checked_add<std::uint64_t>(
+            sec_start, std::max<std::uint64_t>(s.virtual_size, s.raw_data_size));
+        if (!sec_end_res.has_value()) {
+            continue;
+        }
+        if (start_rva >= sec_start && start_rva < sec_end_res.value()) {
             tls_sec = &s;
+            tls_sec_end = sec_end_res.value();
             break;
         }
     }
     if (tls_sec == nullptr) {
-        return reject_tls(
-            "PE static TLS StartAddressOfRawData does not start a dedicated non-executable .tls section");
+        return reject_tls("PE TLS raw template does not start inside any section of the image");
     }
-
-    const std::uint64_t sec_capacity =
-        std::max<std::uint64_t>(tls_sec->virtual_size, tls_sec->raw_data_size);
-    if (raw_bytes > sec_capacity || total_bytes > 65536ULL) {
-        return reject_tls("PE static TLS raw template exceeds .tls section bounds");
+    if (tls_sec->executable) {
+        return reject_tls("PE TLS raw template lies inside an executable section");
+    }
+    if (end_rva > tls_sec_end) {
+        return reject_tls("PE TLS raw template spans more than one section");
     }
 
     img.tls.well_formed_for_static_tls = true;

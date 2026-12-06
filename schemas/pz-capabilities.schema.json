@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://projectzero.invalid/schemas/pz-capabilities.schema.json",
+  "title": "Project Zero runtime capability report",
+  "description": "What `<runtime> --capabilities-json` prints on stdout (one JSON document, exit code 0). A key that is absent from `capabilities` is treated by the launcher as unsupported. Keys are the setting keys of pz-config.schema.json, written as `<group>.<setting>` (for example `graphics.renderScale`), plus the runtime feature keys listed in the description of `capabilities`.",
+  "type": "object",
+  "required": ["schemaVersion", "runtime", "capabilities"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "runtime": {
+      "type": "object",
+      "required": ["name", "version"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "version": { "type": "string", "minLength": 1 },
+        "commit": { "type": "string" },
+        "configSchemaVersion": { "type": "integer", "description": "Highest pz-config schemaVersion the runtime understands." }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "description": "Setting keys `<group>.<setting>` plus the runtime feature key `runtime.configFile` (the runtime accepts `--config <effective-config.json>` and applies it).",
+      "propertyNames": { "pattern": "^[a-z][A-Za-z0-9]*\\.[A-Za-z][A-Za-z0-9]*$" },
+      "additionalProperties": { "$ref": "#/$defs/capability" }
+    }
+  },
+  "$defs": {
+    "scalar": { "type": ["string", "number", "boolean"] },
+    "capability": {
+      "type": "object",
+      "required": ["supported"],
+      "additionalProperties": false,
+      "properties": {
+        "supported": { "type": "boolean" },
+        "reason": { "type": "string", "description": "Why the setting is unsupported (shown to the user)." },
+        "values": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/scalar" },
+          "description": "Restricts an enumerated setting to these values (narrowing the config schema), or lists the choices of a free-form one (adapters, controllers, resolutions, devices)."
+        },
+        "range": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "min": { "type": "number" },
+            "max": { "type": "number" },
+            "step": { "type": "number" }
+          }
+        },
+        "requiresRestart": { "type": "boolean", "description": "A change only takes effect when the game is restarted." },
+        "live": { "type": "boolean", "description": "A change can be applied while the game runs." }
+      },
+      "allOf": [
+        { "if": { "properties": { "supported": { "const": false } } }, "then": { "required": ["reason"] } }
+      ]
+    }
+  }
+}

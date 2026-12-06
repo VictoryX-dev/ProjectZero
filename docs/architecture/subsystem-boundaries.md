@@ -1,13 +1,14 @@
 # Project Zero — Subsystem Boundaries & Contracts
 
 > **Authority:** Formalizes `ADR-001` and `ADR-008`–`ADR-031` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-2-memory-core-spec.md](milestone-2-memory-core-spec.md), [milestone-3-native-execution-spec.md](milestone-3-native-execution-spec.md), [milestone-4-kernel-spec.md](milestone-4-kernel-spec.md), [milestone-5-graphics-spec.md](milestone-5-graphics-spec.md), and [milestone-6-graphics-execution-spec.md](milestone-6-graphics-execution-spec.md).
-> **Status:** Milestone 6 (*Graphics Execution, Presentation & Frame Pacing*) active. All 11 core subsystems have active implementations across `pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, `pz_kernel`, and `pz_graphics` — extended in Milestone 6 with `SubresourceStateTracker`, `PipelineCache`, `IndirectExecutionManager`, `GuestCommandValidator`, `AssetStreamer`, `SwapchainPresenter`, `FramePacer`, and `FrameTelemetryCollector` (`ADR-027`–`ADR-031`). Production DXR is deferred to Milestone 10 (`ADR-027`), and `ADR-012`/`ADR-024` Class 7 (`UnsynchronizedConcurrentCpuGpuAliased`) remains explicitly open/unsupported. All 11 subsystem boundaries remain strictly binding.
+> **Currency note (2026-12-05):** the body of this document was last revised at Milestone 6 and describes the architecture as of that milestone. Milestones 7–10 are complete and verified (`v0.7.0`–`v0.10.0-dxr-complete`); their additions are specified in the per-milestone specifications and `ADR-032`–`ADR-053`, and current status is tracked in [development-roadmap.md](development-roadmap.md). Subsystem 12 (Milestone 11-A) is specified at the end of section 2.  
+> **Status at the time of writing (Milestone 6):** All 11 core subsystems have active implementations across `pz_core`, `pz_platform_vm`, `pz_memory`, `pz_exec`, `pz_kernel`, and `pz_graphics` — extended in Milestone 6 with `SubresourceStateTracker`, `PipelineCache`, `IndirectExecutionManager`, `GuestCommandValidator`, `AssetStreamer`, `SwapchainPresenter`, `FramePacer`, and `FrameTelemetryCollector` (`ADR-027`–`ADR-031`). At Milestone 6, production DXR was deferred to Milestone 10 (`ADR-027`); it was delivered there (`ADR-049`). `ADR-012`/`ADR-024` Class 7 (`UnsynchronizedConcurrentCpuGpuAliased`) remains explicitly open/unsupported. All 11 subsystem boundaries remain strictly binding.
 
 ---
 
 ## 1. Architectural Layering Principles
 
-Project Zero is decomposed into **11 explicit subsystems** arranged in a directed acyclic dependency graph (DAG). No circular dependencies are permitted between subsystems. Cross-subsystem communication must occur exclusively through narrow, strongly typed public headers (`include/pz/<subsystem>/...`) returning `pz::core::Result<T>` or `pz::core::Status`.
+Project Zero is decomposed into **11 core subsystems** (Milestones 1–10) plus **Subsystem 12, ABI providers and the guest process runtime** (Milestone 11-A, layered above Subsystems 1 and 6) with its application gate layer (`pz::app`), arranged in a directed acyclic dependency graph (DAG). No circular dependencies are permitted between subsystems. Cross-subsystem communication must occur exclusively through narrow, strongly typed public headers (`include/pz/<subsystem>/...`) returning `pz::core::Result<T>` or `pz::core::Status`.
 
 ```mermaid
 flowchart TD
@@ -54,11 +55,19 @@ flowchart TD
     S9 --> S10
     S9 --> S11
     S10 --> S11
+    S12["12. ABI Providers & Guest Process Runtime (pz::abi)"]
+    S12 --> S1
+    S12 --> S6
+    S12 --> S11
+    S12G["12. Application Gate Layer (pz::app)"]
+    S12G --> S12
+    S12G --> S1
+    S12G --> S11
 ```
 
 ---
 
-## 2. Subsystem Contracts (1–11)
+## 2. Subsystem Contracts (1–12)
 
 ### Subsystem 1: Native Execution & ABI Compatibility (`pz_exec` — Implemented in Milestone 3)
 - **Responsibility:** Bounds-checked standalone PE32+ AMD64 parsing (`PeParser`), deny-by-default synthetic host import binding (`HostImportRegistry`), W^X `DirectIdentity`-only module loading (`ModuleLoader` with `ModuleExecutionLease` + `VaPinGuard`), `.pdata`/`UNWIND_INFO` validation & `RtlAddFunctionTable` lifecycle (`UnwindRegistry`), `FlsAlloc`-backed reentrant `ExecutionContext` & isolated `GuestTlsManager` (rejecting PE static TLS with zero TEB tampering), MASM64 Win64 ABI canary boundary (`win64_abi_verify.asm`), POD-only SEH guard (`seh_guard.cpp`), and process mitigation probing (`security_policy`).
@@ -159,6 +168,35 @@ flowchart TD
   - Must **not** depend on any higher-level subsystem (Subsystems 1–10). It is the leaf dependency of the entire runtime.
   - Fast-path disabled logging/profiling must perform **zero locks** and **zero heap allocations**.
 
+### Subsystem 12: ABI Providers & Guest Process Runtime (`pz::abi` — Introduced in Milestone 11-A, `ADR-054`–`ADR-058`, `ADR-061`, `ADR-062`)
+- **Responsibility:** Presenting documented user-mode ABI families to a guest image and owning the state each family implies: the guest process model (`GuestProcess`: dedicated main thread, per-guest startup/exit/handler state, virtual package root, non-returning exit, quarantine of the host process when guest threads are stranded), the KERNEL32 process/startup provider, the guest-private C/C++ runtime (each guest gets its own instance of the Microsoft runtime closure, mapped by the project loader as guest modules and served by interposed Win32 functions, `ADR-062`; until 2026-12-06 the default was a forwarded host runtime served by the provider `pz_crt`, which was deleted at `4f38306`), the window provider (real hidden host windows with faithful paint semantics and a fault guard on guest window procedures), and the DXGI/D3D12/D3DCompiler bridge (factory and swapchain proxies, presentation-boundary capture, sandboxed shader file access). Every import is classified `Interposed`, `HostForwarded` or `Rejected` and recorded in the `ImportLedger`.
+- **Libraries and public headers:** `pz_abi` (`src/abi/core/`): `include/pz/abi/abi_provider.hpp` (the shared seam: `ImportDisposition`, `AbiProvider`, `GuestProcessServices`, `WindowMode`), `import_ledger.hpp`, `guest_process.hpp`. The directory `src/abi/crt/` and the header `crt_provider.hpp` no longer exist. `pz_abi_desktop` (`src/abi/window/`, `src/abi/dxgi/`): `window_provider.hpp`, `dxgi_bridge.hpp`, `frame_capture.hpp`. Everything else under `src/abi/` is private to its library.
+- **Owns:** per-guest state (arguments, environment, command line, issued-handle records, guest thread handles, FLS slots, the guest heap and its virtual reservations, guest-owned duplicates of the standard handles), the guest's private runtime modules (whose own instance holds the `atexit` tables, handlers, standard streams and descriptor table), the import ledger, the window and class tables of a guest process, and the DXGI proxy shells and capture resources. All of it is released at guest exit, except after a quarantine, where it is deliberately kept for the life of the host process.
+- **Allowed dependencies:** `pz_exec` (Subsystem 1: `HostImportRegistry`, `ModuleLoader`, `ExecutionEngine`, `Win32ShimContext` through `pz_win32_shim`), `pz_kernel` and `pz_services` (Subsystem 6: `GuestThreadManager`, `GuestHandleTable`, `SandboxedFileSystem`), `pz_core` (Subsystem 11), and the budget and guest heap through `Win32ShimContext` (Subsystems 2 and 3). `pz_abi_desktop` links `pz_core`, `pz_exec` and `pz_kernel` only and does not depend on `pz_abi`.
+- **Inputs:** embedder configuration (`GuestProcessConfig`: package root, arguments, environment, `WindowMode`, additional providers, timeout, drain timeout; capture and debug-layer options of the bridge; there is no runtime-mode member).
+- **Outputs:** Registered import bindings, `GuestExitStatus` (reason, exit code, fault, stranded threads, quarantine flag), `GuestRunFacts` (gate evidence), the import ledger, frame captures, D3D12 info-queue snapshots, structured diagnostics to Subsystem 11.
+- **Layering:** Sits above Subsystems 1 and 6. Providers depend on the shared seam `include/pz/abi/abi_provider.hpp` and never on each other's internals; `pz_abi_desktop` (window, DXGI) does not depend on the runtime provider.
+- **Forbidden Couplings:**
+  - Must **not** bind any import without a ledger entry, forward a symbol absent from a policy table, or let a guest-supplied DLL satisfy a `HostForwarded` import (`ADR-054`).
+  - Must **not** read or mutate the host process's CRT startup, atexit or handler state on behalf of a guest, return from a guest exit call, or call `TerminateThread` (`ADR-055`).
+  - Must **not** run guest code after a fatal end of the guest process, and must **not** reset, close, free or unmap anything a stranded guest thread can reach (quarantine rule, spec section 9.2 and 9.3).
+  - Must **not** pass a guest-supplied path to a host file API without `SandboxedFileSystem` containment (`ADR-022`, `ADR-056`).
+  - Must **not** patch host DLL code or vtables, install hooks, or alter any result the application can observe when capturing a frame (`ADR-058`).
+  - Must **not** hand a guest a host handle, descriptor or runtime object it was not issued (`ADR-061`; handle provenance, `classify_guest_handle`).
+  - Must **not** store the bytes of a Microsoft runtime DLL in the repository, or redistribute them (`ADR-062`).
+  - Must **not** call into `pz_graphics` resource, descriptor or queue management (Subsystems 7–9): Windows D3D12 applications drive the host API directly; console graphics ABIs are a separate future layer.
+
+### Subsystem 12, application gate layer (`pz::app` — Introduced in Milestone 11-A, `ADR-059`)
+- **Responsibility:** Judging how far an unmodified Windows x86-64 executable gets through the progressive gates G1–G10 (only G1–G7 are implemented in Milestone 11-A): authorization manifest and image validation (G1), import resolution from the real import ledger (G2), and evidence observed while the guest runs through `GuestProcess`, the window provider and the DXGI bridge with the D3D12 debug layer on (G3–G7). Producing the JSON report, captured frames and the `pz_app_gate_runner` exit code (spec section 9.1).
+- **Libraries and public headers:** `pz_m11_gate` (`src/app/app_compat_gate.cpp`; header `include/pz/app/app_compat_gate.hpp`: gate model, evaluators, report, `AppGateReport`), `pz_m11_gate_run` (`src/app/app_gate_guest_run.cpp`; header `include/pz/app/app_gate_guest_run.hpp`: `run_application_gates`), executable `pz_app_gate_runner` (`src/app/app_gate_runner.cpp`). The other headers in `include/pz/app/` belong to earlier milestone harnesses and are not part of this layer.
+- **Owns:** gate states and diagnostics, the report and its JSON form, the execution permit (nothing executes unless G1 and G2 passed, and the image hashed by G1 is the image loaded), and the record of an earlier run that stranded threads (later runs in that process are refused).
+- **Allowed dependencies:** `pz_abi`, `pz_abi_desktop` (to run the guest), `pz_exec` (PE parsing, import registry), `pz_core`.
+- **Forbidden Couplings:**
+  - Must **not** pass a gate on mocked or placeholder behaviour, rewrite a gate state to express a later event (a later fault is reported beside the gates), or let a later gate pass after an earlier one failed (`ADR-059`).
+  - Must **not** reach into provider internals: it reads `GuestRunFacts`, the import ledger, bridge and window statistics and info-queue snapshots through the public headers.
+  - Must **not** execute a guest whose G1 or G2 did not pass, or an image other than the one G1 hashed.
+  - Must **not** cite in-tree conformance guests as evidence about external software.
+
 ---
 
 ## 3. Forbidden Cross-Cutting Anti-Patterns
@@ -171,3 +209,7 @@ flowchart TD
 | Acquiring a global lock during per-draw descriptor binding | Subsystem 8 | Thread-local staging + epoch-versioned publication |
 | Submitting one `ExecuteCommandLists` per guest draw call | Subsystem 9 | Explicit queue batching boundary |
 | Swallowing `GetLastError()` or returning `bool` without diagnostics | Subsystem 11 | Mandatory `pz::core::Result<T>` / `Status` with `Error::os_code` |
+| Forwarding a guest import to a host DLL without a policy-table entry | Subsystem 12 | The import policy of the private runtime (`install_private_import_policy`) and the provider tables; an import without a disposition is `Rejected` and fails the load with a diagnostic naming it |
+| Releasing state a stranded guest thread can still reach, or running a second guest in a quarantined host process | Subsystem 12 | Quarantine rule (spec section 9.2): `create()`/`load()` fail with a named cause; providers are leaked |
+| Running guest code (callbacks, destructors, module entry points) after a fatal end of the guest | Subsystem 12 | `fatal_end` rule (spec section 9.3) |
+| Rewriting a gate state to hide or express a later guest event | Subsystem 12 gate layer | Gate states stay as measured; `guest_ended_by_fault`, `stranded_threads` and exit codes 4 and 5 carry the event |

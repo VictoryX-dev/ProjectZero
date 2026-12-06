@@ -1,8 +1,9 @@
 # Project Zero — Post-Milestone 10 Architectural Readiness Assessment & Phase II Roadmap (`ADR-053`)
 
-> **Authority:** Milestone 10 (`v0.10.0`) — Final Milestone of the Original 10-Milestone Project Zero Architectural Roadmap ([development-roadmap.md](development-roadmap.md)).  
+> **Authority:** Milestone 10 (`v0.10.0-dxr-complete`) — Final Milestone of the Original 10-Milestone Project Zero Architectural Roadmap ([development-roadmap.md](development-roadmap.md)).  
+> **Status (2026-12-05):** Milestone 10 is **complete, independently verified and architecturally approved with recorded limitations** ([milestone-10-verification.md](../verification/milestone-10-verification.md), [milestone-10-architectural-approval.md](../verification/milestone-10-architectural-approval.md)). The assessment in sections 1–2 describes that baseline and is unchanged except for two clarifications marked *(clarified)*. Phase II has started; `ADR-059` fixes the build order of the Milestone 11 content (section 3).  
 > **Governing ADRs:** `ADR-001`–`ADR-053` ([decisions.md](decisions.md))  
-> **Companion Documents:** [compatibility-gaps.md](compatibility-gaps.md) (53-entry live matrix), [application-compatibility-readiness.md](application-compatibility-readiness.md) (M9 external baseline), [retail-readiness-blockers.md](retail-readiness-blockers.md) (explicit non-goals & hardware limits).  
+> **Companion Documents:** [compatibility-gaps.md](compatibility-gaps.md) (live matrix, 59 entries since the Milestone 11-A additions), [application-compatibility-readiness.md](application-compatibility-readiness.md) (M9 external baseline), [retail-readiness-blockers.md](retail-readiness-blockers.md) (explicit non-goals & hardware limits).  
 > **Honesty & Scope Statement (`ADR-007`, `ADR-053`):** Completing Milestone 10 completes Project Zero's **clean-room foundational runtime architecture** (`M1`–`M10`). It **does NOT** represent commercial retail Xbox Series X|S game compatibility or end-user production readiness. Every verified capability, boundary, hardware constraint, and remaining compatibility gap is stated explicitly below.
 
 ---
@@ -24,8 +25,8 @@ Across Milestones 1 through 10, Project Zero built and verified a zero-UB, lock-
 ## 2. Eight-Dimension Objective Post-M10 Readiness Assessment
 
 ### 2.1 Binary & Executable Compatibility Readiness
-- **What Works Today (`[VERIFIED]`):** Unmodified x86-64 PE32+ `.exe` and `.dll` images compiled with zero `pz/` headers — including multi-module DLL DAGs, `/DELAYLOAD` import directories, transitive forwarded exports (`depth <= 8`), `.pdata` SEH unwind tables, well-formed dedicated `.tls` static TLS (`<= 64 KiB`), standard `KERNEL32`/`KERNELBASE`/`api-ms-win-core-*`/`ucrtbase`/`XInput1_4` imports, and opt-in standard Windows `d3d12.dll`/`dxgi.dll` COM binaries (`standalone_win32_d3d12_app.exe`).
-- **What Remains Missing (`[VERIFIED]` via `IndependentBinaryAuditor`):** Desktop Windows GUI tools (`dxcapsviewer.exe`, `d3dconfig.exe`) require `USER32.dll`, `GDI32.dll`, `COMCTL32.dll`, `COMDLG32.dll`, `ole32.dll`, `ADVAPI32.dll`, `SHLWAPI.dll`, `SHELL32.dll`, `VERSION.dll`, `XmlLite.dll`, and private UCRT entrypoints (`api-ms-win-crt-private-*`). Console binaries additionally require Xbox GDK/console DLL ABIs (`kernelx.dll`, `d3d12_x.dll`, `xg_x.dll`, `xaudio2_9.dll`, `xcrypt.dll`, `GameInput`). Static TLS is capped at `8` simultaneous donor slots (`<= 64 KiB` each), and Control Flow Guard (`CFG`) / dynamic JIT code generation (`VirtualAlloc(..., PAGE_EXECUTE_READWRITE)`) remain deliberately blocked under `ADR-014` W^X.
+- **What Works Today (`[VERIFIED]`):** Unmodified x86-64 PE32+ `.exe` and `.dll` images compiled with zero `pz/` headers — including multi-module DLL DAGs, `/DELAYLOAD` import directories, transitive forwarded exports (`depth <= 8`), `.pdata` SEH unwind tables, well-formed dedicated `.tls` static TLS (`<= 64 KiB`), standard `KERNEL32`/`KERNELBASE`/`api-ms-win-core-*`/`ucrtbase`/`XInput1_4` imports, and, on opt-in, binaries that use the standard Windows `d3d12.dll`/`dxgi.dll` COM interfaces (`standalone_win32_d3d12_app.exe`). *(clarified)* Every one of these verified guests is an in-tree test payload built freestanding (`/NODEFAULTLIB`, custom entry point): "unmodified" here means built without Project Zero headers or source changes, not obtained from a third party, and none of them links the Microsoft C/C++ runtime.
+- **What Remains Missing (`[VERIFIED]` via `IndependentBinaryAuditor`):** *(clarified)* Any application linked against the Microsoft C/C++ runtime: a stock `/MD` C++23 windowed D3D12 program imports 140 symbols from 14 DLLs, of which the `v0.10.0` shim resolves fewer than 15 — process start-up/exit, the runtime heap, C++ exceptions, standard streams, `std::thread`, windowing and swapchain presentation are all absent (Milestone 11-A). Desktop Windows GUI tools (`dxcapsviewer.exe`, `d3dconfig.exe`; audited read-only, never executed) require `USER32.dll`, `GDI32.dll`, `COMCTL32.dll`, `COMDLG32.dll`, `ole32.dll`, `ADVAPI32.dll`, `SHLWAPI.dll`, `SHELL32.dll`, `VERSION.dll`, `XmlLite.dll`, and private UCRT entrypoints (`api-ms-win-crt-private-*`). Console binaries additionally require Xbox GDK/console DLL ABIs (`kernelx.dll`, `d3d12_x.dll`, `xg_x.dll`, `xaudio2_9.dll`, `xcrypt.dll`, `GameInput`). Static TLS is capped at `8` simultaneous donor slots (`<= 64 KiB` each), and Control Flow Guard (`CFG`) / dynamic JIT code generation (`VirtualAlloc(..., PAGE_EXECUTE_READWRITE)`) remain deliberately blocked under `ADR-014` W^X.
 
 ### 2.2 Graphics, Raytracing & Modern GPU Feature Readiness
 - **What Works Today (`[VERIFIED]`):** Full Direct3D 12 Feature Level `12_2` / Shader Model `6.6` graphics pipeline including MRT, Reversed-Z, stencil, `BC1`–`BC7`, typeless depth SRVs, SM 6.6 dynamic resource/sampler heap indexing, `64 KiB` 2D Morton detiling, D3D12 Reserved (`UpdateTileMappings`) sparse tiled textures, `ExecuteIndirect`, Async Compute, production DXR 1.0 (`DispatchRays` + compacted BLAS + dynamic TLAS + validated SBT) & DXR 1.1 (`RayQuery`), `as_6_5`/`ms_6_5` Mesh Shaders (`DispatchMesh`), Tier-1/Tier-2 VRS, capability-gated Sampler Feedback, and native Enhanced Barriers — all differentially verified against standalone raw D3D12 references with `0` fallback PSO substitutions (`StrictExactOnly`).
@@ -60,7 +61,24 @@ Across Milestones 1 through 10, Project Zero built and verified a zero-UB, lock-
 
 Completing the foundational architecture (`M1`–`M10`) transitions Project Zero into **Phase II: Real-World External & Authorized Application Compatibility Engineering**:
 
+### Revision of 2026-12-06 — application-driven order (`ADR-063`)
+The milestones below remain the inventory of known work. Their **order** is replaced by stages driven by one authorized, unencrypted console application at a time:
+
+| Stage | Goal | Evidence |
+| :--- | :--- | :--- |
+| **C0** intake | The application's real requirements: modules and symbols it imports, loader features it needs. Nothing is executed. | `pz_app_gate_runner --exe <app> --manifest <authorization> --audit-only --report <json>` (`G1`, `G2`) |
+| **C1** initialization | Initializers and entry point run. Only what C0 or a run shows to be missing is implemented. | `G3`, `G4` |
+| **C2** first frame | Device, swapchain, first valid rendered frame. | `G5`-`G7` |
+| **C3** interactive | Input, audio, sustained frame loop. | `G8` and later |
+| **C4** stability and performance | Fixes and tuning from measurements of that workload. | workload telemetry |
+
+- Items of 11-B, 11-C, 12 and 13 are implemented when an intake report or a run shows the application needs them.
+- Milestone 11-A closes as a checkpoint: verified, or explicitly named unverified. Findings about hostile guest behaviour or edge cases no application has hit are recorded as known limits.
+- Work happens on branch `console-integration`.
+- **First dependency (outside the code base):** an authorized, unencrypted console build supplied by a rights holder. Console-only system libraries have no public headers; they are approached only from that build's observed imports and behaviour.
+
 ### Milestone 11 — Broad Win32 / GDK / Console System DLL ABI Layer & Static-TLS Scaling
+- **Build order (`ADR-059`, 2026-12-05):** the content below is delivered as **11-A** — guest process runtime, modular ABI providers, C/C++ runtime, window provider and DXGI bridge, with application gates `G1`–`G7` ([milestone-11-guest-process-runtime-spec.md](milestone-11-guest-process-runtime-spec.md)); **11-B** — public GDK user-mode runtime and input (`G8`); **11-C** — static-TLS scaling. The order follows the dependency graph: nothing else can be exercised until a runtime-linked guest can start, present a frame and exit. Console-specific ABI work stays in Milestone 12 and requires authorized, unencrypted builds from a rights holder.
 - Expand `Win32ShimContext` into modular, cleanly separated ABI providers:
   - **Windowed Desktop / Headless Redirector:** Minimal `USER32`/`GDI32` headless window/message-pump shim redirecting swapchain `HWND` targets cleanly so unmodified Windows D3D12 GUI tools (`dxcapsviewer.exe`-class utilities) can progress beyond PE import resolution without native desktop pollution.
   - **Clean-Room GDK User-Mode Shim Surface:** Documented clean-room implementations of public GDK / Win32 game-runtime APIs (`XGameRuntime`, `XAsync`, `XTaskQueue`, `XUser` offline stub, `GameInput`, `XAudio2` submix graph) strictly scoped to unencrypted authorized builds.

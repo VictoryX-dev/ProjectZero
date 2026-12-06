@@ -1,0 +1,7 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Import library definition for the console texture library guest. xg_xs.dll exists on the console only;
+; no DLL is built from this file.
+LIBRARY xg_xs
+EXPORTS
+    XGCreateTextureComputer
+    XGSuggestSwizzleMode

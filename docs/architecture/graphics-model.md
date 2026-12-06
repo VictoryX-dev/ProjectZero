@@ -1,7 +1,8 @@
 # Project Zero — Graphics Architecture
 
 > **Authority:** Formalizes `ADR-005` and `ADR-023`–`ADR-031` from [foundation-zero-spec.md](foundation-zero-spec.md), [milestone-5-graphics-spec.md](milestone-5-graphics-spec.md), and [milestone-6-graphics-execution-spec.md](milestone-6-graphics-execution-spec.md).
-> **Status:** **Milestone 6 (*Graphics Execution, Presentation & Frame Pacing*) active (`pz_graphics`)** atop locked Milestone 5 (`v0.5.0-graphics-foundation`). Adds 3-layer original synthetic guest command execution, deterministic `PipelineCache` (`ID3D12PipelineLibrary1` + async PSO compilation), validated `ExecuteIndirect`, per-mip `SubresourceStateTracker`, 10-state bounded `AssetStreamer`, windowed flip-model `SwapchainPresenter`, waitable `FramePacer`, and 13-stage `FrameTelemetry`. `ADR-012`/`ADR-024` remains **closed for 6 verified coherency classes** and **explicitly open/unsupported** for Class 7 (`UnsynchronizedConcurrentCpuGpuAliased`). **Production DXR (Section 6) is explicitly deferred to Milestone 10 (`ADR-027`).**
+> **Currency note (2026-12-05):** the body of this document was last revised at Milestone 6 and describes the architecture as of that milestone. Milestones 7–10 are complete and verified (`v0.7.0`–`v0.10.0-dxr-complete`); their additions are specified in the per-milestone specifications and `ADR-032`–`ADR-053`, and current status is tracked in [development-roadmap.md](development-roadmap.md). **Production DXR (Section 6) is implemented** — `RaytracingManager`, Milestone 10, `ADR-049` — as are Mesh/Amplification shaders, VRS, Sampler Feedback and Enhanced Barriers (`ADR-050`).  
+> **Status at the time of writing (Milestone 6):** Milestone 6 (*Graphics Execution, Presentation & Frame Pacing*) atop locked Milestone 5 (`v0.5.0-graphics-foundation`) adds 3-layer original synthetic guest command execution, deterministic `PipelineCache` (`ID3D12PipelineLibrary1` + async PSO compilation), validated `ExecuteIndirect`, per-mip `SubresourceStateTracker`, 10-state bounded `AssetStreamer`, windowed flip-model `SwapchainPresenter`, waitable `FramePacer`, and 13-stage `FrameTelemetry`. `ADR-012`/`ADR-024` remains **closed for 6 verified coherency classes** and **explicitly open/unsupported** for Class 7 (`UnsynchronizedConcurrentCpuGpuAliased`). At Milestone 6, production DXR (Section 6) was deferred to Milestone 10 by `ADR-027`; it has since been delivered.
 
 ---
 
@@ -78,9 +79,11 @@ Shader-visible descriptor heaps (`D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV` and `D
 
 ---
 
-## 6. Future Integrated Raytracing (DXR) Architecture *(Deferred to Milestone 10 — `ADR-027`)*
+## 6. Integrated Raytracing (DXR) Architecture *(Implemented in Milestone 10 — `ADR-049`; design intent below recorded at Milestone 6)*
 
-Xbox Series X|S hardware includes raytracing acceleration (`[VERIFIED]`). Project Zero plans **integrated DXR support** rather than bolting it on later:
+> **Implementation status:** delivered by `RaytracingManager` in Milestone 10 and verified in [milestone-10-verification.md](../verification/milestone-10-verification.md). The binding description of the implemented design is [milestone-10-dxr-advanced-gpu-spec.md](milestone-10-dxr-advanced-gpu-spec.md) and `ADR-049`. One point differs from the intent below: BLAS/TLAS dependency tracking and UAV barriers are enforced inside `RaytracingManager`, not by a Command IR pass.
+
+Xbox Series X|S hardware includes raytracing acceleration (`[VERIFIED]`). The Milestone 6 design intent was **integrated DXR support** rather than bolting it on later:
 
 - **Feature Detection:** Dynamically queries `D3D12_FEATURE_DATA_D3D12_OPTIONS5` (`RaytracingTier >= D3D12_RAYTRACING_TIER_1_0` / `1_1`) and falls back gracefully or reports `UnsupportedFeature` on non-DXR GPUs.
 - **BLAS/TLAS Synchronization:**

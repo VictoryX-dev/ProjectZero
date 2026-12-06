@@ -27,6 +27,30 @@ constexpr std::uint32_t kMaxForwarderDepth = 8u;
            detail::AsciiICaseLess::to_lower(suffix[3]) == 'l';
 }
 
+[[nodiscard]] std::string_view strip_dll_suffix(std::string_view name) noexcept {
+    return ends_with_dll_icase(name) ? name.substr(0u, name.size() - 4u) : name;
+}
+
+[[nodiscard]] bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (detail::AsciiICaseLess::to_lower(a[i]) != detail::AsciiICaseLess::to_lower(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool istarts_with_ascii(std::string_view text, std::string_view prefix) noexcept {
+    return text.size() >= prefix.size() && iequals_ascii(text.substr(0u, prefix.size()), prefix);
+}
+
+[[nodiscard]] bool module_names_equal(std::string_view a, std::string_view b) noexcept {
+    return iequals_ascii(strip_dll_suffix(a), strip_dll_suffix(b));
+}
+
 template <typename MapT>
 [[nodiscard]] auto find_module_tolerant(const MapT& map, std::string_view module_name) {
     auto it = map.find(module_name);
@@ -179,7 +203,22 @@ core::Result<core::HostVirtAddr> HostImportRegistry::resolve_internal_unlocked(
     std::string_view symbol_name,
     std::uint16_t ordinal,
     bool by_ordinal,
-    std::uint32_t depth_remaining) const noexcept {
+    std::uint32_t depth_remaining,
+    UnresolvedTail* tail) const noexcept {
+    auto note_tail = [&]() noexcept {
+        if (tail == nullptr) {
+            return;
+        }
+        try {
+            tail->module_name.assign(module_name);
+            tail->symbol_name.assign(by_ordinal ? std::string_view{} : symbol_name);
+            tail->ordinal = by_ordinal ? ordinal : std::uint16_t{0};
+            tail->by_ordinal = by_ordinal;
+            tail->valid = true;
+        } catch (...) {
+            tail->valid = false;
+        }
+    };
     if (!by_ordinal) {
         if (const auto mod_it = find_module_tolerant(modules_, module_name);
             mod_it != modules_.end()) {
@@ -208,9 +247,11 @@ core::Result<core::HostVirtAddr> HostImportRegistry::resolve_internal_unlocked(
                     fe.target_symbol,
                     fe.target_ordinal,
                     fe.target_by_ordinal,
-                    depth_remaining - 1u);
+                    depth_remaining - 1u,
+                    tail);
             }
         }
+        note_tail();
         return std::unexpected(core::Error::make(
             core::ErrorCategory::PermissionDenied,
             "import symbol is not registered in HostImportRegistry"));
@@ -242,12 +283,66 @@ core::Result<core::HostVirtAddr> HostImportRegistry::resolve_internal_unlocked(
                 fe.target_symbol,
                 fe.target_ordinal,
                 fe.target_by_ordinal,
-                depth_remaining - 1u);
+                depth_remaining - 1u,
+                tail);
         }
     }
+    note_tail();
     return std::unexpected(core::Error::make(
         core::ErrorCategory::UnsupportedFeature,
         "import ordinal is not registered in HostImportRegistry"));
+}
+
+std::shared_ptr<const ModuleResolverFn> HostImportRegistry::find_module_resolver_unlocked(
+    std::string_view module_name) const noexcept {
+    for (const auto& entry : module_resolvers_) {
+        if (entry.match == ModuleResolverMatch::ExactName && module_names_equal(entry.key, module_name)) {
+            return entry.fn;
+        }
+    }
+    const ModuleResolverEntry* best = nullptr;
+    for (const auto& entry : module_resolvers_) {
+        if (entry.match == ModuleResolverMatch::NamePrefix &&
+            istarts_with_ascii(module_name, entry.key) &&
+            (best == nullptr || entry.key.size() > best->key.size())) {
+            best = &entry;
+        }
+    }
+    return (best != nullptr) ? best->fn : nullptr;
+}
+
+core::Result<core::HostVirtAddr> HostImportRegistry::resolve_with_resolvers(
+    std::string_view module_name,
+    std::string_view symbol_name,
+    std::uint16_t ordinal,
+    bool by_ordinal) const noexcept {
+    UnresolvedTail tail{};
+    std::shared_ptr<const ModuleResolverFn> resolver{};
+    {
+        std::shared_lock lock(mutex_);
+        auto direct = resolve_internal_unlocked(
+            module_name, symbol_name, ordinal, by_ordinal, kMaxForwarderDepth, &tail);
+        if (direct.has_value() || !tail.valid || module_resolvers_.empty()) {
+            return direct;
+        }
+        resolver = find_module_resolver_unlocked(tail.module_name);
+        if (!resolver) {
+            return direct;
+        }
+    }
+    // Lock released: the resolver may load host DLLs, record ledger entries or re-enter resolve().
+    const ModuleImportRequest request{
+        .module_name = tail.module_name,
+        .symbol_name = tail.symbol_name,
+        .ordinal = tail.ordinal,
+        .by_ordinal = tail.by_ordinal,
+    };
+    try {
+        return (*resolver)(request);
+    } catch (...) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "module resolver threw an exception"));
+    }
 }
 
 core::Result<core::HostVirtAddr> HostImportRegistry::resolve(
@@ -258,9 +353,7 @@ core::Result<core::HostVirtAddr> HostImportRegistry::resolve(
             core::ErrorCategory::InvalidArgument,
             "module_name and symbol_name must be non-empty"));
     }
-
-    std::shared_lock lock(mutex_);
-    return resolve_internal_unlocked(module_name, symbol_name, 0u, false, kMaxForwarderDepth);
+    return resolve_with_resolvers(module_name, symbol_name, 0u, false);
 }
 
 core::Result<core::HostVirtAddr> HostImportRegistry::resolve_ordinal(
@@ -271,9 +364,95 @@ core::Result<core::HostVirtAddr> HostImportRegistry::resolve_ordinal(
             core::ErrorCategory::InvalidArgument,
             "module_name and ordinal must be non-empty/non-zero"));
     }
+    return resolve_with_resolvers(module_name, {}, ordinal, true);
+}
 
+core::Status HostImportRegistry::register_module_resolver(
+    std::string_view module_key,
+    ModuleResolverMatch match,
+    ModuleResolverFn resolver) {
+    if (module_key.empty() || !resolver) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidArgument,
+            "module resolver requires a non-empty key and a callable"));
+    }
+    auto fn = std::make_shared<const ModuleResolverFn>(std::move(resolver));
+    std::unique_lock lock(mutex_);
+    for (auto& entry : module_resolvers_) {
+        if (entry.match == match && iequals_ascii(entry.key, module_key)) {
+            entry.fn = std::move(fn);
+            return core::Status{};
+        }
+    }
+    if (module_resolvers_.size() >= kMaxModuleResolvers) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState,
+            "HostImportRegistry module resolver table is full"));
+    }
+    module_resolvers_.push_back(ModuleResolverEntry{
+        .key = std::string{module_key},
+        .match = match,
+        .fn = std::move(fn),
+    });
+    return core::Status{};
+}
+
+std::size_t HostImportRegistry::registered_module_resolver_count() const noexcept {
     std::shared_lock lock(mutex_);
-    return resolve_internal_unlocked(module_name, {}, ordinal, true, kMaxForwarderDepth);
+    return module_resolvers_.size();
+}
+
+bool HostImportRegistry::knows_module(std::string_view module_name) const noexcept {
+    if (module_name.empty()) {
+        return false;
+    }
+    std::shared_lock lock(mutex_);
+    if (find_module_tolerant(modules_, module_name) != modules_.end() ||
+        find_module_tolerant(module_ordinals_, module_name) != module_ordinals_.end() ||
+        find_module_tolerant(forwarder_names_, module_name) != forwarder_names_.end() ||
+        find_module_tolerant(forwarder_ordinals_, module_name) != forwarder_ordinals_.end()) {
+        return true;
+    }
+    return find_module_resolver_unlocked(module_name) != nullptr;
+}
+
+void HostImportRegistry::for_each_symbol(
+    const std::function<void(std::string_view, std::string_view)>& fn) const {
+    std::shared_lock lock(mutex_);
+    for (const auto& [mod, syms] : modules_) {
+        for (const auto& [sym, addr] : syms) {
+            (void)addr;
+            fn(mod, sym);
+        }
+    }
+}
+
+void HostImportRegistry::for_each_ordinal(
+    const std::function<void(std::string_view, std::uint16_t)>& fn) const {
+    std::shared_lock lock(mutex_);
+    for (const auto& [mod, ords] : module_ordinals_) {
+        for (const auto& [ord, addr] : ords) {
+            (void)addr;
+            fn(mod, ord);
+        }
+    }
+}
+
+void HostImportRegistry::for_each_forwarder(
+    const std::function<void(std::string_view, std::string_view, std::uint16_t)>& fn) const {
+    std::shared_lock lock(mutex_);
+    for (const auto& [mod, fwds] : forwarder_names_) {
+        for (const auto& [sym, entry] : fwds) {
+            (void)entry;
+            fn(mod, sym, std::uint16_t{0});
+        }
+    }
+    for (const auto& [mod, fwds] : forwarder_ordinals_) {
+        for (const auto& [ord, entry] : fwds) {
+            (void)entry;
+            fn(mod, std::string_view{}, ord);
+        }
+    }
 }
 
 std::size_t HostImportRegistry::registered_count() const noexcept {

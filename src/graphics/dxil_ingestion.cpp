@@ -1251,4 +1251,89 @@ core::Result<ReconstructedComputePipeline> reconstruct_compute_from_dxil(
     }
 }
 
+namespace {
+std::atomic<bool> g_signing_unavailable_for_testing{false};
+}  // namespace
+
+void set_dxil_signing_unavailable_for_testing(bool unavailable) noexcept {
+    g_signing_unavailable_for_testing.store(unavailable, std::memory_order_relaxed);
+}
+
+core::Result<std::vector<std::byte>> validate_and_sign_dxil_container(
+    std::span<const std::byte> container, std::string* refusal_text) noexcept {
+    auto refuse = [&](core::ErrorCategory category, const char* message,
+                      std::string_view detail = {}, std::uint32_t os_code = 0) -> core::Result<std::vector<std::byte>> {
+        if (refusal_text != nullptr) {
+            try {
+                *refusal_text = message;
+                if (!detail.empty()) {
+                    refusal_text->append(": ");
+                    refusal_text->append(detail);
+                }
+            } catch (...) {
+            }
+        }
+        return std::unexpected(core::Error::make(category, message, os_code));
+    };
+    if (container.size() < 32u || container.size() > 0x7FFF'FFFFu) {
+        return refuse(core::ErrorCategory::InvalidArgument, "container to sign is empty, truncated or too large");
+    }
+    auto& sdk = DxilSdkRuntime::instance();
+    if (g_signing_unavailable_for_testing.load(std::memory_order_relaxed) || !sdk.ensure_loaded() ||
+        sdk.dxil_create_instance == nullptr || sdk.compiler_create_instance == nullptr) {
+        return refuse(core::ErrorCategory::UnsupportedFeature,
+                      "dxil.dll IDxcValidator runtime unavailable: the container cannot be validated and signed");
+    }
+    try {
+        ComPtr<IDxcUtils> utils;
+        HRESULT hr = sdk.compiler_create_instance(CLSID_DxcUtils, IID_PPV_ARGS(&utils));
+        if (FAILED(hr) || !utils) {
+            return refuse(core::ErrorCategory::PlatformWin32, "DxcCreateInstance(CLSID_DxcUtils) failed",
+                          {}, static_cast<std::uint32_t>(hr));
+        }
+        // A private, writable copy owned by the blob: the validator edits it in place.
+        ComPtr<IDxcBlobEncoding> blob;
+        hr = utils->CreateBlob(container.data(), static_cast<UINT32>(container.size()), DXC_CP_ACP, &blob);
+        if (FAILED(hr) || !blob) {
+            return refuse(core::ErrorCategory::PlatformWin32, "IDxcUtils::CreateBlob failed",
+                          {}, static_cast<std::uint32_t>(hr));
+        }
+        ComPtr<IDxcValidator> validator;
+        hr = sdk.dxil_create_instance(CLSID_DxcValidator, IID_PPV_ARGS(&validator));
+        if (FAILED(hr) || !validator) {
+            return refuse(core::ErrorCategory::PlatformWin32,
+                          "DxcCreateInstance(CLSID_DxcValidator) from dxil.dll failed",
+                          {}, static_cast<std::uint32_t>(hr));
+        }
+        ComPtr<IDxcOperationResult> result;
+        hr = validator->Validate(blob.Get(), DxcValidatorFlags_InPlaceEdit, &result);
+        if (FAILED(hr) || !result) {
+            return refuse(core::ErrorCategory::InvalidArgument, "IDxcValidator::Validate invocation failed",
+                          {}, static_cast<std::uint32_t>(hr));
+        }
+        HRESULT status = E_FAIL;
+        (void)result->GetStatus(&status);
+        if (FAILED(status)) {
+            std::string text;
+            ComPtr<IDxcBlobEncoding> err;
+            if (SUCCEEDED(result->GetErrorBuffer(&err)) && err && err->GetBufferSize() > 0) {
+                text.assign(static_cast<const char*>(err->GetBufferPointer()),
+                            (std::min<std::size_t>)(err->GetBufferSize(), 1024u));
+            }
+            return refuse(core::ErrorCategory::InvalidArgument,
+                          "IDxcValidator refused the container (validation failed)", text,
+                          static_cast<std::uint32_t>(status));
+        }
+        if (blob->GetBufferSize() != container.size()) {
+            return refuse(core::ErrorCategory::InvalidState,
+                          "IDxcValidator changed the container size during in-place signing");
+        }
+        std::vector<std::byte> out(container.size());
+        std::memcpy(out.data(), blob->GetBufferPointer(), out.size());
+        return out;
+    } catch (...) {
+        return refuse(core::ErrorCategory::OutOfMemory, "out of memory signing the container");
+    }
+}
+
 }  // namespace pz::graphics
