@@ -71,7 +71,10 @@ TEST(M7StaticTlsAndCompatTest, CompatibilityMatrixCoversAllSevenDomainsAndReject
     EXPECT_EQ(core::find_compatibility_feature("non_existent_feature_id_xyz"), nullptr);
 }
 
-TEST(M7StaticTlsAndCompatTest, MalformedTlsRejectedAndWellFormedMultiThreadStaticTlsWorks) {
+// Until ADR-060 this test was MalformedTlsRejectedAndWellFormedMultiThreadStaticTlsWorks: the Milestone 4
+// payload (template in the middle of .rdata) had to be rejected. ADR-060 accepts that layout. What is
+// still rejected is covered by pz_m11_tls_tests: M11TlsRules.*; the opt-out rejection stays below.
+TEST(M7StaticTlsAndCompatTest, MidSectionTlsAcceptedAndWellFormedMultiThreadStaticTlsWorks) {
     exec::StaticTlsSlotBank::instance().set_donor_search_directory(PZ_TLS_DONOR_DIR);
 
     const auto good_bytes = read_binary_file(std::filesystem::path(PZ_PAYLOAD_DIR) / "payload_m7_static_tls.dll");
@@ -79,7 +82,7 @@ TEST(M7StaticTlsAndCompatTest, MalformedTlsRejectedAndWellFormedMultiThreadStati
     const auto bad_bytes = read_binary_file(std::filesystem::path(PZ_PAYLOAD_DIR) / "payload_tls_static_rejected.dll");
     ASSERT_FALSE(bad_bytes.empty());
 
-    // 1. PeParser must accept well-formed .tls and reject merged .tls$ in .rdata
+    // 1. PeParser accepts a dedicated .tls section and, since ADR-060, a template merged into .rdata
     const auto good_pe = exec::parse_pe_image(good_bytes);
     ASSERT_TRUE(good_pe.has_value()) << good_pe.error().message;
     EXPECT_TRUE(good_pe->tls.present);
@@ -89,8 +92,8 @@ TEST(M7StaticTlsAndCompatTest, MalformedTlsRejectedAndWellFormedMultiThreadStati
     const auto bad_pe = exec::parse_pe_image(bad_bytes);
     ASSERT_TRUE(bad_pe.has_value()) << bad_pe.error().message;
     EXPECT_TRUE(bad_pe->tls.present);
-    EXPECT_FALSE(bad_pe->tls.well_formed_for_static_tls);
-    EXPECT_FALSE(bad_pe->features.supported_for_execution);
+    EXPECT_TRUE(bad_pe->tls.well_formed_for_static_tls);
+    EXPECT_TRUE(bad_pe->features.supported_for_execution);
 
     // 2. Setup execution + kernel runtime
     memory::MemoryBudgetTracker budget{memory::MemoryBudgetConfig::series_x_pressure_profile()};
@@ -110,11 +113,11 @@ TEST(M7StaticTlsAndCompatTest, MalformedTlsRejectedAndWellFormedMultiThreadStati
 
     exec::HostImportRegistry imports{};
 
-    // Malformed static-TLS module remains deterministically rejected
+    // The Milestone 4 payload (mid-section template; file name is historical) loads since ADR-060
     {
         auto bad_mod = loader.load_module(bad_bytes, imports);
-        ASSERT_FALSE(bad_mod.has_value());
-        EXPECT_EQ(bad_mod.error().category, core::ErrorCategory::UnsupportedFeature);
+        ASSERT_TRUE(bad_mod.has_value()) << bad_mod.error().message;
+        EXPECT_TRUE(loader.unload_module(*bad_mod).has_value());
     }
 
     // Opt-out allow_static_tls = false must also reject well-formed static TLS

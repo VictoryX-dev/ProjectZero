@@ -232,17 +232,33 @@ ThreadFlsDetachList* get_or_create_thread_fls_list() noexcept {
     return created;
 }
 
-void initialize_donor_block_memory(
+// Lays out one thread's static-TLS block for a guest module inside its donor slot exactly as the
+// Windows loader would (ADR-060 item 2): template bytes at offset 0, then SizeOfZeroFill zero
+// bytes. Every remaining byte of the donor block [template + zero fill, slot_block_bytes) is zeroed
+// as well, so code that addresses storage beyond its declared block can never observe bytes left in
+// the slot by an earlier module (or by the donor's own template) on this thread. Returns false,
+// writing nothing, if the module block does not fit the donor block.
+[[nodiscard]] bool initialize_donor_block_memory(
     void* block_ptr,
     std::span<const std::byte> tls_template,
-    std::uint32_t zero_fill_bytes) noexcept {
+    std::uint32_t zero_fill_bytes,
+    std::uint64_t slot_block_bytes) noexcept {
+    const auto module_bytes =
+        core::checked_add<std::uint64_t>(tls_template.size(), static_cast<std::uint64_t>(zero_fill_bytes));
+    if (block_ptr == nullptr || !module_bytes.has_value() || module_bytes.value() > slot_block_bytes ||
+        slot_block_bytes > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+        return false;
+    }
     auto* dst = static_cast<std::byte*>(block_ptr);
     if (!tls_template.empty()) {
         std::memcpy(dst, tls_template.data(), tls_template.size());
     }
-    if (zero_fill_bytes > 0u) {
-        std::memset(dst + tls_template.size(), 0, static_cast<std::size_t>(zero_fill_bytes));
+    const std::size_t zero_from = tls_template.size();
+    const std::size_t zero_bytes = static_cast<std::size_t>(slot_block_bytes) - zero_from;
+    if (zero_bytes > 0u) {
+        std::memset(dst + zero_from, 0, zero_bytes);
     }
+    return true;
 }
 
 }  // namespace
@@ -305,11 +321,13 @@ ModuleLoader::~ModuleLoader() noexcept {
         modules_.clear();
     }
     for (auto& rec : leftovers) {
-        if (rec.has_static_tls && !rec.tls_callbacks.empty() && rec.va_handle.is_valid()) {
+        if (rec.has_static_tls && !rec.tls_callbacks.empty() && rec.va_handle.is_valid() &&
+            !rec.defer_process_tls_callbacks) {
             void* const dll_base = rec.actual_host_base.as_ptr();
-            for (auto it = rec.tls_callbacks.rbegin(); it != rec.tls_callbacks.rend(); ++it) {
+            // Table order, as the Windows loader does for every notification (measured).
+            for (void* cb : rec.tls_callbacks) {
                 (void)StaticTlsSlotBank::invoke_callback_seh_guarded(
-                    *it, dll_base, kTlsReasonProcessDetach);
+                    cb, dll_base, kTlsReasonProcessDetach);
             }
         }
         cleanup_module_unlocked(rec);
@@ -994,6 +1012,7 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
         const std::uint32_t init_zero_fill = rec.tls_size_of_zero_fill;
         rec.tls_template = std::move(tls_template);
         rec.tls_callbacks = std::move(tls_callbacks);
+        rec.defer_process_tls_callbacks = options.defer_process_tls_callbacks;
 
         rec.all_backings.reserve(regions.size());
         rec.sections.reserve(parsed.sections.size());
@@ -1113,14 +1132,23 @@ core::Result<ModuleHandle> ModuleLoader::load_module(
                     "host static-TLS donor returned null block during load_module"));
             }
 
-            initialize_donor_block_memory(block, init_template, init_zero_fill);
+            if (!initialize_donor_block_memory(
+                    block, init_template, init_zero_fill,
+                    StaticTlsSlotBank::instance().slot_block_bytes(tls_slot.slot_index))) {
+                rollback_published_module();
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::InvalidState,
+                    "guest static-TLS block does not fit its host donor block during load_module"));
+            }
             t_fast_tls_cache.slots[tls_slot.slot_index] = ThreadFastTlsCache::SlotTag{
                 .loader = this,
                 .module_id = mod_handle.value(),
                 .generation = tls_slot.generation,
             };
 
-            if (!init_callbacks.empty()) {
+            // WP-E3 (W2A-6): a deferred module's DLL_PROCESS_ATTACH runs on the embedder's chosen
+            // guest thread (ensure_current_thread_tls(handle, TlsAttachReason::Process)).
+            if (!init_callbacks.empty() && !options.defer_process_tls_callbacks) {
                 auto lease_res = acquire_execution_lease(mod_handle);
                 if (!lease_res.has_value()) {
                     rollback_published_module();
@@ -1185,8 +1213,8 @@ core::Status ModuleLoader::unload_module(ModuleHandle handle) noexcept {
         modules_.erase(it);
     }
 
-    // Dispatch DLL_PROCESS_DETACH in reverse order strictly outside mutex_ while VA & unwind
-    // tables remain mapped/registered (ADR-032).
+    // Dispatch DLL_PROCESS_DETACH (in TLS-table order, as natively) strictly outside mutex_ while
+    // VA & unwind tables remain mapped/registered (ADR-032).
     if (extracted.has_static_tls) {
         if (extracted.tls_slot.slot_index < kStaticTlsDonorSlotCount) {
             auto& tag = t_fast_tls_cache.slots[extracted.tls_slot.slot_index];
@@ -1194,11 +1222,12 @@ core::Status ModuleLoader::unload_module(ModuleHandle handle) noexcept {
                 tag = ThreadFastTlsCache::SlotTag{};
             }
         }
-        if (!extracted.tls_callbacks.empty() && extracted.va_handle.is_valid()) {
+        if (!extracted.tls_callbacks.empty() && extracted.va_handle.is_valid() &&
+            !extracted.defer_process_tls_callbacks) {
             void* const dll_base = extracted.actual_host_base.as_ptr();
-            for (auto it = extracted.tls_callbacks.rbegin(); it != extracted.tls_callbacks.rend(); ++it) {
+            for (void* cb : extracted.tls_callbacks) {
                 (void)StaticTlsSlotBank::invoke_callback_seh_guarded(
-                    *it, dll_base, kTlsReasonProcessDetach);
+                    cb, dll_base, kTlsReasonProcessDetach);
             }
         }
     }
@@ -1426,10 +1455,23 @@ core::Result<LoadedModuleInfo> ModuleLoader::query_module(ModuleHandle handle) c
         .delay_import_count = r.delay_import_count,
         .forwarded_export_count = r.forwarded_exports.size(),
         .sections = r.sections,
+        .tls_callback_count = r.tls_callbacks.size(),
+        .process_tls_callbacks_deferred = r.defer_process_tls_callbacks,
+        .process_attach_callbacks_run = r.process_attach_callbacks_run,
+        .process_attach_host_thread_id = r.process_attach_host_thread_id,
+        .process_detach_callbacks_run = r.process_detach_callbacks_run,
+        .process_detach_host_thread_id = r.process_detach_host_thread_id,
+        .detach_callback_faults = r.detach_callback_faults,
+        .first_detach_callback_fault_code = r.first_detach_callback_fault_code,
     };
 }
 
 core::Status ModuleLoader::ensure_current_thread_tls(ModuleHandle handle) noexcept {
+    return ensure_current_thread_tls(handle, TlsAttachReason::Thread);
+}
+
+core::Status ModuleLoader::ensure_current_thread_tls(ModuleHandle handle, TlsAttachReason reason) noexcept {
+    const bool process_attach = reason == TlsAttachReason::Process;
     if (!handle.is_valid()) {
         return std::unexpected(
             core::Error::make(core::ErrorCategory::InvalidArgument, "invalid ModuleHandle"));
@@ -1442,6 +1484,11 @@ core::Status ModuleLoader::ensure_current_thread_tls(ModuleHandle handle) noexce
     }
     for (const auto& tag : t_fast_tls_cache.slots) {
         if (tag.module_id == handle.value() && tag.loader == this) {
+            if (process_attach) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::InvalidState,
+                    "DLL_PROCESS_ATTACH requested on a thread whose static-TLS block is already initialized"));
+            }
             return core::Status{};
         }
     }
@@ -1459,11 +1506,23 @@ core::Status ModuleLoader::ensure_current_thread_tls(ModuleHandle handle) noexce
             return std::unexpected(
                 core::Error::make(core::ErrorCategory::InvalidArgument, "unknown ModuleHandle"));
         }
-        const LoadedModuleRecord& rec = it->second;
+        LoadedModuleRecord& rec = it->second;
         if (!rec.has_static_tls) {
             t_fast_tls_cache.last_non_tls_loader = this;
             t_fast_tls_cache.last_non_tls_module_id = handle.value();
             return core::Status{};
+        }
+        if (process_attach) {
+            if (!rec.defer_process_tls_callbacks) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::InvalidArgument,
+                    "DLL_PROCESS_ATTACH on a guest thread requires defer_process_tls_callbacks"));
+            }
+            if (rec.process_attach_started) {
+                return std::unexpected(core::Error::make(
+                    core::ErrorCategory::InvalidState, "the module's DLL_PROCESS_ATTACH already ran"));
+            }
+            rec.process_attach_started = true;
         }
         slot = rec.tls_slot;
         zero_fill = rec.tls_size_of_zero_fill;
@@ -1490,7 +1549,12 @@ core::Status ModuleLoader::ensure_current_thread_tls(ModuleHandle handle) noexce
             "host static-TLS donor returned null block for current thread"));
     }
 
-    initialize_donor_block_memory(block, tls_template, zero_fill);
+    if (!initialize_donor_block_memory(
+            block, tls_template, zero_fill, StaticTlsSlotBank::instance().slot_block_bytes(slot.slot_index))) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState,
+            "guest static-TLS block does not fit its host donor block"));
+    }
 
     t_fast_tls_cache.slots[slot.slot_index] = ThreadFastTlsCache::SlotTag{
         .loader = this,
@@ -1511,18 +1575,39 @@ core::Status ModuleLoader::ensure_current_thread_tls(ModuleHandle handle) noexce
         }
     }
 
-    // Dispatch DLL_THREAD_ATTACH callbacks in forward order strictly outside mutex_.
+    // Dispatch DLL_THREAD_ATTACH (or the deferred DLL_PROCESS_ATTACH) callbacks in forward order
+    // strictly outside mutex_.
     void* const dll_base = host_base.as_ptr();
+    std::uint32_t invoked = 0;
+    auto record_process_attach = [&]() noexcept {
+        if (!process_attach) {
+            return;
+        }
+        std::scoped_lock lock(mutex_);
+        if (const auto it = modules_.find(handle.value()); it != modules_.end()) {
+            it->second.process_attach_callbacks_run = invoked;
+            it->second.process_attach_host_thread_id = GetCurrentThreadId();
+        }
+    };
     for (void* cb : tls_callbacks) {
+        ++invoked;
         const TlsCallbackInvokeResult cb_res = StaticTlsSlotBank::invoke_callback_seh_guarded(
-            cb, dll_base, kTlsReasonThreadAttach);
+            cb, dll_base, process_attach ? kTlsReasonProcessAttach : kTlsReasonThreadAttach);
+        if (cb_res.ended) {
+            // X4: the callback ended the thread under a guest-callback anchor (an exit path or a
+            // cancellation point): no further callback runs; the caller ends the thread (it armed the anchor).
+            break;
+        }
         if (cb_res.faulted) {
+            record_process_attach();
             return std::unexpected(core::Error::make(
                 core::ErrorCategory::InvalidState,
-                "guest static-TLS DLL_THREAD_ATTACH callback faulted",
+                process_attach ? "guest static-TLS DLL_PROCESS_ATTACH callback faulted"
+                               : "guest static-TLS DLL_THREAD_ATTACH callback faulted",
                 cb_res.seh_exception_code));
         }
     }
+    record_process_attach();
 
     return core::Status{};
 }
@@ -1564,9 +1649,18 @@ void ModuleLoader::notify_current_thread_exit() noexcept {
         }
 
         void* const dll_base = host_base.as_ptr();
-        for (auto it = callbacks.rbegin(); it != callbacks.rend(); ++it) {
-            (void)StaticTlsSlotBank::invoke_callback_seh_guarded(
-                *it, dll_base, kTlsReasonThreadDetach);
+        // Table order, as the Windows loader does for every notification (measured).
+        for (void* cb : callbacks) {
+            const TlsCallbackInvokeResult cb_res = StaticTlsSlotBank::invoke_callback_seh_guarded(
+                cb, dll_base, kTlsReasonThreadDetach);
+            if (cb_res.ended) {
+                break;  // X4: the thread ended inside its exit phase (guest-callback anchor): nothing more runs
+            }
+            if (cb_res.faulted) {
+                // Swallowed, as by the Windows loader (the thread and the process carry on).
+                note_detach_callback_fault(entry.handle, cb_res.seh_exception_code);
+                break;
+            }
         }
     };
 
@@ -1602,6 +1696,93 @@ void ModuleLoader::notify_current_thread_exit() noexcept {
     for (const auto& entry : to_detach) {
         detach_one(entry);
     }
+}
+
+void ModuleLoader::note_detach_callback_fault(ModuleHandle handle, std::uint32_t code) noexcept {
+    std::scoped_lock lock(mutex_);
+    if (const auto it = modules_.find(handle.value()); it != modules_.end()) {
+        if (it->second.detach_callback_faults++ == 0u) {
+            it->second.first_detach_callback_fault_code = code;
+        }
+    }
+}
+
+void ModuleLoader::discard_current_thread_exit() noexcept {
+    for (auto& tag : t_fast_tls_cache.slots) {
+        if (tag.loader == this) {
+            tag = ThreadFastTlsCache::SlotTag{};
+        }
+    }
+    if (g_fls_index == FLS_OUT_OF_INDEXES) {
+        return;
+    }
+    auto* fls_list = static_cast<ThreadFlsDetachList*>(FlsGetValue(g_fls_index));
+    if (fls_list == nullptr) {
+        return;
+    }
+    std::erase_if(fls_list->entries, [this](const AttachedTlsModule& e) noexcept { return e.loader == this; });
+}
+
+TlsCallbackReport ModuleLoader::run_process_detach_on_current_thread(ModuleHandle handle) noexcept {
+    TlsCallbackReport report{};
+    if (!handle.is_valid()) {
+        return report;
+    }
+    core::HostVirtAddr host_base{0};
+    std::vector<void*> callbacks{};
+    {
+        std::scoped_lock lock(mutex_);
+        const auto it = modules_.find(handle.value());
+        if (it == modules_.end()) {
+            return report;
+        }
+        LoadedModuleRecord& rec = it->second;
+        if (!rec.has_static_tls || !rec.defer_process_tls_callbacks || !rec.process_attach_started ||
+            rec.process_detach_started || !rec.va_handle.is_valid()) {
+            return report;
+        }
+        rec.process_detach_started = true;
+        host_base = rec.actual_host_base;
+        try {
+            callbacks = rec.tls_callbacks;
+        } catch (...) {
+            return report;
+        }
+    }
+
+    // The exiting thread receives DLL_PROCESS_DETACH only: drop its DLL_THREAD_DETACH entry.
+    if (g_fls_index != FLS_OUT_OF_INDEXES) {
+        if (auto* fls_list = static_cast<ThreadFlsDetachList*>(FlsGetValue(g_fls_index)); fls_list != nullptr) {
+            std::erase_if(fls_list->entries, [this, handle](const AttachedTlsModule& e) noexcept {
+                return e.loader == this && e.handle == handle;
+            });
+        }
+    }
+
+    void* const dll_base = host_base.as_ptr();
+    // Table order, as the Windows loader does for every notification (measured).
+    for (void* cb : callbacks) {
+        ++report.invoked;
+        const TlsCallbackInvokeResult cb_res =
+            StaticTlsSlotBank::invoke_callback_seh_guarded(cb, dll_base, kTlsReasonProcessDetach);
+        if (cb_res.ended) {
+            break;  // X4: only when the caller armed the guest-callback anchor
+        }
+        if (cb_res.faulted) {
+            report.faulted = true;
+            report.seh_exception_code = cb_res.seh_exception_code;
+            note_detach_callback_fault(handle, cb_res.seh_exception_code);
+            break;
+        }
+    }
+    {
+        std::scoped_lock lock(mutex_);
+        if (const auto it = modules_.find(handle.value()); it != modules_.end()) {
+            it->second.process_detach_callbacks_run = report.invoked;
+            it->second.process_detach_host_thread_id = GetCurrentThreadId();
+        }
+    }
+    return report;
 }
 
 core::Result<ModuleExecutionLease> ModuleLoader::acquire_execution_lease(

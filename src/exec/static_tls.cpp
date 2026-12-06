@@ -12,10 +12,16 @@
 #endif
 #include <Windows.h>
 
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#if defined(__SANITIZE_ADDRESS__)
+extern "C" void __asan_handle_no_return(void);
+#endif
 
 namespace pz::exec {
 
@@ -44,6 +50,46 @@ TlsCallbackInvokeResult invoke_tls_callback_seh_raw(
     return result;
 }
 
+// ---- Guest-callback anchor (X4; see static_tls.hpp) ------------------------------------------------------------
+struct alignas(16) CallbackAnchor {
+    CONTEXT context;
+    volatile LONG taken;
+};
+
+thread_local CallbackAnchor* t_callback_anchor = nullptr;
+thread_local bool t_callback_armed = false;
+thread_local bool t_callback_ended = false;
+thread_local std::uint64_t t_callback_end_code = 0u;
+thread_local ExitOwnerCallbackRunner t_exit_owner_runner = nullptr;  // X8 follow-up (see static_tls.hpp)
+
+// Pure POD function (C2712-safe). After RtlCaptureContext returns a second time (restored by
+// end_anchored_guest_callback), only thread-local state is read.
+__declspec(noinline) bool run_callback_anchor_pod(void (*fn)(void*) noexcept, void* arg, CallbackAnchor* anchor) noexcept {
+    anchor->taken = 0;
+    t_callback_anchor = anchor;
+    RtlCaptureContext(&t_callback_anchor->context);
+    CallbackAnchor* const resumed = t_callback_anchor;
+    if (resumed != nullptr && resumed->taken != 0) {
+        t_callback_anchor = nullptr;
+        return true;
+    }
+    fn(arg);
+    t_callback_anchor = nullptr;
+    return false;
+}
+
+struct TlsCallbackCall {
+    void* callback_fn;
+    void* dll_handle;
+    std::uint32_t reason;
+    TlsCallbackInvokeResult result;
+};
+
+void tls_callback_call(void* p) noexcept {
+    auto* const c = static_cast<TlsCallbackCall*>(p);
+    c->result = invoke_tls_callback_seh_raw(c->callback_fn, c->dll_handle, c->reason);
+}
+
 [[nodiscard]] std::filesystem::path current_executable_directory() noexcept {
     try {
         std::wstring buf(512, L'\0');
@@ -65,6 +111,45 @@ TlsCallbackInvokeResult invoke_tls_callback_seh_raw(
     } catch (...) {
         return {};
     }
+}
+
+// Per-thread TLS block size of a loaded donor DLL, read from the donor's own IMAGE_TLS_DIRECTORY64
+// exactly as the Windows loader sizes the block: (EndAddressOfRawData - StartAddressOfRawData) +
+// SizeOfZeroFill. Reads only the donor's mapped PE headers (documented structures, no TEB access).
+// Returns 0 when the headers or the directory are malformed.
+[[nodiscard]] std::uint64_t donor_tls_block_bytes(HMODULE mod) noexcept {
+    const auto* const base = reinterpret_cast<const unsigned char*>(mod);
+    if (base == nullptr) {
+        return 0;
+    }
+    IMAGE_DOS_HEADER dos{};
+    std::memcpy(&dos, base, sizeof(dos));
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0) {
+        return 0;
+    }
+    IMAGE_NT_HEADERS64 nt{};
+    std::memcpy(&nt, base + dos.e_lfanew, sizeof(nt));
+    if (nt.Signature != IMAGE_NT_SIGNATURE ||
+        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt.OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_TLS) {
+        return 0;
+    }
+    const IMAGE_DATA_DIRECTORY dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+    const std::uint64_t image_size = nt.OptionalHeader.SizeOfImage;
+    if (dir.VirtualAddress == 0u || dir.Size < sizeof(IMAGE_TLS_DIRECTORY64) ||
+        static_cast<std::uint64_t>(dir.VirtualAddress) + sizeof(IMAGE_TLS_DIRECTORY64) > image_size) {
+        return 0;
+    }
+    IMAGE_TLS_DIRECTORY64 tls{};
+    std::memcpy(&tls, base + dir.VirtualAddress, sizeof(tls));
+    if (tls.EndAddressOfRawData < tls.StartAddressOfRawData) {
+        return 0;
+    }
+    const std::uint64_t raw = tls.EndAddressOfRawData - tls.StartAddressOfRawData;
+    if (raw > image_size) {
+        return 0;
+    }
+    return raw + static_cast<std::uint64_t>(tls.SizeOfZeroFill);
 }
 
 template <typename FnPtr>
@@ -207,9 +292,21 @@ core::Status StaticTlsSlotBank::ensure_initialized() noexcept {
                 "host static-TLS donor .tls offset-0 alignment/sentinel verification failed"));
         }
 
+        // ADR-060 item 2: the host zeroes the donor block beyond each guest module's own block, so
+        // it must know the block's exact size. It must hold the 64 KiB storage array in full.
+        const std::uint64_t block_bytes = donor_tls_block_bytes(mod);
+        if (block_bytes < static_cast<std::uint64_t>(storage_off) + kStaticTlsMaxTemplateBytes ||
+            block_bytes < kStaticTlsMaxTemplateBytes ||
+            block_bytes > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+            return std::unexpected(core::Error::make(
+                core::ErrorCategory::InvalidState,
+                "host static-TLS donor TLS directory does not describe a >= 64 KiB per-thread block"));
+        }
+
         slots_[i].hmodule = static_cast<void*>(mod);
         slots_[i].get_index = fn_idx;
         slots_[i].get_block = fn_blk;
+        slots_[i].block_bytes = block_bytes;
         slots_[i].os_tls_index = fn_idx();
         slots_[i].generation = 1ULL;
         slots_[i].leased = false;
@@ -270,6 +367,25 @@ void* StaticTlsSlotBank::current_thread_block(std::uint32_t slot_index) const no
     return (fn != nullptr) ? fn() : nullptr;
 }
 
+std::uint64_t StaticTlsSlotBank::slot_block_bytes(std::uint32_t slot_index) const noexcept {
+    if (slot_index >= kStaticTlsDonorSlotCount) {
+        return 0;
+    }
+    // Immutable once initialized (written before the slot can be leased, under mutex_).
+    return slots_[slot_index].block_bytes;
+}
+
+std::optional<std::uint32_t> StaticTlsSlotBank::slot_index_for_os_tls_index(
+    std::uint32_t os_tls_index) const noexcept {
+    std::scoped_lock lock(mutex_);
+    for (std::uint32_t i = 0; i < kStaticTlsDonorSlotCount; ++i) {
+        if (slots_[i].hmodule != nullptr && slots_[i].os_tls_index == os_tls_index) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
 std::uint32_t StaticTlsSlotBank::leased_slot_count() const noexcept {
     std::scoped_lock lock(mutex_);
     std::uint32_t count = 0;
@@ -294,7 +410,72 @@ TlsCallbackInvokeResult StaticTlsSlotBank::invoke_callback_seh_guarded(
     void* callback_fn,
     void* dll_handle,
     std::uint32_t reason) noexcept {
-    return invoke_tls_callback_seh_raw(callback_fn, dll_handle, reason);
+    TlsCallbackCall call{callback_fn, dll_handle, reason, {}};
+    if (run_anchored_guest_callback(&tls_callback_call, &call)) {
+        TlsCallbackInvokeResult ended{};
+        ended.ended = true;
+        return ended;
+    }
+    return call.result;
+}
+
+void arm_guest_callback_anchor(bool armed) noexcept {
+    t_callback_armed = armed;
+    if (armed) {
+        t_callback_ended = false;
+        t_callback_end_code = 0u;
+    }
+}
+
+bool guest_callback_anchor_active() noexcept {
+    return t_callback_anchor != nullptr;
+}
+
+std::uintptr_t guest_callback_anchor_stack_pointer() noexcept {
+    return t_callback_anchor != nullptr ? static_cast<std::uintptr_t>(t_callback_anchor->context.Rsp) : 0u;
+}
+
+void end_anchored_guest_callback(std::uint64_t exit_code) noexcept {
+    CallbackAnchor* const anchor = t_callback_anchor;
+    if (anchor == nullptr) {
+        std::abort();  // precondition violated: no anchored callback runs on this thread
+    }
+    t_callback_ended = true;
+    t_callback_end_code = exit_code;
+    anchor->taken = 1;
+#if defined(__SANITIZE_ADDRESS__)
+    // As for the ADR-055 anchor: the abandoned frames' redzones are unpoisoned before the jump.
+    __asan_handle_no_return();
+#endif
+    RtlRestoreContext(&anchor->context, nullptr);
+    std::abort();  // unreachable
+}
+
+bool guest_callback_ended() noexcept {
+    return t_callback_ended;
+}
+
+std::uint64_t guest_callback_end_code() noexcept {
+    return t_callback_end_code;
+}
+
+void set_exit_owner_callback_runner(ExitOwnerCallbackRunner runner) noexcept {
+    t_exit_owner_runner = runner;
+}
+
+bool run_anchored_guest_callback(void (*fn)(void*) noexcept, void* arg) noexcept {
+    if (!t_callback_armed && t_exit_owner_runner != nullptr) {
+        return t_exit_owner_runner(fn, arg);  // the exit owner's callback phase (the runner's anchor applies)
+    }
+    if (!t_callback_armed || t_callback_anchor != nullptr) {
+        fn(arg);  // not armed, or nested inside an anchored callback (whose anchor applies)
+        return false;
+    }
+    if (t_callback_ended) {
+        return true;  // the armed phase was cut short: no further guest callback runs in it
+    }
+    CallbackAnchor anchor{};
+    return run_callback_anchor_pod(fn, arg, &anchor);
 }
 
 }  // namespace pz::exec

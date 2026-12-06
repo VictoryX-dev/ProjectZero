@@ -128,6 +128,21 @@ private:
     std::unique_ptr<Impl, ImplDeleter> impl_{nullptr};
 };
 
+// Validates a DXIL container with the real validator (dxil.dll IDxcValidator) and signs it:
+// the validator is run with DxcValidatorFlags_InPlaceEdit on a private copy of `container`,
+// which then carries the digest the validator computed. Nothing is computed here: a container
+// the validator refuses, or an environment without dxil.dll, yields an error and no bytes (no
+// fallback digest). `refusal_text`, when given, receives the validator's own error text (or the
+// reason the validator could not run), which core::Error cannot carry (its message is
+// non-owning).
+[[nodiscard]] core::Result<std::vector<std::byte>> validate_and_sign_dxil_container(
+    std::span<const std::byte> container,
+    std::string* refusal_text = nullptr) noexcept;
+
+// Test seam: makes validate_and_sign_dxil_container behave as if dxil.dll could not be loaded
+// (process-wide; the ingestor itself is unaffected). Never set outside tests.
+void set_dxil_signing_unavailable_for_testing(bool unavailable) noexcept;
+
 // Reconstructs canonical RootSignatureDesc + GraphicsPipelineDesc/ComputePipelineDesc directly
 // from externally ingested DXIL artifacts (auto-enabling SM 6.6 dynamic heap indexing flags).
 [[nodiscard]] core::Result<ReconstructedGraphicsPipeline> reconstruct_graphics_from_dxil(

@@ -1,0 +1,18 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Import library definition for the console memory guest. xmem.dll exists on the console only;
+; no DLL is built from this file.
+LIBRARY xmem
+EXPORTS
+    XMemAlloc
+    XMemFree
+    XMemAllocDefault
+    XMemFreeDefault
+    XMemIsToolsMemAvailable
+    XMemVirtualAlloc
+    XMemVirtualQuery
+    XMemGetWorkingSetStatistics
+    XMemTransferMemory
+    XMemAllocatePhysicalPages
+    XMemFreePhysicalPages
+    XMemMapPhysicalPages
+    XMemMapPhysicalPagesScatter

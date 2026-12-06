@@ -9,14 +9,14 @@
 <h3 align="center">Built from zero. Engineered for native execution. Designed for correctness, compatibility and performance.</h3>
 
 <p align="center">
-  <em>The architecture is complete. The real challenge begins.</em>
+  <em>The architecture is complete. The real challenge begins. Now: application-driven compatibility.</em>
 </p>
 
 <p align="center">
   <a href="https://github.com/VictoryX-dev/ProjectZero/actions/workflows/ci.yml"><img alt="CI — Windows x64 MSVC" src="https://github.com/VictoryX-dev/ProjectZero/actions/workflows/ci.yml/badge.svg" /></a>
   <img alt="Phase I: 10 / 10 Milestones Complete" src="https://img.shields.io/badge/Phase%20I-10%20%2F%2010%20Milestones-8B5CF6?style=flat-square&labelColor=09090B" />
-  <img alt="CTest: 114 Cases" src="https://img.shields.io/badge/CTest-114%20Cases-A78BFA?style=flat-square&labelColor=09090B" />
-  <img alt="Status: v0.10.0-dxr-complete" src="https://img.shields.io/badge/Status-v0.10.0--dxr--complete-8B5CF6?style=flat-square&labelColor=09090B" />
+  <img alt="Pre-release: v0.11.0-boot-candidate.2" src="https://img.shields.io/badge/Pre--release-v0.11.0--boot--candidate.2-A78BFA?style=flat-square&labelColor=09090B" />
+  <img alt="Latest verified milestone: v0.10.0-dxr-complete" src="https://img.shields.io/badge/Verified-v0.10.0--dxr--complete-8B5CF6?style=flat-square&labelColor=09090B" />
   <img alt="C++23" src="https://img.shields.io/badge/C%2B%2B-23-8B5CF6?style=flat-square&labelColor=09090B" />
   <img alt="Platform: Windows x86-64" src="https://img.shields.io/badge/Platform-Windows%20x86--64-8B5CF6?style=flat-square&labelColor=09090B" />
   <img alt="Graphics: Direct3D 12" src="https://img.shields.io/badge/Graphics-Direct3D%2012-A78BFA?style=flat-square&labelColor=09090B" />
@@ -27,47 +27,65 @@
 
 Project Zero is an experimental C++23 compatibility runtime for Windows x86-64, built from first principles around explicit memory ownership, native x86-64 execution, deterministic synchronization, and modern Direct3D 12 graphics.
 
-With **Milestone 10 (`v0.10.0-dxr-complete`)**, **all 10 milestones of the original architectural roadmap are complete** (Phase I). That means the foundational runtime architecture has been built and verified on desktop hardware. It does **not** mean retail Xbox games run: Phase II is real-world compatibility engineering (see [Phase II](#phase-ii--real-world-compatibility-engineering)).
+## Where the project is today
 
-Milestone 10 adds hardware raytracing and the advanced D3D12 feature set on top of the Milestone 9 external-binary baseline:
+> [!IMPORTANT]
+> **`v0.11.0-boot-candidate.2` is a pre-release development checkpoint, not a playable release.** It is the second *application-boot candidate* (an earlier freeze, `.1`, was superseded before publication and has no release): a frozen state for application-driven compatibility work. **No authorized console application has been run on it**, and nothing here claims compatibility with any commercial title. Everything below is proven on the project's own probe guests only.
 
-- **Production DXR 1.0 and 1.1:** `RaytracingManager` implements BLAS/TLAS lifecycle with dynamic updates, two-phase fence-gated BLAS compaction (`49.5%` size reduction in the 20,000-triangle benchmark), validated shader binding tables (`64 B` table base / `32 B` record stride), `DispatchRays`, and inline `RayQuery`.
-- **Mesh & Amplification Shaders:** `as_6_5` / `ms_6_5` pipelines with `DispatchMesh`.
-- **Variable Rate Shading, Sampler Feedback & Enhanced Barriers:** Tier-1/Tier-2 VRS, capability-gated Sampler Feedback, and native `ID3D12GraphicsCommandList7` Enhanced Barriers.
-- **Standard External DXIL & SM 6.6 Bindless:** Builds on Milestone 9's validated ingestion of standard precompiled DXIL and SM 6.6 `ResourceDescriptorHeap[]` indexing. This is **standard Windows DXIL only** and does not establish proprietary console shader compatibility.
-- **Native Execution & Memory Architecture:** PE32+ loading under strict W^X, budgeted Win32/UCRT shims, Series S / Series X budget profiles (`7.6 GB` / `13.5 GB`), and six verified CPU/GPU coherency classes.
-- **Audio, Controller & Storage:** `48 kHz` spatial/multichannel audio with clean-room `IMA-ADPCM`, `XInput1_4`, and atomic CRC-verified saves.
-- **Structured Compatibility Diagnostics:** A `53`-entry, machine-queryable compatibility matrix and categorized `CompatibilityDiagnostics` export.
-- **Read-Only Binary Audit & In-Tree Standalone Sample:** Two existing third-party host D3D12 tools (`dxcapsviewer.exe`, `d3dconfig.exe`) were **audited read-only and never executed** (identical SHA-256 before and after), recording which Windows GUI/console DLL imports are still unimplemented. Separately, **an in-tree standalone Win32 D3D12 sample built without Project Zero headers** (`standalone_win32_d3d12_app.exe`, written for this project) was **executed**, producing bit-identical GPU checksums natively and under Project Zero. No third-party application has been executed by Project Zero, and no CRT-linked application ran in M10.
-- **114-Case 4-Config Verification:** **114 distinct CTest entries** / **2,280 repeated executions** (`5×` across `Release`, `Debug`, `RelWithDebInfo`, and `ASan`) passed with `0` warnings/errors; **7 / 7** differential rendering passes were bit-exact (`max_diff = 0`, `0` fallback PSOs).
+| | |
+| :--- | :--- |
+| **Latest verified milestone** | **Milestone 10, `v0.10.0-dxr-complete`**: Phase I (the original 10-milestone architecture) is complete and independently verified ([release](https://github.com/VictoryX-dev/ProjectZero/releases/tag/v0.10.0-dxr-complete)). |
+| **Current pre-release** | **`v0.11.0-boot-candidate.2`**: Milestone 11-A guest process runtime (an **unverified** development checkpoint, see its [report](docs/verification/milestone-11a-verification.md)), a console runtime provider, ownership-aware memory coherency, a dedicated launcher, a performance overlay and an input system. |
+| **What changes now** | The project is **transitioning from foundational development to application-driven compatibility testing** ([`ADR-063`](docs/architecture/decisions.md)). Work is driven by one authorized, unencrypted application at a time, resolving blockers in the order they occur: first rendered frame, interactive execution and stability first, measured performance afterwards. No new milestone, rewrite or broad compatibility expansion is planned. |
 
-> **All figures are from synthetic test workloads on one development machine** (AMD Ryzen 9 9950X3D + AMD Radeon RX 9070 XT). They are not commercial game performance and do not predict it.
+### What the candidate adds on top of Milestone 10
 
----
-
-## Visual Showcase (Hardware-Rendered Milestone 10 Captures)
-
-Captured natively on **AMD Radeon RX 9070 XT** hardware via lossless PNG export from the project's own synthetic test scenes. No mockups or post-processing edits, and no game content.
-
-<p align="center">
-  <img src="docs/screenshots/m10_dxr_mesh_differential_triptych.png" alt="Milestone 10 three-panel differential: Project Zero DXR, mesh shader and VRS output, independent native D3D12 reference, and an all-zero difference heatmap" width="100%" />
-</p>
-<p align="center">
-  <em><strong>DXR / Mesh / VRS Differential Triptych:</strong> Project Zero output (DXR 1.0 reflections, DXR 1.1 <code>RayQuery</code> shadows, <code>as_6_5</code>/<code>ms_6_5</code> meshlets, Tier-2 VRS rings with Enhanced Barriers) | independent native D3D12 reference | zero-diff heatmap. <strong>7 / 7</strong> passes bit-exact (<code>max_diff = 0</code>, <code>0</code> fallback PSOs).</em>
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/m10_integrated_flagship_dxr_1440p.png" alt="Milestone 10 2560x1440 four-quadrant integrated synthetic render showing DXR reflections, RayQuery shadows and procedural mesh-shader meshlets" width="100%" />
-</p>
-<p align="center">
-  <em><strong>Integrated Synthetic Flagship (2560×1440):</strong> four-quadrant render of the project's synthetic DXR scene (DXR 1.0 reflections, DXR 1.1 <code>RayQuery</code> hard shadows, and 16 procedural <code>DispatchMesh</code> meshlets). It is a runtime test scene, not game content.</em>
-</p>
-
-> Preserved hardware-rendered captures from earlier milestones: **Milestone 9** ([`M9 Differential`](docs/screenshots/m9_external_sm66_bindless_diff.png) · [`M9 External-Style App`](docs/screenshots/m9_external_untailored_app_1440p.png)), **Milestone 8** ([`M8 Differential Triptych`](docs/screenshots/m8_differential_guest_vs_native.png) · [`M8 Multi-Module Series X`](docs/screenshots/m8_complex_app_multigb_series_x.png) · [`M8 Benchmarks`](docs/benchmarks/milestone-8-compat-memory-benchmarks.md)), **Milestone 7** ([`Series X 1440p`](docs/screenshots/m7_heavy_scene_series_x_1440p.png) · [`Series S Residency Pressure`](docs/screenshots/m7_heavy_scene_series_s_residency_pressure.png) · [`M7 Benchmarks`](docs/benchmarks/milestone-7-scale-benchmarks.md)), and **Milestone 6** ([`1080p Steady`](docs/screenshots/m6_synthetic_scene_1080p_steady.png) · [`1440p Indirect`](docs/screenshots/m6_synthetic_scene_1440p_indirect.png) · [`Streaming Fallback`](docs/screenshots/m6_synthetic_scene_streaming_fallback_vs_mip.png) · [`M6 Benchmarks`](docs/benchmarks/milestone-6-execution-benchmarks.md)).
+- **Guest process runtime (Milestone 11-A, unverified checkpoint):** a dedicated guest main thread with per-guest startup/exit state, a virtual package root over the sandboxed file system, modular ABI providers whose every import is recorded as `Interposed`, `HostForwarded` or `Rejected` in an import ledger, and a **guest-private instance of the Microsoft C/C++ runtime** (`ADR-062`). Progressive application gates `G1`-`G7` produce evidence, diagnostics and exit codes.
+- **Console runtime provider (`ADR-064`):** console runtime modules exist as *provider modules*: no host DLL stands behind them, and every entry point a title looks up that is not implemented is a recorded, explicit refusal. That refusal list *is* the work list for an application. No desktop D3D12 device is ever handed out in place of a console device.
+- **Console graphics path:** console command queue/list layouts (older and newer), command signatures and `ExecuteIndirect`, query heaps, console shader container handling, and render-target / depth / UAV textures at title addresses.
+- **Ownership-aware texture coherency:** see [below](#ownership-aware-memory-coherency).
+- **Input system:** a `gameinput` provider fed by the host's XInput controllers, with trigger/stick dead zones, button remapping and vibration strength applied by the runtime.
+- **Performance overlay:** in-game panel installed through a present hook, with `Minimal`, `Detailed` and `Developer` modes (FPS, frame time, lows, frame-time graph, GPU/CPU/VRAM/RAM, metric sources), a quick-settings menu and controller navigation.
+- **Dedicated launcher:** a Tauri + React desktop application (library, settings, controllers, diagnostics) over a schema-validated shared configuration. A run made with explicitly supplied diagnostic parameters is shown as **Diagnostic**, never as a verified pass.
 
 ---
 
-## Architecture Overview
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph UI["User-facing"]
+        LA["Launcher<br/>Tauri + React<br/>library · settings · controllers · diagnostics"]
+        CFG[("Shared configuration<br/>JSON Schema validated")]
+    end
+    subgraph HOST["Host process (pz)"]
+        RUN["Runner / gate runner<br/>G1–G7 evidence, run_classification"]
+        GP["Guest process runtime<br/>PE32+ loader · guest-private C/C++ runtime<br/>import ledger · W^X"]
+        PR["ABI providers<br/>Win32 · window · DXGI/D3D12 · console runtime modules"]
+        CO["Ownership-aware coherency<br/>write watch · claims · fences"]
+        OV["Overlay<br/>present hook"]
+        IN["Input<br/>XInput → gameinput provider"]
+    end
+    GPU[("Host D3D12 device<br/>DXR · mesh · VRS · barriers")]
+    REP["Gate report<br/>+ diagnostics"]
+
+    LA --> CFG --> RUN
+    RUN --> GP --> PR
+    PR --> CO --> GPU
+    PR --> OV --> GPU
+    IN --> PR
+    RUN --> REP --> LA
+
+    classDef impl fill:#1E1B4B,stroke:#8B5CF6,stroke-width:2px,color:#FAFAFA;
+    classDef cand fill:#27272A,stroke:#A78BFA,stroke-width:2px,color:#FAFAFA;
+    class GPU impl;
+    class LA,CFG,RUN,GP,PR,CO,OV,IN,REP cand;
+```
+
+**Legend:** violet-bordered boxes are part of the **unverified `v0.11.0-boot-candidate.2` checkpoint**; the host D3D12 foundation underneath (memory, native execution, kernel services, D3D12 graphics, DXR) is the verified Milestone 1-10 architecture. The layered view of that foundation follows.
+
+<details>
+<summary><strong>Layered foundation (verified, Milestones 1-10)</strong></summary>
 
 ```mermaid
 flowchart TD
@@ -109,9 +127,112 @@ flowchart TD
 
 **Legend:** **Purple solid (`#8B5CF6`)** = Implemented (Verified M1–M10) · **Violet solid (`#A78BFA`)** = Partial / Open Boundary (Class 7 Coherency, Console-Specific OS/GPU ABI) · **Muted dashed (`#52525B`)** = Planned.
 
+</details>
+
 ---
 
-## Verified Engineering Results (M10 Benchmarks & Endurance)
+## Ownership-Aware Memory Coherency
+
+A console title keeps its textures in its own memory and may write them with the CPU at any time, while the GPU samples and renders into them. Project Zero tracks **who owns each subresource** instead of copying everything every frame:
+
+```mermaid
+stateDiagram-v2
+    [*] --> CpuOwned
+    CpuOwned --> CpuDirty: CPU write seen<br/>(write-watch harvest)
+    CpuDirty --> Synchronised: uploaded once, before a<br/>submission that reads it
+    Synchronised --> CpuDirty: CPU writes again
+    Synchronised --> GpuOwned: a submission writes it<br/>(title pages made no-access,<br/>each page's own protection remembered)
+    CpuOwned --> GpuOwned: a submission writes it
+    GpuOwned --> CpuOwned: first CPU access (fault or explicit prepare):<br/>wait only for that subresource's fences,<br/>read back, restore protection
+```
+
+- **On demand, per subresource:** uploads happen once and only before a submission that reads the data; readbacks happen only when the CPU actually touches GPU-owned memory, and wait only for the fences of that subresource's writes.
+- **Backing-aware:** protection state is kept per *backing* page, so physical-page aliases are protected, released and synchronised together; a read of a texture that shares bytes with a GPU-owned texture first reads those bytes back.
+- **Claims:** while the runtime closes pages for the GPU, the title keeps seeing its own protection through `VirtualQuery`/`VirtualProtect`. Three documented residual windows remain (see [limitations](#transparency--limitations)).
+- **Write watch where it is available:** title reservations carry `MEM_WRITE_WATCH` and the runtime harvests written 4 KiB pages. Where memory cannot be watched (for example section views of physical pages) change detection falls back to hashing.
+
+**Measured (one development machine, `msvc-release`, recorded when the measurement was made; `ConsoleBench.TitleTextureChangeDetection`, enabled with `PZ_CONSOLE_BENCH=1`)** with 16 × 16 MiB = 256 MiB of title textures over 24 submissions, detection only:
+
+| Change detection | No writes | 8,192 pages written per frame | Notes |
+| :--- | ---: | ---: | :--- |
+| Hash every byte at each submission | 36.4 ms | 36.3 ms | cost independent of what changed |
+| **Write watch** | **0.25 ms** | **0.34 ms** (+0.37 µs per written page) | the approach the runtime uses where memory is watchable |
+| Page guards (measured only, not used) | 0.004 ms (+20.1 ms once to arm) | 3.5 ms (+1.5 µs per written page) | re-arm race not closed; cost measurement only |
+
+With two submitting threads and a writer thread the hashing path showed 60.9 ms per submission (max 73 ms) against 0.43 ms (max 0.72 ms) for write watch. A separate measurement found `before_submission` over synchronised, write-watched subresources costs about 67 µs at 2,000 and about 0.97 ms at 20,000 subresources, which is why per-list read tracking was not added.
+
+> These numbers compare approaches **inside Project Zero** on its own synthetic workload. They are not a comparison with any other runtime, not game performance, and have not been repeated on other hardware.
+
+---
+
+## How This Approach Differs From Existing Victory-Derived Runtimes
+
+Project Zero studies and credits the public [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) repository (GPL-3.0-or-later, studied at commit `22c60db`) and **adapts its general work** (the model of console modules, entry points, runtime areas, graphics objects, console texture layout tables, input mapping) to C++ with the source named in each adapted file ([`ADR-064`](docs/architecture/decisions.md)). The *architecture around* that work is different by design:
+
+| Topic | Project Zero | As described from the studied ReVIctory commit |
+| :--- | :--- | :--- |
+| **Process model** | The application runs as a **guest process inside a host process**, with a guest-private C/C++ runtime, a sandboxed virtual package root, W^X enforcement and a per-import disposition ledger. | ReVIctory's service layer assumes it owns the process (its own loader, file and memory overrides), which is why its Rust crates are not linked into this runtime. |
+| **Unimplemented interfaces** | Provider modules answer only what is implemented; **every miss is a recorded, explicit refusal** surfaced by gate `G4`. Nothing is silently substituted. | Not characterised here. |
+| **Texture change detection** | Ownership-aware coherency with write watch where available; hashing only where memory cannot be watched. | Memory that is not watched is hashed whole at each submission (as noted in the source comments of the adapted layout code). |
+| **Title-specific work** | None by policy (`ADR-052`): no load-time patches, recompiled title functions, cheats or per-title settings; fixes must be general and carry a regression test. | These are parts of ReVIctory that Project Zero deliberately does **not** take. |
+| **Evidence** | Application gates `G1`-`G7` with evidence, diagnostics, exit codes and a `run_classification`; diagnostic runs are never counted as passes. | Not characterised here. |
+
+**This is a statement of design differences, not of superiority.** There is no head-to-head benchmark or compatibility comparison, ReVIctory is described only as studied at the commit above and may have changed, and ReVIctory may support things Project Zero does not. Project Zero currently has *less* demonstrated application compatibility: none.
+
+---
+
+## Launcher, Overlay and Input
+
+- **Launcher** (`launcher/`): Tauri 2 + React 19 + TypeScript desktop application. Pages: Home, Games, Controllers, Diagnostics and settings. The configuration is validated against `schemas/pz-config.schema.json`; the TypeScript types are generated from the schema. **The launcher UI has not been exercised in a window**, so no launcher screenshots are published.
+- **Overlay** (`include/pz/overlay/`): `Minimal` / `Detailed` / `Developer` metric panels, a quick-settings menu (including a vibration row) and gamepad navigation, drawn through a present hook. **The overlay UI has not been exercised in a window.**
+- **Input** (`pz.abi.console` `gameinput` provider): reads the host's XInput controllers (indices 0-3), applies trigger and stick dead zones, button remapping and vibration strength. **No physical controller, keyboard or vibration hardware has been validated, and mouse readings are not served.**
+
+---
+
+## Visual Showcase (Latest Verified Milestone: Milestone 10)
+
+These are the genuine hardware captures of the latest *verified* milestone. There are no captures yet from the candidate's launcher, overlay or console path, and none will be fabricated. Captured natively on **AMD Radeon RX 9070 XT** hardware via lossless PNG export from the project's own synthetic test scenes. No mockups or post-processing edits, and no game content.
+
+<p align="center">
+  <img src="docs/screenshots/m10_dxr_mesh_differential_triptych.png" alt="Milestone 10 three-panel differential: Project Zero DXR, mesh shader and VRS output, independent native D3D12 reference, and an all-zero difference heatmap" width="100%" />
+</p>
+<p align="center">
+  <em><strong>DXR / Mesh / VRS Differential Triptych:</strong> Project Zero output (DXR 1.0 reflections, DXR 1.1 <code>RayQuery</code> shadows, <code>as_6_5</code>/<code>ms_6_5</code> meshlets, Tier-2 VRS rings with Enhanced Barriers) | independent native D3D12 reference | zero-diff heatmap. <strong>7 / 7</strong> passes bit-exact (<code>max_diff = 0</code>, <code>0</code> fallback PSOs).</em>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/m10_integrated_flagship_dxr_1440p.png" alt="Milestone 10 2560x1440 four-quadrant integrated synthetic render showing DXR reflections, RayQuery shadows and procedural mesh-shader meshlets" width="100%" />
+</p>
+<p align="center">
+  <em><strong>Integrated Synthetic Flagship (2560×1440):</strong> four-quadrant render of the project's synthetic DXR scene (DXR 1.0 reflections, DXR 1.1 <code>RayQuery</code> hard shadows, and 16 procedural <code>DispatchMesh</code> meshlets). It is a runtime test scene, not game content.</em>
+</p>
+
+> Preserved hardware-rendered captures from earlier milestones: **Milestone 9** ([`M9 Differential`](docs/screenshots/m9_external_sm66_bindless_diff.png) · [`M9 External-Style App`](docs/screenshots/m9_external_untailored_app_1440p.png)), **Milestone 8** ([`M8 Differential Triptych`](docs/screenshots/m8_differential_guest_vs_native.png) · [`M8 Multi-Module Series X`](docs/screenshots/m8_complex_app_multigb_series_x.png) · [`M8 Benchmarks`](docs/benchmarks/milestone-8-compat-memory-benchmarks.md)), **Milestone 7** ([`Series X 1440p`](docs/screenshots/m7_heavy_scene_series_x_1440p.png) · [`Series S Residency Pressure`](docs/screenshots/m7_heavy_scene_series_s_residency_pressure.png) · [`M7 Benchmarks`](docs/benchmarks/milestone-7-scale-benchmarks.md)), and **Milestone 6** ([`1080p Steady`](docs/screenshots/m6_synthetic_scene_1080p_steady.png) · [`1440p Indirect`](docs/screenshots/m6_synthetic_scene_1440p_indirect.png) · [`Streaming Fallback`](docs/screenshots/m6_synthetic_scene_streaming_fallback_vs_mip.png) · [`M6 Benchmarks`](docs/benchmarks/milestone-6-execution-benchmarks.md)).
+
+
+---
+
+## Verified at the `v0.11.0-boot-candidate.1` baseline (targeted suites only, no full regression, not repeated for `.2`)
+
+`msvc-release`, Windows x86-64. These are **unit/integration suites against the project's own probe guests**; they are not evidence about any external application.
+
+| Suite | Result |
+| :--- | :--- |
+| Whole preset build | Builds |
+| Console | 167 passed (3 benchmarks skipped by design) |
+| Gate | 154 / 154 |
+| RuntimeConfig | 17 / 17 |
+| Overlay | 52 / 52 |
+| WindowProviderTest | 26 / 26 |
+| M11GuestProcess / M11WritableDrive / M11PrivateWin32 | 12 / 12 · 7 / 7 · 3 / 3 |
+| GuestMemoryObserver | 1 / 1 |
+| Launcher | `cargo test --lib` 13 passed; `tsc --noEmit` clean |
+
+Console and core suites ran at the parent commit; the final commit changed only the launcher, the settings schema and one gate test, and the affected suites were re-run on it. Milestone 11-A itself remains an **unverified development checkpoint**: independent verifier B has not approved and the final four-preset, gate and endurance runs were not made ([report](docs/verification/milestone-11a-verification.md)).
+
+---
+
+## Verified Engineering Results of the Latest Verified Milestone (M10 Benchmarks & Endurance)
 
 Measured on **AMD Ryzen 9 9950X3D** + **AMD Radeon RX 9070 XT** (Windows 11 Build 26300, MSVC `19.42.34436.0` Release, `/W4 /WX`, Windows SDK `10.0.22621.0`, **synthetic workloads only**). Sources: [M10 verification report](docs/verification/milestone-10-verification.md), [M10 benchmarks](docs/benchmarks/milestone-10-dxr-advanced-benchmarks.md), [endurance telemetry JSON](docs/benchmarks/milestone-10-integrated-dxr-endurance.json).
 
@@ -142,41 +263,37 @@ Measured on **AMD Ryzen 9 9950X3D** + **AMD Radeon RX 9070 XT** (Windows 11 Buil
 
 ---
 
-## Phase II — Real-World Compatibility Engineering
+## Phase II: Application-Driven Compatibility
 
-**The architecture is complete. The real challenge begins.**
+**The architecture is complete. The real challenge begins.** Phase I proved the foundations on desktop hardware with standard Windows binaries and synthetic scenes. Phase II is driven by **one authorized, unencrypted application at a time** ([`ADR-063`](docs/architecture/decisions.md)):
 
-Phase I proved that the foundations (memory, native execution, kernel services, D3D12 graphics, raytracing) work together on desktop hardware, using standard Windows binaries and synthetic scenes. Phase II shifts from building architecture to compatibility engineering: closing the gap between synthetic validation and real, authorized applications, then validating rendering correctness and, eventually, real-world performance.
+| Stage | Goal |
+| :--- | :--- |
+| **C0 Intake** | `pz_app_gate_runner --audit-only`: authorization gate `G1` and import ledger `G2`; nothing is executed. The list of missing modules and symbols is the work list. |
+| **C1 Initialization** | Implement only the imports and loader features the application demonstrably needs, until its initializers and entry point run (`G3`, `G4`). |
+| **C2 First valid rendered frame** | Gates `G5`-`G7`. |
+| **C3 Interactive execution** | Input, audio, a sustained frame loop. |
+| **C4 Stability and performance** | From measurements of that workload, after the above. |
 
-The direction below is taken from the [Post-M10 Readiness Assessment & Phase II Roadmap](docs/architecture/post-m10-readiness-and-roadmap.md). It is a plan, not a promise: scope and ordering may change, and no dates or gameplay commitments are made.
+The first hard dependency is outside the code base: an **authorized, unencrypted console build must be supplied by a rights holder**. Until then the console provider is exercised by in-tree probe guests, which prove the mechanism, not agreement with a real title. The inventory of known work (public GDK user-mode runtime, static-TLS scaling, DXBC ingestion, tessellation, HDR presentation) stays a demand-driven list, not a schedule: no dates, no gameplay commitments, no new milestone.
 
-- **Milestone 11:** Broader Win32 / GDK-style system DLL ABI layer (windowed/headless redirection, clean-room user-mode game-runtime surfaces for authorized unencrypted builds) and static-TLS / C++ runtime scaling.
-- **Milestone 12:** Bring-up of authorized, unencrypted D3D12 applications and engines (such as open-source samples) with no source modifications; legacy DXBC and tessellation-stage support where real engines need them; PSO pre-warming.
-- **Milestone 13:** Rendering fidelity (texture layouts, HDR presentation), audio DSP parity, and automated frame-by-frame regression comparison against real D3D12 renderers.
-- **Milestone 14:** Multi-vendor hardware validation (NVIDIA, AMD, Intel, including `8 GiB` VRAM systems) and multi-compiler CI including `clang-cl`.
-
-Standing invariants carry into Phase II: no retail-compatibility overclaims, no DRM or encrypted-container circumvention, Class 7 CPU/GPU aliasing stays rejected on discrete GPUs, no silent fallbacks, and no per-application hacks.
+Standing invariants: no retail-compatibility overclaims, no DRM or encrypted-container circumvention, no leaked or confidential material, Class 7 CPU/GPU aliasing rejected on discrete GPUs, no silent fallbacks, no per-application hacks. Details: [Post-M10 assessment](docs/architecture/post-m10-readiness-and-roadmap.md) and [development roadmap](docs/architecture/development-roadmap.md).
 
 ---
 
 ## Development Roadmap
 
-**Phase I — Foundational Architecture: 10 / 10 Complete**
+**Phase I: Foundational Architecture, 10 / 10 Complete (verified)**
 
-- [x] **Milestone 1: Foundation Zero** (`v0.1.0-foundation-zero`)
-- [x] **Milestone 2: Memory Core** (`v0.2.0-memory-core`)
-- [x] **Milestone 3: Native Execution & ABI** (`v0.3.0-native-execution`)
-- [x] **Milestone 4: Kernel Compatibility & Asynchronous I/O** (`v0.4.0-kernel-compatibility`)
-- [x] **Milestone 5: Direct3D 12 Graphics Foundation** (`v0.5.0-graphics-foundation`)
-- [x] **Milestone 6: Graphics Execution, Presentation & Frame Pacing** (`v0.6.0-graphics-execution`)
-- [x] **Milestone 7: Scale, Residency, Static TLS & Platform Services** (`v0.7.0-scale-compatibility`)
-- [x] **Milestone 8: Shader/Pipeline Translation, Differential Validation, Multi-Module Execution & Multi-GB Memory** (`v0.8.0-translation-compat`)
-- [x] **Milestone 9: External Precompiled DXIL, SM 6.6 Bindless, Tiled Resources, Delay-Load/Win32 Shims & Full-Budget Memory** (`v0.9.0-external-compat`)
-- [x] **Milestone 10: Integrated Hardware Raytracing (DXR), Mesh/VRS/Sampler Feedback/Enhanced Barriers & D3D12 Binary Audit** (`v0.10.0-dxr-complete`)
+- [x] **Milestones 1-10** (`v0.1.0-foundation-zero` through `v0.10.0-dxr-complete`; see the [releases](https://github.com/VictoryX-dev/ProjectZero/releases))
 
-**Phase II — Real-World Compatibility Engineering:** planned (Milestones 11–14 above); not started.
+**Phase II: Application-Driven Compatibility (in progress, not verified)**
 
-> *Ten completed architectural milestones do not mean retail game compatibility. Milestone progress measures verified runtime architecture, not commercial game coverage.*
+- [x] **Milestone 11-A guest process runtime**: unverified development checkpoint, frozen in `v0.11.0-boot-candidate.2` (pre-release)
+- [ ] **C0 intake of an authorized console application** (waiting on a rights-holder-supplied, unencrypted build)
+- [ ] **C1 initialization → C2 first rendered frame → C3 interactive execution → C4 stability and measured performance**
+
+> *Ten completed architectural milestones and a boot candidate do not mean retail game compatibility. Progress here measures verified runtime architecture, not commercial game coverage.*
 
 ---
 
@@ -184,6 +301,7 @@ Standing invariants carry into Phase II: no retail-compatibility overclaims, no 
 
 | Category | Key Documents |
 | :--- | :--- |
+| **Candidate / Milestone 11-A Docs** | [M11-A Spec](docs/architecture/milestone-11-guest-process-runtime-spec.md) · [M11-A Verification (unverified checkpoint)](docs/verification/milestone-11a-verification.md) · [M10 Architectural Approval](docs/verification/milestone-10-architectural-approval.md) · [M10 Test Classification](docs/verification/milestone-10-test-classification.md) · [**Release Provenance**](docs/verification/release-provenance.md) · [ADRs](docs/architecture/decisions.md) · [Config schema](schemas/pz-config.schema.json) |
 | **Milestone 10 Core Docs** | [**Post-M10 Readiness & Phase II Roadmap**](docs/architecture/post-m10-readiness-and-roadmap.md) · [M10 Spec](docs/architecture/milestone-10-dxr-advanced-gpu-spec.md) · [M10 Verification](docs/verification/milestone-10-verification.md) · [M10 Benchmarks](docs/benchmarks/milestone-10-dxr-advanced-benchmarks.md) · [M10 Endurance JSON](docs/benchmarks/milestone-10-integrated-dxr-endurance.json) · [Independent D3D12 Binary Audit (JSON)](docs/verification/m10-independent-d3d12-binary-audit.json) · [Compatibility Gaps (53-entry matrix)](docs/architecture/compatibility-gaps.md) |
 | **Architecture & Decisions** | [Overview](docs/architecture/overview.md) · [Subsystem Boundaries](docs/architecture/subsystem-boundaries.md) · [Memory Model](docs/architecture/memory-model.md) · [Concurrency Model](docs/architecture/concurrency-model.md) · [Graphics Model](docs/architecture/graphics-model.md) · [Roadmap](docs/architecture/development-roadmap.md) · [ADRs (`decisions.md`)](docs/architecture/decisions.md) · [External App Readiness (M9 baseline)](docs/architecture/application-compatibility-readiness.md) · [Retail-Readiness Blockers (M8-era audit)](docs/architecture/retail-readiness-blockers.md) |
 | **M1–M10 Specifications** | [M1](docs/architecture/foundation-zero-spec.md) · [M2](docs/architecture/milestone-2-memory-core-spec.md) · [M3](docs/architecture/milestone-3-native-execution-spec.md) · [M4](docs/architecture/milestone-4-kernel-spec.md) · [M5](docs/architecture/milestone-5-graphics-spec.md) · [M6](docs/architecture/milestone-6-graphics-execution-spec.md) · [M7](docs/architecture/milestone-7-scale-compatibility-spec.md) · [M8](docs/architecture/milestone-8-translation-compat-spec.md) · [M9](docs/architecture/milestone-9-external-compat-spec.md) · [M10](docs/architecture/milestone-10-dxr-advanced-gpu-spec.md) |
@@ -212,44 +330,60 @@ Run from a **Visual Studio 2022 x64 Native Tools** environment:
 cmake --preset msvc-release
 cmake --build --preset msvc-release
 
-# Full hardware validation (all 114 CTest entries — requires D3D12 GPU + Graphics Tools)
+# Test suites (many require a D3D12 GPU, Graphics Tools and a desktop session)
 ctest --preset msvc-release
 
-# CPU-only subset (78 CTest entries — suitable for GPU-less CI runners)
-ctest --preset msvc-release -E "^(Graphics|M6|M7Scale|M7ResidencyAndBudgetTest\.MultiHeap|M8(Shader|Formats|MultiGb)|M9(Dxil|FullBudget)|M10)"
-
-# GPU-dependent subset only (36 CTest entries)
-ctest --preset msvc-release -R "^(Graphics|M6|M7Scale|M7ResidencyAndBudgetTest\.MultiHeap|M8(Shader|Formats|MultiGb)|M9(Dxil|FullBudget)|M10)"
+# CPU-only subset used by CI on GPU-less runners: see the filter in .github/workflows/ci.yml
+# (at v0.10.0-dxr-complete: 114 CTest entries = 78 executed on CI + 36 deferred; the candidate adds suites)
 
 # Optional: build and run with AddressSanitizer enabled
 cmake --preset msvc-asan
 cmake --build --preset msvc-asan
 ctest --preset msvc-asan
 
-# Run Milestone 10 benchmarks & integrated DXR flagship runner (Release; requires DXR/Mesh-capable D3D12 GPU)
+# Latest verified milestone's benchmarks and DXR flagship runner (requires a DXR/Mesh-capable D3D12 GPU)
 .\build\msvc-release\pz_m10_benchmarks.exe
 .\build\msvc-release\pz_m10_flagship_runner.exe
 
-# Earlier milestone runners remain available, e.g.
-.\build\msvc-release\pz_m9_benchmarks.exe
-.\build\msvc-release\pz_m9_external_app_runner.exe
+# Opt-in console change-detection benchmark (candidate)
+$env:PZ_CONSOLE_BENCH = "1"
 ```
+
+### Launcher (candidate)
+
+Requires Node.js with npm and a Rust toolchain (stable, `rust-version` 1.80+); WebView2 on Windows.
+
+```powershell
+cd launcher
+npm ci
+npm run typecheck
+npm test
+cd src-tauri
+cargo test --lib
+```
+
+The generated TypeScript types come from `schemas/pz-config.schema.json` (`npm run schema:check`). The launcher is part of the unverified candidate and has not been exercised in a window.
 
 ---
 
 ## Transparency & Limitations
 
 > [!IMPORTANT]
-> 1. **Retail Xbox gameplay remains unsupported:** Project Zero does not boot or run commercial Xbox titles, firmware, or dashboard software. Completing Phase I does not mean 100% (or any specific percentage of) Xbox game compatibility.
-> 2. **Console-specific system-service and graphics ABI gaps remain:** Console/GDK system DLLs (`kernelx`, `xgameruntime`, `d3d12_x`), undocumented console texture layouts, `XMA2` audio, and other console-only interfaces deterministically fail closed with diagnostics. The independent binary audit also lists unimplemented desktop Windows imports (`USER32`, `GDI32`, `COMCTL32`, and others), so unmodified GUI tools such as `dxcapsviewer.exe` do not run yet.
-> 3. **Synthetic rendering is not Xbox GPU compatibility:** Bit-exact differential results compare Project Zero against standard desktop D3D12 on test scenes. They do not show that console GPU command streams, memory layouts or proprietary shader binaries work.
-> 4. **Standard DXIL ingestion is not proprietary shader compatibility:** Project Zero ingests and validates standard Windows SDK `.dxil` containers. It does not ingest Xbox shader binaries.
-> 5. **Class 7 CPU/GPU aliasing remains unsupported:** Unsynchronized concurrent CPU/GPU access to the same physical memory cannot be emulated on discrete PCIe GPUs and is deterministically rejected (`ADR-012`, `ADR-024`).
-> 6. **Encrypted retail package handling is out of scope:** Decryption of `XVC`/`MSIXVC` packages is permanently excluded.
-> 7. **Native in-process execution is not a security sandbox:** `pz_exec` enforces W^X permissions, bounds-checked PE32+ parsing, and Win64 ABI checks for correctness, not for isolation against untrusted code.
-> 8. **Compiler coverage:** All four MSVC configurations build with `/W4 /WX`. Full `clang-cl` compilation is **unverified**: the offline development host lacks the component, so LLVM `clang-tidy` 18.1.8 was used to check C++23 AST compatibility only. Multi-compiler CI is a Phase II goal.
-> 9. **Single-machine, synthetic measurements:** All benchmarks come from one AMD RDNA4 desktop. Multi-vendor GPUs and `8 GiB`-VRAM systems are unvalidated. Synthetic FPS (`950 FPS` in the M10 endurance run) does not predict commercial game frame rates.
-> 10. **Some older documents predate Milestone 10:** For example, [`retail-readiness-blockers.md`](docs/architecture/retail-readiness-blockers.md) is an M8-era audit that still lists DXR as deferred. The current picture is in the [Post-M10 assessment](docs/architecture/post-m10-readiness-and-roadmap.md). Likewise, the tagged M10 verification report calls the audited host tools and the standalone sample "independent"/"unmodified"; the accurate description is in the Milestone 10 summary above (read-only audit of third-party tools, never executed; in-tree sample executed).
+> 1. **This candidate is not a playable release, and retail Xbox gameplay remains unsupported:** `v0.11.0-boot-candidate.2` makes **no claim of compatibility with any commercial title**. **No authorized console application has been run**; everything is proven on the project's own probe guests. Completing Phase I does not mean any percentage of Xbox game compatibility.
+> 2. **Default texture layouts stay host-only:** render targets and depth textures in the default (pipe / bank XOR) swizzle modes kept in title memory stay host-only for both console profiles. The console GPUs' pipe / packer configuration and the origin of a texture's base XOR are not established from a usable source. Multisampled addressing, layout 3 and render-target / depth metadata are unsupported.
+> 3. **Diagnostic classification:** the setting `diagnostics.textureSwizzle` takes explicitly supplied, **unverified** parameters. A run with it is classified `DIAGNOSTIC` (report field `run_classification`, runner exit code 6) and is **never a verified pass**.
+> 4. **Claim windows:** in three documented cases (a page closed from the fault path or after a stalled write, a disturbed claim, and a failed unclaim) the title can briefly see `PAGE_NOACCESS` or read-write instead of its own protection on pages the GPU owns.
+> 5. **Physical input is not validated:** no physical controller, keyboard or vibration hardware has been validated; mouse readings are not served.
+> 6. **Launcher and overlay UI are unexercised:** neither has been run in a window. Production store entitlement queries are unsupported by decision.
+> 7. **Milestone 11-A is an unverified checkpoint:** independent verification was stopped before completion (`ADR-063`); one verifier has not approved and the final four-preset, gate and endurance runs were not made. The hosting runtime also carries known limits against hostile guests; it is accepted only for authorized, non-adversarial applications.
+> 8. **Console interfaces are known only through ReVIctory's reading of them:** until an authorized console executable is available, the console provider proves a mechanism, not agreement with a real title. Console-specific system-service and graphics ABI gaps remain.
+> 9. **Synthetic rendering is not Xbox GPU compatibility, and standard DXIL ingestion is not proprietary shader compatibility:** differential results compare Project Zero against standard desktop D3D12 on test scenes.
+> 10. **Class 7 CPU/GPU aliasing remains unsupported** on discrete PCIe GPUs (`ADR-012`, `ADR-024`), and **encrypted retail package handling is out of scope** (`XVC`/`MSIXVC` decryption is permanently excluded).
+> 11. **Native in-process execution is not a security sandbox:** W^X, bounds-checked PE32+ parsing and Win64 ABI checks are for correctness, not isolation against untrusted code.
+> 12. **Compiler coverage:** all four MSVC configurations build with `/W4 /WX` at the verified milestone. Full `clang-cl` compilation is **unverified** (only LLVM `clang-tidy` 18.1.8 C++23 AST checks were run).
+> 13. **Single-machine, synthetic measurements:** all benchmarks come from one AMD RDNA4 desktop; multi-vendor GPUs and `8 GiB`-VRAM systems are unvalidated. Synthetic FPS and the coherency timings above do not predict commercial game performance.
+> 14. **Wording correction for Milestone 10:** the tagged M10 verification report calls the audited host tools and the standalone sample "independent"/"unmodified"; the accurate description is that two third-party host tools were audited read-only and never executed, and an in-tree standalone sample built without Project Zero headers was executed.
+> 15. **Known defects and red CI at this candidate:** an AddressSanitizer stack use-after-poison in the game-save submit path and a Debug-build out-of-range read on an empty keyboard-name lookup are known and not yet fixed; further failing suites on the hosted runner are not yet classified. See [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -258,7 +392,7 @@ ctest --preset msvc-asan
 <details>
 <summary><strong>Can Project Zero run retail Xbox Series games right now?</strong></summary>
 
-No. At `v0.10.0-dxr-complete`, Project Zero executes standard x86-64 PE32+ applications (including an unmodified standalone Win32 D3D12 test application and an independently authored external-style payload) using documented Win32/UCRT/XInput shims and D3D12 graphics. Retail Xbox games remain unsupported; see the [Post-M10 assessment](docs/architecture/post-m10-readiness-and-roadmap.md).
+No. At `v0.11.0-boot-candidate.2` Project Zero runs only its own probe guests (including console-style probe guests that exercise the console provider) and standard Windows test applications. No authorized console application has been run, and the candidate is not a playable release. See the [limitations](#transparency--limitations) and the [Post-M10 assessment](docs/architecture/post-m10-readiness-and-roadmap.md).
 
 </details>
 
@@ -272,14 +406,14 @@ It means the original architectural roadmap (M1–M10) is implemented and indepe
 <details>
 <summary><strong>Does Project Zero accept console shader binaries?</strong></summary>
 
-No. It ingests standard precompiled SM 6.0–6.6 `.dxil` containers validated by Windows SDK `dxil.dll`, plus its own clean-room `PZSH` shader IR. Proprietary Xbox shader binaries are not supported.
+Standard precompiled SM 6.0-6.6 `.dxil` containers are validated by Windows SDK `dxil.dll`. The candidate adds an "original bitcode" path for console shader containers: it removes the console-specific additions (each one is listed in the result, nothing is stripped silently), rebuilds a standard container around the unmodified bitcode and feeds the same ingestor. This is exercised only on the project's own probe data; it is **not verified against any real title**, and console-proprietary shader features beyond that path are not supported.
 
 </details>
 
 <details>
-<summary><strong>How are GPU tests validated against CPU-only CI?</strong></summary>
+<summary><strong>Why is a boot candidate published before a verified milestone?</strong></summary>
 
-Standard GitHub-hosted Windows runners lack discrete D3D12 hardware GPUs, so CPU-only CI runs the **78 CPU-only CTest entries** (`-E "^(Graphics|M6|M7Scale|M7ResidencyAndBudgetTest\.MultiHeap|M8(Shader|Formats|MultiGb)|M9(Dxil|FullBudget)|M10)"`). The remaining **36 entries are deferred on CI** and were run on bare-metal Direct3D 12 hardware under the D3D12 Debug Layer and GPU-Based Validation (verified on AMD Radeon RX 9070 XT). Of the five Milestone 10 entries: four create their device through the runtime, which rejects software adapters by design (one of them additionally needs VRS Tier 2 hardware); the fifth, the read-only binary audit, may be able to run without a physical GPU, but that has **not been verified on a GPU-less runner**, so it stays deferred.
+Work is now driven by an authorized application rather than by milestone count ([`ADR-063`](docs/architecture/decisions.md)). The candidate freezes a state that builds and passes its targeted suites so that the next stage has a fixed baseline. It is published as a **pre-release**, not as the latest stable version, and Milestone 10 remains the latest verified milestone.
 
 </details>
 
@@ -297,3 +431,12 @@ No. `pz_exec` enforces W^X permissions, bounds-checked PE32+ parsing, and Win64 
 Project Zero is licensed under the **GNU General Public License v3.0 or later** (`SPDX-License-Identifier: GPL-3.0-or-later`). See [LICENSE](LICENSE) for details. Third-party dependency **GoogleTest** (`v1.15.2`, fetched via CMake `FetchContent`) remains under its original **BSD-3-Clause** license.
 
 Project Zero is an independent experimental research project. It is **not** affiliated with, authorized by, sponsored by, or endorsed by Microsoft Corporation or Xbox. Project Zero does **not** include, distribute, or provide commercial games, system firmware, proprietary SDKs, encryption keys, or copyrighted game assets. All trademarks belong to their respective owners.
+
+
+### Third-Party Attribution
+
+- **ReVIctory** (`https://github.com/ReTerryDavis/ReVIctory`, **GPL-3.0-or-later**, studied at commit `22c60db`): the console runtime modules, console graphics objects, texture layout tables, shader container handling and input mapping adapt its general work to C++. Each adapted file names its source, and no file is copied. Title-specific parts, bundled third-party binaries and confidential-SDK-derived parts are not taken ([`ADR-064`](docs/architecture/decisions.md)).
+- **AMD address library (addrlib)**, as shipped in Mesa and in AMD's public `GPUOpen-Drivers/pal` repository (**MIT**, Copyright Advanced Micro Devices, Inc.): the swizzle-mode addressing of `include/pz/graphics/console_texture_layout.hpp` and `src/graphics/console_texture_layout.cpp` follows it. The full MIT notice is reproduced in that header.
+- **GoogleTest** `v1.15.2` (BSD-3-Clause), fetched by CMake.
+- **Launcher dependencies** (Tauri, React, Vite, Tailwind CSS, `lucide-react` and others) are used under their own licenses; the exact versions are pinned in `launcher/package-lock.json` and `launcher/src-tauri/Cargo.lock`.
+- Windows SDK components (`dxcompiler.dll`, `dxil.dll`, D3D12 Graphics Tools) are used from the host installation and are not redistributed.

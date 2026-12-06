@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "pz/exec/win32_shim_abi.hpp"
+#include "pz/exec/win32_shim_internal.hpp"
 
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
@@ -78,7 +79,25 @@ static_assert(sizeof(PzXInputState) == 16u);
 static_assert(sizeof(PzXInputVibration) == 4u);
 
 thread_local Win32ShimContext* t_active_shim_ctx = nullptr;
-thread_local DWORD t_guest_last_error = 0;
+// Set only by shim_internal::set_thread_active_context() for contexts created with
+// mirror_last_error_to_host (M11-A guest processes); M9/M10 threads never mirror.
+thread_local bool t_mirror_last_error = false;
+
+// Guest-visible last error. Assignments behave exactly like the former plain DWORD unless the
+// thread mirrors into the host thread's last error (see Win32ShimDeps::mirror_last_error_to_host).
+struct GuestLastErrorCell {
+    DWORD value{0};
+
+    GuestLastErrorCell& operator=(DWORD code) noexcept {
+        value = code;
+        if (t_mirror_last_error) {
+            ::SetLastError(code);
+        }
+        return *this;
+    }
+    operator DWORD() const noexcept { return value; }
+};
+thread_local GuestLastErrorCell t_guest_last_error{};
 std::atomic<Win32ShimContext*> g_default_shim_ctx{nullptr};
 
 [[nodiscard]] Win32ShimContext* active_context() noexcept {
@@ -324,6 +343,12 @@ struct Win32ShimContext::Impl {
 
     [[nodiscard]] void* heap_alloc_impl(std::size_t size, bool zero_memory) noexcept {
         heap_alloc_calls.fetch_add(1ULL, std::memory_order_relaxed);
+        std::unique_lock lock{mutex};
+        return heap_alloc_unlocked(size, zero_memory);
+    }
+
+    // Caller holds `mutex`.
+    [[nodiscard]] void* heap_alloc_unlocked(std::size_t size, bool zero_memory) noexcept {
         const std::uint64_t req = (size == 0u) ? 1ULL : static_cast<std::uint64_t>(size);
         const auto aligned_res = core::align_up(req, kHeapAlignment);
         if (!aligned_res.has_value()) {
@@ -332,7 +357,6 @@ struct Win32ShimContext::Impl {
         }
         const std::uint64_t aligned = aligned_res.value();
 
-        std::unique_lock lock{mutex};
         // Large allocations (> 256 KiB) get a dedicated 64 KiB-aligned guest VA allocation.
         if (aligned > 256ULL * 1024ULL) {
             const auto gran_res = core::align_up(aligned, kAllocGranularity);
@@ -455,6 +479,11 @@ struct Win32ShimContext::Impl {
         }
         heap_free_calls.fetch_add(1ULL, std::memory_order_relaxed);
         std::unique_lock lock{mutex};
+        return heap_free_unlocked(ptr);
+    }
+
+    // Caller holds `mutex`.
+    [[nodiscard]] bool heap_free_unlocked(void* ptr) noexcept {
         const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
         const auto it = heap_blocks.find(addr);
         if (it == heap_blocks.end()) {
@@ -479,17 +508,19 @@ struct Win32ShimContext::Impl {
         if (ptr == nullptr) {
             return heap_alloc_impl(new_size, zero_memory);
         }
-        std::uint64_t old_req = 0;
-        {
-            std::unique_lock lock{mutex};
-            const auto it = heap_blocks.find(reinterpret_cast<std::uintptr_t>(ptr));
-            if (it == heap_blocks.end()) {
-                t_guest_last_error = ERROR_INVALID_PARAMETER;
-                return nullptr;
-            }
-            old_req = it->second.requested_size;
+        // The lookup, the new allocation, the copy and the release of the old block happen under
+        // one hold of `mutex` (F16): a concurrent free of `ptr` can no longer release the block
+        // between the lookup and the copy (it now either precedes the realloc, which then fails
+        // cleanly, or follows it and finds no block).
+        std::unique_lock lock{mutex};
+        const auto it = heap_blocks.find(reinterpret_cast<std::uintptr_t>(ptr));
+        if (it == heap_blocks.end()) {
+            t_guest_last_error = ERROR_INVALID_PARAMETER;
+            return nullptr;
         }
-        void* next = heap_alloc_impl(new_size, zero_memory);
+        const std::uint64_t old_req = it->second.requested_size;
+        heap_alloc_calls.fetch_add(1ULL, std::memory_order_relaxed);
+        void* next = heap_alloc_unlocked(new_size, zero_memory);
         if (next == nullptr) {
             return nullptr;
         }
@@ -497,7 +528,8 @@ struct Win32ShimContext::Impl {
         if (copy_n > 0u) {
             std::memcpy(next, ptr, copy_n);
         }
-        (void)heap_free_impl(ptr);
+        heap_free_calls.fetch_add(1ULL, std::memory_order_relaxed);
+        (void)heap_free_unlocked(ptr);
         return next;
     }
 
@@ -722,7 +754,7 @@ HANDLE WINAPI shim_CreateEventW(
         return nullptr;
     }
     ctx->impl_raw()->sync_calls.fetch_add(1ULL, std::memory_order_relaxed);
-    if (ctx->impl_raw()->deps.enable_host_d3d12_com_bridge) {
+    if (ctx->impl_raw()->deps.enable_host_d3d12_com_bridge || ctx->impl_raw()->deps.host_event_handles) {
         // ADR-052: create a real unnamed OS Event handle so Windows ID3D12Fence::SetEventOnCompletion
         // accepts it natively, while tracking ownership strictly in `handles`.
         HANDLE real_ev = CreateEventW(nullptr, bManualReset, bInitialState, nullptr);
@@ -1931,5 +1963,120 @@ void Win32ShimContext::shutdown() noexcept {
         impl_->shutdown_internal();
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// shim_internal: narrow interface for Subsystem 12 providers (see win32_shim_internal.hpp).
+// ---------------------------------------------------------------------------------------------
+namespace shim_internal {
+
+void set_thread_active_context(Win32ShimContext* ctx) noexcept {
+    t_active_shim_ctx = ctx;
+    t_mirror_last_error =
+        (ctx != nullptr && ctx->impl_raw() != nullptr && ctx->impl_raw()->deps.mirror_last_error_to_host);
+}
+
+Win32ShimContext* active_context() noexcept {
+    return pz::exec::active_context();
+}
+
+void* heap_alloc(Win32ShimContext& ctx, std::size_t size, bool zero) noexcept {
+    return (ctx.impl_raw() != nullptr) ? ctx.impl_raw()->heap_alloc_impl(size, zero) : nullptr;
+}
+
+bool heap_free(Win32ShimContext& ctx, void* p) noexcept {
+    if (p == nullptr) {
+        return true;
+    }
+    if (ctx.impl_raw() == nullptr || !heap_block_size(ctx, p).has_value()) {
+        return false;
+    }
+    return ctx.impl_raw()->heap_free_impl(p);
+}
+
+std::optional<std::size_t> heap_block_size(Win32ShimContext& ctx, const void* p) noexcept {
+    if (p == nullptr || ctx.impl_raw() == nullptr) {
+        return std::nullopt;
+    }
+    std::unique_lock lock{ctx.impl_raw()->mutex};
+    const auto it = ctx.impl_raw()->heap_blocks.find(reinterpret_cast<std::uintptr_t>(p));
+    if (it == ctx.impl_raw()->heap_blocks.end()) {
+        return std::nullopt;
+    }
+    return static_cast<std::size_t>(it->second.requested_size);
+}
+
+void* heap_realloc(Win32ShimContext& ctx, void* p, std::size_t new_size) noexcept {
+    return (ctx.impl_raw() != nullptr) ? ctx.impl_raw()->heap_realloc_impl(p, new_size, false) : nullptr;
+}
+
+core::Result<void*> open_asset_handle(Win32ShimContext& ctx, std::string_view relative_utf8_path) noexcept {
+    Win32ShimContext::Impl* const impl = ctx.impl_raw();
+    if (impl == nullptr || impl->deps.asset_fs == nullptr) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::InvalidState, "shim context has no asset file system"));
+    }
+    impl->file_open_calls.fetch_add(1ULL, std::memory_order_relaxed);
+    auto f_res = impl->deps.asset_fs->open_file_read_only(relative_utf8_path);
+    if (!f_res.has_value()) {
+        if (f_res.error().category == core::ErrorCategory::PermissionDenied) {
+            impl->file_rejected_escapes.fetch_add(1ULL, std::memory_order_relaxed);
+        }
+        return std::unexpected(f_res.error());
+    }
+    try {
+        std::unique_lock lock{impl->mutex};
+        const std::uint64_t sid = impl->next_shim_handle++;
+        impl->handles.emplace(
+            sid,
+            Win32ShimContext::Impl::ShimHandleRecord{
+                .kind = Win32ShimContext::Impl::ShimHandleKind::AssetFile,
+                .asset_file = std::move(f_res.value()),
+                .file_cursor = 0,
+                .writable = false,
+            });
+        return reinterpret_cast<void*>(static_cast<std::uintptr_t>(sid));
+    } catch (...) {
+        return std::unexpected(core::Error::make(
+            core::ErrorCategory::OutOfMemory, "out of memory registering shim asset handle"));
+    }
+}
+
+bool is_file_handle(Win32ShimContext& ctx, const void* h) noexcept {
+    if (ctx.impl_raw() == nullptr) {
+        return false;
+    }
+    std::unique_lock lock{ctx.impl_raw()->mutex};
+    const auto it = ctx.impl_raw()->handles.find(reinterpret_cast<std::uintptr_t>(h));
+    return it != ctx.impl_raw()->handles.end() &&
+           (it->second.kind == Win32ShimContext::Impl::ShimHandleKind::AssetFile ||
+            it->second.kind == Win32ShimContext::Impl::ShimHandleKind::SaveFile);
+}
+
+void* host_event_for(Win32ShimContext& ctx, const void* h) noexcept {
+    if (ctx.impl_raw() == nullptr) {
+        return nullptr;
+    }
+    std::unique_lock lock{ctx.impl_raw()->mutex};
+    const auto it = ctx.impl_raw()->handles.find(reinterpret_cast<std::uintptr_t>(h));
+    if (it != ctx.impl_raw()->handles.end() &&
+        it->second.kind == Win32ShimContext::Impl::ShimHandleKind::HostBridgeEvent) {
+        return it->second.host_event_handle;
+    }
+    return nullptr;
+}
+
+std::size_t open_handle_count(Win32ShimContext& ctx) noexcept {
+    if (ctx.impl_raw() == nullptr) {
+        return 0u;
+    }
+    std::unique_lock lock{ctx.impl_raw()->mutex};
+    return ctx.impl_raw()->handles.size();
+}
+
+void set_guest_last_error(std::uint32_t code) noexcept {
+    t_guest_last_error = static_cast<DWORD>(code);
+}
+
+}  // namespace shim_internal
 
 }  // namespace pz::exec
