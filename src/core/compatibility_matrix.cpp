@@ -7,7 +7,7 @@ namespace pz::core {
 
 namespace {
 
-constexpr std::array<CompatibilityFeatureEntry, 53> kCompatibilityMatrix{{
+constexpr std::array<CompatibilityFeatureEntry, 62> kCompatibilityMatrix{{
     // --- CpuExecutionAndAbi ---
     {
         .id = "exec.win64_native_abi",
@@ -42,17 +42,17 @@ constexpr std::array<CompatibilityFeatureEntry, 53> kCompatibilityMatrix{{
         .feature_name = "PE32+ Static TLS (__declspec(thread) + PIMAGE_TLS_CALLBACK)",
         .support_level = CompatibilitySupportLevel::SupportedWithConstraints,
         .rejection_category = ErrorCategory::UnsupportedFeature,
-        .notes = "OS-sanctioned 8-slot host donor bank (<= 64 KiB, <= 64 B align, dedicated non-exec .tls section). Zero gs:[58h]/TEB writes or .text patching (ADR-032).",
-        .verified_by_test = "pz_m7_tests: M7StaticTlsAndCompatTest.*",
+        .notes = "OS-sanctioned 8-slot host donor bank (<= 64 KiB, <= 64 B align). Template may lie anywhere inside one non-executable section, including merged into .rdata as the stock MSVC linker emits it; the donor block beyond the module block is zeroed per thread (ADR-060, superseding ADR-032 clause 2). Zero gs:[58h]/TEB writes or .text patching (ADR-032).",
+        .verified_by_test = "pz_m7_tests: M7StaticTlsAndCompatTest.*; pz_m11_tls_tests: M11TlsRules.*, M11TlsSlotZeroing.*; pz_m11_tls_guest_tests: M11TlsStockGuest.*",
     },
     {
-        .id = "exec.static_tls_malformed_or_merged",
+        .id = "exec.static_tls_malformed_or_oversized",
         .domain = CompatibilityDomain::CpuExecutionAndAbi,
-        .feature_name = "Malformed / Mid-Section Merged .tls or Oversized (>64 KiB) Static TLS",
+        .feature_name = "Malformed, Cross-Section, Executable-Section or Oversized (>64 KiB) Static TLS",
         .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
         .rejection_category = ErrorCategory::UnsupportedFeature,
-        .notes = "Deterministically rejected to prevent SECREL out-of-bounds memory corruption (ADR-032).",
-        .verified_by_test = "pz_kernel_tests: ThreadAndTlsTest.StaticTlsPayloadDeterministicallyRejected",
+        .notes = "Rejected: template range reversed, outside the image, spanning two sections or inside an executable section; total > 64 KiB; alignment > 64 B; index outside writable data; callback outside executable sections (ADR-032 as amended by ADR-060). A template merged into one data section is no longer in this class.",
+        .verified_by_test = "pz_m11_tls_tests: M11TlsRules.*",
     },
 
     // --- PeModuleLoader ---
@@ -136,6 +136,51 @@ constexpr std::array<CompatibilityFeatureEntry, 53> kCompatibilityMatrix{{
         .rejection_category = ErrorCategory::None,
         .notes = "Supports IMAGE_REL_BASED_ABSOLUTE and IMAGE_REL_BASED_DIR64; rejects RELOCS_STRIPPED if relocated.",
         .verified_by_test = "pz_exec_tests: ModuleLoaderTest.*",
+    },
+    {
+        .id = "abi.guest_process_stock_crt",
+        .domain = CompatibilityDomain::PeModuleLoader,
+        .feature_name = "Unmodified Stock-Toolchain /MD Executable Run as a Guest Process (Subsystem 12 ABI Providers)",
+        .support_level = CompatibilitySupportLevel::SupportedWithConstraints,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "GuestProcess runs an unmodified MSVC /MD PE32+ image on a dedicated guest main thread with its own instance of the Microsoft C/C++ runtime (ADR-062): ucrtbase, vcruntime140, vcruntime140_1, the msvcp140 family and concrt140 are loaded as guest modules at run time from the application directory or the host system directory and are never stored in or shipped with the project. Every import of the executable and of those modules is Interposed, HostForwarded or Rejected and recorded in the ImportLedger with its importer (ADR-054, ADR-055); no runtime function is forwarded to the runtime instance of the host. Heap, standard handles, module identity, process lifetime, threads and paths are guest-owned. The forwarded-runtime mode of ADR-056/ADR-061 was removed on 2026-12-06 together with its defect class (W2A-1/2/4/5/11). Constraints: the load fails with a named cause when the runtime closure cannot be found; the _initterm/_initterm_e imports of the executable itself are bound to counting loops that produce gate G3 evidence (ledger provider pz_gate_g3_instrumentation); a stack reserve above 1 GiB fails; one guest process at a time per host process. Differences from a native process: abi.private_runtime_differences_from_native; refused features: abi.private_runtime_refused_features; limits of hosting inside the host process: abi.in_process_hosting_limits. The state of independent verification is recorded in docs/verification/milestone-11a-verification.md.",
+        .verified_by_test = "pz_m11_abi_tests: M11GuestProcess.*, M11AbiE2.*, M11AbiLedger.*, M11AbiRegistry.*; pz_m11_private_runtime_tests: M11PrivateRuntime.*; pz_m11_rtmatrix_tests: RtMatrixTest.*, RtMatrixCatalog.*; pz_m11_f1_tests: M11F1GateG3.*",
+    },
+    {
+        .id = "abi.import_policy_rejected",
+        .domain = CompatibilityDomain::PeModuleLoader,
+        .feature_name = "Imports Outside the Guest-Process Import Policy (No Provider Interposes or Forwards Them)",
+        .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "An import that no ABI provider interposes or forwards is recorded as Rejected with module, symbol and provider; gate G2 fails and the image is neither mapped for execution nor executed. Nothing is substituted (ADR-054, ADR-059).",
+        .verified_by_test = "pz_m11_gate_tests: GateG2Test.*; pz_m11_gate_run_tests: M11GateLedgerG2.*, M11GateProviderTables.*",
+    },
+    {
+        .id = "abi.private_runtime_differences_from_native",
+        .domain = CompatibilityDomain::PeModuleLoader,
+        .feature_name = "Guest-Private Runtime: Recorded Differences From a Native Process",
+        .support_level = CompatibilitySupportLevel::SupportedWithConstraints,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Each difference is pinned by a test that compares with a native run of the same program. Memory: the virtual-memory limit counts reserved address space in allocation granules, and thread stacks and the heap are outside it; heap pages accept only PAGE_READWRITE; on a thread stack only read-write and guard protections of the part the guest owns are served; pages that hold unwind data never lose read access; an image page given a writable protection reports PAGE_WRITECOPY where native reports PAGE_READWRITE; VirtualQuery of host-owned memory is refused. Paths and devices: NUL is the only DOS device that opens, and it also opens at the end of an over-long path where native fails; CON, CONOUT$ and the other devices are refused; a small set of unusual path forms is refused where native opens them; SetCurrentDirectoryW is refused. Threads and exit: PF_FASTFAIL_AVAILABLE answers 0, and the fallback the runtime then takes (or a hand-written copy of that sequence) ends the guest with 0xC0000409 and a diagnostic; SuspendThread on another guest thread stops it only where it holds nothing of the host, so it takes longer than natively, and GetThreadContext of a thread stopped in a wait of the runtime shows host addresses; DLL_THREAD_ATTACH of a CREATE_SUSPENDED thread is delivered at creation; the main thread ending through ExitThread ends the process; once the time limit of the host ends a guest, no further guest callback runs; where a native process would wait for ever inside an exit callback on a lock or condition that no remaining thread can satisfy, the guest ends with its recorded status and a diagnostic. Thread pool: work, timer and wait objects and TrySubmitThreadpoolCallback are served (its environment argument is ignored).",
+        .verified_by_test = "pz_m11_verify3a_tests: M11Verify3A.*; pz_m11_verify3b_tests: V3b*; pz_m11_rtmatrix_tests: RtMatrixTest.*; pz_m11_x5_tests: M11X5.*; pz_m11_x9_tests: M11X9.*; pz_m11_x10_tests: M11X10.*; pz_m11_abi_tests: M11AbiE2.*",
+    },
+    {
+        .id = "abi.private_runtime_refused_features",
+        .domain = CompatibilityDomain::PeModuleLoader,
+        .feature_name = "Guest-Private Runtime: Features Refused With a Recorded Reason",
+        .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Nothing is substituted. A function that is not provided does not resolve: an executable that imports it is rejected at load with the symbol named (gate G2), and a run-time lookup fails and is recorded. Refused or not provided: executable page protections and any write access to image code (no dynamic code generation); loading further application DLLs; the Concurrency Runtime scheduler of concrt140 (it needs combase) and ICU time-zone data for std::chrono::tzdb; vectored exception and continue handlers; user-mode APCs; fibers; SetThreadContext, TerminateThread, OpenThread, GetThreadId, QueryThreadCycleTime, Wow64SuspendThread and the native Nt/Zw thread functions; the state-changing memory, function-table and second-heap functions outside the served set; thread-pool functions other than work, timer, wait and TrySubmitThreadpoolCallback; DOS devices other than NUL; any handle value the runtime did not issue to this guest (ERROR_INVALID_HANDLE).",
+        .verified_by_test = "pz_m11_verify3a_tests: M11Verify3A.StateChangingMemoryFunctionsAreNotProvided, M11Verify3A.VectoredHandlersAreNotProvided, M11Verify3A.ExportSweepYieldsNoUndisposedHostFunction; pz_m11_verify3b_tests: V3bPass4*; pz_m11_private_win32_tests: M11PrivateWin32.*, ProvenanceProbe.*",
+    },
+    {
+        .id = "abi.in_process_hosting_limits",
+        .domain = CompatibilityDomain::PeModuleLoader,
+        .feature_name = "Containment Limits of Hosting a Guest Inside the Host Process",
+        .support_level = CompatibilitySupportLevel::DeferredToFutureMilestone,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Containment of a guest that runs inside the host process holds for non-adversarial guests only (ADR-062, Known Limits). The host process ends with the guest when exception dispatch on a guest thread cannot reach the anchor frame of the host or recurses to stack exhaustion (faulting filters or handlers, a stack overflow during dispatch, a corrupt stack or unwind data; three measured cases need no memory function, and a native process dies in each), when a fast-fail instruction compiled into guest code executes, or when the guest overwrites host memory or operating-system heap metadata. A guest thread that never reaches a cancellation point is stranded when the guest ends; the host is then quarantined and refuses further guests. Host graphics objects of a windowed guest that ends abnormally are reported, not released; the report omits objects that exist once per process and were created by an earlier guest, and is incomplete without the debug layer. Deferred remedy: hosting the guest in a separate operating-system process.",
+        .verified_by_test = "pz_m11_verify3a_tests: M11Verify3AInProcessHostingLimit.*; pz_m11_gate_strand_tests: M11GateStrandedThreads.*; pz_m11_verify3b_tests: V3bPass3Finding.V3B19_*, V3bPass2Finding.V3B17_*",
     },
 
     // --- MemoryAndCoherency ---
@@ -274,10 +319,10 @@ constexpr std::array<CompatibilityFeatureEntry, 53> kCompatibilityMatrix{{
     {
         .id = "gfx.unsupported_shader_stages_or_opcodes",
         .domain = CompatibilityDomain::GraphicsD3d12,
-        .feature_name = "Geometry/Hull/Domain/Mesh/Amplification/Raytracing Shader IR & Unsupported Opcodes (>=0xFF00)",
+        .feature_name = "Geometry/Hull/Domain Shader Stages, PZSH IR Beyond VS/PS/CS & Unsupported Opcodes (>=0xFF00)",
         .support_level = CompatibilitySupportLevel::DeterministicallyRejected,
         .rejection_category = ErrorCategory::UnsupportedFeature,
-        .notes = "Deterministically rejected during IR validation and logged to CompatibilityDiagnostics::UnsupportedShaderConstruct (ADR-037).",
+        .notes = "PZSH IR accepts Vertex/Pixel/Compute only. Geometry/Hull/Domain are rejected on both the IR and the external DXIL path. Mesh, Amplification and raytracing library stages are not expressible in PZSH IR; they are supported as external precompiled DXIL when DxilIngestorOptions::allow_m10_raytracing_and_mesh is set (see gfx.dxr_raytracing, gfx.mesh_amplification_shaders). Rejections are logged to CompatibilityDiagnostics::UnsupportedShaderConstruct (ADR-037, ADR-043, ADR-049, ADR-050).",
         .verified_by_test = "pz_m8_tests: M8ShaderIrAndPipelineTest.*",
     },
     {
@@ -406,6 +451,15 @@ constexpr std::array<CompatibilityFeatureEntry, 53> kCompatibilityMatrix{{
         .notes = "Native Global, Buffer, and Texture enhanced barrier groups validated under D3D12 Debug Layer + GBV with bit-exact parity against legacy barriers (ADR-050).",
         .verified_by_test = "pz_m10_tests: M10MeshVrsFeedbackBarriersTest.*",
     },
+    {
+        .id = "gfx.dxgi_swapchain_proxy_bridge",
+        .domain = CompatibilityDomain::GraphicsD3d12,
+        .feature_name = "DXGI Factory/Swapchain Proxies for Guest Processes With Presentation-Boundary Frame Capture",
+        .support_level = CompatibilitySupportLevel::SupportedWithConstraints,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "The guest receives proxied DXGI factory and swapchain objects and the host D3D12 device itself; frames are captured at Present, the D3D12 debug layer is observed per device, D3DCompileFromFile is sandboxed (ADR-058). Constraints: observation and gate evidence hold for non-adversarial guests only, because an in-process guest holds the raw device; a software adapter fails G5 unless explicitly allowed and is then labelled software_rasterized in the report.",
+        .verified_by_test = "pz_m11_desktop_tests: DxgiBridgeTest.*, M11DesktopEndToEnd.*",
+    },
 
     // --- SystemServices ---
     {
@@ -474,10 +528,10 @@ constexpr std::array<CompatibilityFeatureEntry, 53> kCompatibilityMatrix{{
     {
         .id = "services.independent_binary_audit",
         .domain = CompatibilityDomain::SystemServices,
-        .feature_name = "Zero-Modification Independent Windows D3D12 Binary Auditor",
+        .feature_name = "Read-Only Windows D3D12 Binary Import Auditor & Standalone D3D12 Sample Parity",
         .support_level = CompatibilitySupportLevel::Supported,
         .rejection_category = ErrorCategory::UnsupportedFeature,
-        .notes = "Read-only PE/CFG/import audit of installed host binaries (dxcapsviewer.exe, d3dconfig.exe) with full CompatibilityDiagnostics accounting plus unmodified standalone <d3d12.h> execution parity (ADR-052).",
+        .notes = "Read-only PE/CFG/import audit of installed host binaries (dxcapsviewer.exe, d3dconfig.exe) with full CompatibilityDiagnostics accounting the audited tools are not executed. Separately, an in-tree freestanding <d3d12.h> sample built without Project Zero headers runs under the loader with a checksum equal to its native run (ADR-052).",
         .verified_by_test = "pz_m10_tests: M10IndependentBinaryAndFlagshipTest.*",
     },
     {
@@ -488,6 +542,33 @@ constexpr std::array<CompatibilityFeatureEntry, 53> kCompatibilityMatrix{{
         .rejection_category = ErrorCategory::InvalidState,
         .notes = "Simultaneously validates Raster + Bindless + Mesh + ExecuteIndirect + DXR DispatchRays/RayQuery + dynamic TLAS/BLAS compaction + VRS + Enhanced Barriers + Async Compute + >=6 GiB active paging + 5.1 ADPCM audio + XInput + atomic saves (ADR-051).",
         .verified_by_test = "pz_m10_tests: M10IndependentBinaryAndFlagshipTest.*",
+    },
+    {
+        .id = "services.window_provider_user32",
+        .domain = CompatibilityDomain::SystemServices,
+        .feature_name = "USER32 Window Provider for Guest Processes (Real Hidden Host Windows, Message Loop, Paint Semantics)",
+        .support_level = CompatibilitySupportLevel::SupportedWithConstraints,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Window classes, windows and the message loop of a guest are served by real hidden host windows owned by the provider (ADR-057). A guest that exits from inside a window procedure leaves no provider frame owning state; windows, classes and thread records are released at guest thread exit and at teardown. A guest fault inside a window procedure that the kernel dispatched ends the guest with 0xC000041D and the original fault recorded, as natively; callbacks that do not enter through a window procedure (timer procedures, enumeration callbacks) are not guarded. USER32 entry points outside the provider tables are Rejected at import resolution.",
+        .verified_by_test = "pz_m11_desktop_tests: WindowProviderTest.*, WindowProviderExitTest.*, DesktopFaultTest.*",
+    },
+    {
+        .id = "services.application_gates_g1_g7",
+        .domain = CompatibilityDomain::SystemServices,
+        .feature_name = "Progressive Application Gates G1-G7 From a Real Guest Run (pz_app_gate_runner)",
+        .support_level = CompatibilitySupportLevel::SupportedWithConstraints,
+        .rejection_category = ErrorCategory::InvalidState,
+        .notes = "G1 authorization manifest and image validation, G2 from the real import ledger, then G3-G7 from facts observed while the guest runs with the D3D12 debug layer on; nothing executes unless G1 and G2 passed; no gate passes on mocked behaviour (ADR-059). Constraint: evidence so far comes from in-tree conformance guests on one hardware configuration; no external application has been measured.",
+        .verified_by_test = "pz_m11_gate_tests: GateG1Test.*, GateG2Test.*, GateEvalG3.*, GateEvalG7.*, GateFault.*; pz_m11_gate_run_tests: M11GateGuestRun.*, M11GateExitPath.*",
+    },
+    {
+        .id = "services.application_gates_g8_g10",
+        .domain = CompatibilityDomain::SystemServices,
+        .feature_name = "Application Gates G8-G10 (Input & Audio, Sustained Execution, Real-World Characterization)",
+        .support_level = CompatibilitySupportLevel::DeferredToFutureMilestone,
+        .rejection_category = ErrorCategory::UnsupportedFeature,
+        .notes = "Reported NotReached by the gate runner. G8 belongs to Milestone 11-B; G9 and G10 follow (ADR-059).",
+        .verified_by_test = "pz_m11_gate_tests: GateReportProgress.HighestPassedGateAndPassedThrough, GateRunnerRequireGate.ExitCodeFollowsPassedThroughTheRequiredGate",
     },
     {
         .id = "services.retail_console_containers_and_abi",

@@ -38,6 +38,12 @@ struct Win32ShimDeps {
     // ADR-052: opt-in documented Windows d3d12.dll / dxgi.dll COM bridge for unmodified
     // standard Windows <d3d12.h> executables (distinct from Xbox console kernelx/d3d12_x).
     bool enable_host_d3d12_com_bridge{false};
+    // M11-A (ADR-055): CreateEvent* returns real unnamed host event handles (as the D3D12 bridge
+    // mode does) without registering any d3d12/dxgi thunks, and the guest-visible last-error
+    // value is mirrored into the host thread's last error so forwarded host functions and shim
+    // functions share one GetLastError() view. Off by default: M9/M10 behaviour is unchanged.
+    bool host_event_handles{false};
+    bool mirror_last_error_to_host{false};
 };
 
 struct Win32ShimMetrics {

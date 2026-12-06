@@ -1,0 +1,5 @@
+Project Zero M11-A console conformance asset.
+This file is read through fopen_s/fread and std::ifstream/std::getline.
+Line three carries digits 0123456789 and punctuation: ;:,.!?
+The guest compares both reads byte for byte.
+Last line.

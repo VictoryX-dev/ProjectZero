@@ -67,6 +67,8 @@ TEST(M10IndependentBinaryAndFlagshipTest, ReadOnlyAuditOfHostD3d12BinariesAndSta
     EXPECT_TRUE(cmp->checksums_match) << cmp->detail;
     EXPECT_NE(cmp->native_checksum, 0ULL);
     EXPECT_EQ(cmp->native_checksum, cmp->pz_checksum);
+    // The sample imports D3D12CreateDevice (by ordinal) and a DXGI factory entry point.
+    EXPECT_GE(cmp->d3d12_dxgi_resolved_imports, 2u);
 }
 
 TEST(M10IndependentBinaryAndFlagshipTest, IntegratedFlagshipSmokeWithDebugLayerAndGbvClean) {

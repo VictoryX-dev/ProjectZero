@@ -46,9 +46,17 @@ constexpr std::uint32_t kMaxImageSizeBytes = 2u * 1024u * 1024u * 1024u;
 constexpr std::uint32_t kMaxExportEntries = 65536u;
 constexpr std::uint32_t kMaxImportModules = 4096u;
 constexpr std::uint32_t kMaxImportSymbolsPerModule = 65536u;
-constexpr std::uint32_t kMaxRuntimeFunctions = 262144u;
-constexpr std::uint32_t kMaxRelocations = 524288u;
 constexpr std::size_t kMaxSymbolNameLen = 1024u;
+
+// The exception directory (.pdata) and the base relocation directory carry no fixed count limit: a
+// legitimate AMD64 image can hold millions of RUNTIME_FUNCTIONs and relocations (measured: an installed
+// 386 MB browser DLL has 1,598,833 RUNTIME_FUNCTIONs and a 2.84 MB relocation directory). Their sizes are
+// bounded by the image itself instead (see parse_exceptions / parse_relocations): each directory must lie
+// inside one section's raw data, inside the file and inside SizeOfImage (<= kMaxImageSizeBytes), so what
+// the parser allocates for them is proportional to the bytes it was given.
+constexpr std::uint32_t kRuntimeFunctionBytes = 12u;  // IMAGE_RUNTIME_FUNCTION_ENTRY (x64)
+constexpr std::uint32_t kRelocBlockHeaderBytes = 8u;  // IMAGE_BASE_RELOCATION: VirtualAddress, SizeOfBlock
+constexpr std::uint32_t kRelocEntryBytes = 2u;        // type (4 bits) | page offset (12 bits)
 
 template <typename T>
 core::Result<T> read_pod(std::span<const std::byte> buf, std::uint64_t offset) noexcept {
@@ -468,47 +476,47 @@ core::Status parse_exceptions(
     if (dir.empty()) {
         return core::Status{};
     }
-    if ((dir.size % 12u) != 0u) {
+    if ((dir.size % kRuntimeFunctionBytes) != 0u) {
         return std::unexpected(core::Error::make(
             core::ErrorCategory::AlignmentViolation,
             "PE .pdata exception directory size must be a multiple of 12"));
     }
 
-    const std::uint32_t count = dir.size / 12u;
-    if (count > kMaxRuntimeFunctions) {
-        return std::unexpected(core::Error::make(
-            core::ErrorCategory::InvalidArgument, "PE .pdata entry count exceeds safety cap"));
-    }
-
+    // One range check for the whole table: [RVA, RVA + size) must lie inside one section's raw data,
+    // inside the file and inside SizeOfImage (the RVA + size sum is taken in 64 bits, so it cannot wrap).
+    // That bounds the entry count by the image itself: count = size / 12 <= min(file size, SizeOfImage) / 12,
+    // and the entries vector (12 bytes per PeRuntimeFunction) is never larger than the directory bytes it is
+    // read from. A legitimate image never meets the bound as a limit: its table is by definition a directory
+    // inside its own sections, and its entries (begin < end <= SizeOfImage, sorted and non-overlapping, as
+    // validate_unwind_metadata requires before registration) number at most SizeOfImage anyway.
     const auto foff = rva_to_file_offset(img, file_bytes.size(), dir.virtual_address.value, dir.size);
     if (!foff.has_value()) {
         return std::unexpected(foff.error());
     }
 
+    const std::uint32_t count = dir.size / kRuntimeFunctionBytes;
+    const std::uint32_t image_size = img.size_of_image;
+    const std::byte* entry = file_bytes.data() + static_cast<std::size_t>(foff.value());
     img.runtime_functions.reserve(count);
-    for (std::uint32_t i = 0; i < count; ++i) {
-        const std::uint64_t entry_off = foff.value() + (static_cast<std::uint64_t>(i) * 12ULL);
-        const auto begin = read_pod<std::uint32_t>(file_bytes, entry_off + 0u);
-        const auto end = read_pod<std::uint32_t>(file_bytes, entry_off + 4u);
-        const auto unwind = read_pod<std::uint32_t>(file_bytes, entry_off + 8u);
-        if (!begin || !end || !unwind) {
-            return std::unexpected(core::Error::make(
-                core::ErrorCategory::OutOfBounds, "failed to read RUNTIME_FUNCTION"));
-        }
+    for (std::uint32_t i = 0; i < count; ++i, entry += kRuntimeFunctionBytes) {
+        std::uint32_t field[3];  // BeginAddress, EndAddress, UnwindInfoAddress (little endian, as on AMD64)
+        std::memcpy(field, entry, sizeof(field));
+        const std::uint32_t begin = field[0];
+        const std::uint32_t end = field[1];
+        const std::uint32_t unwind = field[2];
 
-        if (begin.value() == 0u && end.value() == 0u && unwind.value() == 0u) {
+        if (begin == 0u && end == 0u && unwind == 0u) {
             continue;
         }
-        if (begin.value() >= end.value() || end.value() > img.size_of_image ||
-            unwind.value() >= img.size_of_image) {
+        if (begin >= end || end > image_size || unwind >= image_size) {
             return std::unexpected(core::Error::make(
                 core::ErrorCategory::OutOfBounds, "invalid RUNTIME_FUNCTION RVA bounds"));
         }
 
         img.runtime_functions.push_back(PeRuntimeFunction{
-            .begin_rva = Rva{begin.value()},
-            .end_rva = Rva{end.value()},
-            .unwind_info_rva = Rva{unwind.value()},
+            .begin_rva = Rva{begin},
+            .end_rva = Rva{end},
+            .unwind_info_rva = Rva{unwind},
         });
     }
 
@@ -524,46 +532,50 @@ core::Status parse_relocations(
         return core::Status{};
     }
 
+    // One range check for the whole directory: it must lie inside one section's raw data, inside the file
+    // and inside SizeOfImage. Every relocation the parser records comes from one 2-byte entry that follows
+    // an 8-byte block header inside the directory, so the count is at most (size - 8) / 2: the vector is
+    // reserved to that bound once (8 bytes per PeRelocationEntry, at most 4x the directory bytes it is read
+    // from) instead of growing entry by entry. A legitimate image cannot exceed it, by construction.
     const auto base_foff =
         rva_to_file_offset(img, file_bytes.size(), dir.virtual_address.value, dir.size);
     if (!base_foff.has_value()) {
         return std::unexpected(base_foff.error());
     }
+    const std::byte* const dir_bytes = file_bytes.data() + static_cast<std::size_t>(base_foff.value());
+    if (dir.size >= kRelocBlockHeaderBytes) {
+        img.relocations.reserve((dir.size - kRelocBlockHeaderBytes) / kRelocEntryBytes);
+    }
 
     std::uint32_t cursor = 0;
     while (cursor < dir.size) {
-        if (dir.size - cursor < 8u) {
+        if (dir.size - cursor < kRelocBlockHeaderBytes) {
             return std::unexpected(core::Error::make(
                 core::ErrorCategory::OutOfBounds, "truncated PE base relocation block header"));
         }
 
-        const auto page_rva = read_pod<std::uint32_t>(file_bytes, base_foff.value() + cursor);
-        const auto block_size =
-            read_pod<std::uint32_t>(file_bytes, base_foff.value() + cursor + 4u);
-        if (!page_rva || !block_size) {
-            return std::unexpected(core::Error::make(
-                core::ErrorCategory::OutOfBounds, "failed to read base relocation block"));
-        }
+        std::uint32_t header[2];  // VirtualAddress (page RVA), SizeOfBlock
+        std::memcpy(header, dir_bytes + cursor, sizeof(header));
+        const std::uint32_t page_rva = header[0];
+        const std::uint32_t block_size = header[1];
 
-        if (block_size.value() == 0u) {
+        if (block_size == 0u) {
             break;
         }
-        if (block_size.value() < 8u || (block_size.value() & 1u) != 0u ||
-            block_size.value() > dir.size - cursor) {
+        // block_size <= dir.size - cursor keeps the whole block inside the directory and cursor from wrapping.
+        if (block_size < kRelocBlockHeaderBytes || (block_size & 1u) != 0u || block_size > dir.size - cursor) {
             return std::unexpected(core::Error::make(
                 core::ErrorCategory::InvalidArgument, "invalid PE base relocation block size"));
         }
 
-        const std::uint32_t entry_count = (block_size.value() - 8u) / 2u;
+        const std::uint32_t entry_count = (block_size - kRelocBlockHeaderBytes) / kRelocEntryBytes;
+        const std::byte* const entries = dir_bytes + cursor + kRelocBlockHeaderBytes;
         for (std::uint32_t i = 0; i < entry_count; ++i) {
-            const auto raw_entry = read_pod<std::uint16_t>(
-                file_bytes, base_foff.value() + cursor + 8u + (static_cast<std::uint64_t>(i) * 2ULL));
-            if (!raw_entry) {
-                return std::unexpected(raw_entry.error());
-            }
+            std::uint16_t raw_entry = 0;
+            std::memcpy(&raw_entry, entries + static_cast<std::size_t>(i) * kRelocEntryBytes, sizeof(raw_entry));
 
-            const auto type = static_cast<std::uint8_t>(raw_entry.value() >> 12u);
-            const std::uint32_t rel_off = static_cast<std::uint32_t>(raw_entry.value() & 0x0FFFu);
+            const auto type = static_cast<std::uint8_t>(raw_entry >> 12u);
+            const std::uint32_t rel_off = static_cast<std::uint32_t>(raw_entry & 0x0FFFu);
 
             if (type == kRelBasedAbsolute) {
                 continue;
@@ -574,24 +586,21 @@ core::Status parse_relocations(
                     "unsupported PE relocation type (only ABSOLUTE and DIR64 supported)"));
             }
 
-            const auto target = core::checked_add<std::uint64_t>(page_rva.value(), rel_off);
-            if (!target || target.value() > 0xFFFFFFFFULL ||
-                !core::validate_subrange(img.size_of_image, target.value(), 8ULL).has_value()) {
+            // Taken in 64 bits: page_rva + 0xFFF cannot wrap, and the 8 target bytes must lie in SizeOfImage.
+            const std::uint64_t target = static_cast<std::uint64_t>(page_rva) + rel_off;
+            if (target > 0xFFFFFFFFULL ||
+                !core::validate_subrange(img.size_of_image, target, 8ULL).has_value()) {
                 return std::unexpected(core::Error::make(
                     core::ErrorCategory::OutOfBounds, "PE DIR64 relocation target out of image bounds"));
             }
 
-            if (img.relocations.size() >= kMaxRelocations) {
-                return std::unexpected(core::Error::make(
-                    core::ErrorCategory::InvalidArgument, "PE relocation count exceeds safety cap"));
-            }
             img.relocations.push_back(PeRelocationEntry{
-                .target_rva = Rva{static_cast<std::uint32_t>(target.value())},
+                .target_rva = Rva{static_cast<std::uint32_t>(target)},
                 .type = type,
             });
         }
 
-        cursor += block_size.value();
+        cursor += block_size;
     }
 
     img.features.has_relocations = !img.relocations.empty();
@@ -770,11 +779,19 @@ core::Status parse_tls(
         return core::Status{};
     }
 
-    if (start_raw.value() < img.preferred_image_base || end_raw.value() < start_raw.value()) {
-        return reject_tls("PE TLS StartAddressOfRawData/EndAddressOfRawData range invalid");
+    if (end_raw.value() < start_raw.value()) {
+        return reject_tls("PE TLS EndAddressOfRawData precedes StartAddressOfRawData");
+    }
+    if (start_raw.value() < img.preferred_image_base) {
+        return reject_tls("PE TLS raw template lies outside the image (below PreferredImageBase)");
     }
     const std::uint64_t start_rva = start_raw.value() - img.preferred_image_base;
     const std::uint64_t raw_bytes = end_raw.value() - start_raw.value();
+    const auto end_rva_res = core::checked_add<std::uint64_t>(start_rva, raw_bytes);
+    if (!end_rva_res.has_value() || end_rva_res.value() > img.size_of_image) {
+        return reject_tls("PE TLS raw template lies outside the image (beyond SizeOfImage)");
+    }
+    const std::uint64_t end_rva = end_rva_res.value();
     const auto total_res = core::checked_add<std::uint64_t>(raw_bytes, zero_fill.value());
     if (!total_res.has_value()) {
         return reject_tls("PE static TLS total size overflow");
@@ -787,25 +804,34 @@ core::Status parse_tls(
         return reject_tls("PE static TLS template exceeds 64 KiB donor slot capacity");
     }
 
-    // Dedicated non-executable .tls section starting at EXACT StartAddressOfRawData RVA
-    // (rejects mid-section merged .tls$ inside .rdata such as payload_tls_static_rejected.dll!).
+    // ADR-060 item 1: [StartAddressOfRawData, EndAddressOfRawData) must lie wholly inside ONE
+    // non-executable section, at any offset and under any section name (the reference toolchain
+    // merges .tls/.tls$/.tls$ZZZ into .rdata). The section containing StartAddressOfRawData is the
+    // only candidate (sections never overlap), so the template either fits inside it or spans a
+    // section boundary / unmapped gap and is rejected.
     const PeSectionDesc* tls_sec = nullptr;
+    std::uint64_t tls_sec_end = 0;
     for (const auto& s : img.sections) {
-        if (static_cast<std::uint64_t>(s.virtual_address.value) == start_rva &&
-            std::strncmp(s.name, ".tls", 4) == 0 && !s.executable) {
+        const std::uint64_t sec_start = s.virtual_address.value;
+        const auto sec_end_res = core::checked_add<std::uint64_t>(
+            sec_start, std::max<std::uint64_t>(s.virtual_size, s.raw_data_size));
+        if (!sec_end_res.has_value()) {
+            continue;
+        }
+        if (start_rva >= sec_start && start_rva < sec_end_res.value()) {
             tls_sec = &s;
+            tls_sec_end = sec_end_res.value();
             break;
         }
     }
     if (tls_sec == nullptr) {
-        return reject_tls(
-            "PE static TLS StartAddressOfRawData does not start a dedicated non-executable .tls section");
+        return reject_tls("PE TLS raw template does not start inside any section of the image");
     }
-
-    const std::uint64_t sec_capacity =
-        std::max<std::uint64_t>(tls_sec->virtual_size, tls_sec->raw_data_size);
-    if (raw_bytes > sec_capacity || total_bytes > 65536ULL) {
-        return reject_tls("PE static TLS raw template exceeds .tls section bounds");
+    if (tls_sec->executable) {
+        return reject_tls("PE TLS raw template lies inside an executable section");
+    }
+    if (end_rva > tls_sec_end) {
+        return reject_tls("PE TLS raw template spans more than one section");
     }
 
     img.tls.well_formed_for_static_tls = true;

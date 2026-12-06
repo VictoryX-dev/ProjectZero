@@ -27,6 +27,44 @@ struct PipelineCacheKey {
     [[nodiscard]] constexpr auto operator<=>(const PipelineCacheKey&) const noexcept = default;
 };
 
+// 128-bit FNV-1a / mixing dual hash behind every PipelineCacheKey (pipeline cache and the
+// console shader cache key share this one definition; changing it invalidates both caches).
+struct DualHash128 {
+    std::uint64_t lo{14695981039346656037ULL};
+    std::uint64_t hi{0x9E37'79B9'7F4A'7C15ULL};
+
+    void feed_bytes(const void* data, std::size_t len) noexcept {
+        const auto* p = static_cast<const std::uint8_t*>(data);
+        for (std::size_t i = 0; i < len; ++i) {
+            lo ^= static_cast<std::uint64_t>(p[i]);
+            lo *= 1099511628211ULL;
+            hi ^= static_cast<std::uint64_t>(p[i]) + 0x9E37'79B9'7F4A'7C15ULL + (hi << 6u) + (hi >> 2u);
+            hi *= 0xBF58'476D'1CE4'E5B9ULL;
+        }
+    }
+
+    template <typename T>
+    void feed_pod(const T& val) noexcept {
+        feed_bytes(&val, sizeof(T));
+    }
+
+    void feed_string(std::string_view s) noexcept {
+        const std::uint64_t len = s.size();
+        feed_pod(len);
+        if (len > 0) {
+            feed_bytes(s.data(), s.size());
+        }
+    }
+
+    [[nodiscard]] PipelineCacheKey finalize() const noexcept {
+        PipelineCacheKey k{lo, hi};
+        if (!k.is_valid()) {
+            k.lo = 1ULL;
+        }
+        return k;
+    }
+};
+
 enum class RootParamKind : std::uint8_t {
     Constants32Bit = 0,
     Cbv = 1,
